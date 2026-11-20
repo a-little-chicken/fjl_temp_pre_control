@@ -1,0 +1,11 @@
+{
+  "population": "3302 development-validation windows (2026-10-01 ~ 2026-10-15)",
+  "n": 100,
+  "v8_cl_sim_sample_rmse_median_c": 14.404127597808838,
+  "v8_cl_sim_sample_rmse_mean_c": 16.9529649078846,
+  "v7_cl_sim_sample_rmse_median_c": 17.900155067443848,
+  "v7_cl_sim_sample_rmse_mean_c": 18.968943676948548,
+  "v8_better_than_v7_count": 60,
+  "paired_median_rmse_change_v8_minus_v7_c": -0.558286190032959,
+  "mean_p10_p90_coverage": 0.7698333333333331
+}
