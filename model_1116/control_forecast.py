@@ -71,11 +71,24 @@ class ForecastConfig:
     n_layers: int = 3                      # Patch Transformer Encoder 层数
     dropout: float = 0.10                  # 基础 Dropout 比例
 
-    # --- 3. 状态自适应多基阶跃响应序列参数 ---
+    # --- 3. 状态自适应多基阶跃响应序列参数（时间量纲统一为秒 s，滞后与响应正交解耦） ---
     gain_low: float = 10.0                 # 状态自适应稳态增益下限 ℃/(t/h)
     gain_high: float = 20.0                # 状态自适应稳态增益上限 ℃/(t/h)
-    tau_low: float = 110.0                 # 多基阶跃时间常数下界（秒）
-    tau_high: float = 280.0                # 多基阶跃时间常数上界（秒）
+    dead_time_low: float = 15.0            # 多基阶跃纯滞后时间下界（秒）
+    dead_time_high: float = 60.0           # 多基阶跃纯滞后时间上界（秒）
+    tau_low: float = 110.0                 # 多基阶跃响应时间常数下界（秒）
+    tau_high: float = 300.0                # 多基阶跃响应时间常数上界（秒）
+    dead_time_grid_s: tuple[float, ...] = (
+        15.0,
+        30.0,
+        45.0,
+        60.0,
+    )                                      # 4 档正交纯滞后时间网格（秒）
+    tau_grid_s: tuple[float, ...] = (
+        110.0,
+        200.0,
+        300.0,
+    )                                      # 3 档正交响应时间常数网格（秒）
     state_logit_scale: float = 1.0         # 状态调度网络 Logit 缩放系数
 
     # --- 4. 物理量纲归一化与因果特征窗口 ---
@@ -117,37 +130,60 @@ def num_patches(cfg: ForecastConfig) -> int:
 def build_multi_lag_step_basis_bank(
     horizon_steps: int = 60,
     dt_seconds: float = 15.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """构造 V8 多滞后-多时间常数 6-基归一化二阶 S 型阶跃响应矩阵与对应时间常数向量：
-    - 涵盖 dead_steps=1（15s 滞后，tau ∈ {110s, 180s, 270s}）与
-      dead_steps=2（30s 滞后，tau ∈ {120s, 190s, 280s}）共 6 档基函数；
-    - 每条基严格满足 r_b(0) = 0.0（保证闭环滚动无代数环）、单调递增且 r_b(H-1) = 1.0。
+    dead_time_grid_s: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0),
+    tau_grid_s: tuple[float, ...] = (110.0, 200.0, 300.0),
+    return_dead_times: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """构造全秒级（s）正交笛卡尔积 12-基归一化二阶 S 型阶跃响应矩阵与时间常数/滞后向量：
+    - 滞后时间与响应时间统一以秒（s）计数，采用 4 × 3 = 12 正交笛卡尔积：
+      `dead_time_s ∈ {15.0, 30.0, 45.0, 60.0}s` × `tau_s ∈ {110.0, 200.0, 300.0}s`；
+    - 彻底解耦纯滞后时间与响应时间，完整覆盖“长滞后+短响应 (60s, 110s)”与“短滞后+长响应 (15s, 300s)”；
+    - 每条基在 t <= dead_time_s 内严格为 0.0（保证闭环滚动无代数环），之后单调递增至 r_b(H-1) = 1.0。
 
-    计算公式（二阶 Erlang S 型曲线）：
-        t_sec(m) = max(0, (m - dead_steps + 1) * dt),   tau2 = 0.85 * tau_s
-        r_b(m) = (1 - (1 + t_sec/tau2) * exp(-t_sec/tau2)) / r_raw(H-1)
-    返回 `(basis_bank [6, H], basis_taus [6])`。
+    计算公式（二阶 Erlang S 型曲线，时间单位全为秒 s）：
+        t_sec(k) = max(0.0, (k + 1) * dt_s - dead_time_s),   tau2 = 0.85 * tau_s
+        r_b(k) = (1 - (1 + t_sec/tau2) * exp(-t_sec/tau2)) / r_raw(H-1)
+    默认返回 `(basis_bank [M, H], basis_taus [M])`；当 `return_dead_times=True` 时附加返回 `basis_deads [M]`。
     """
-    specs = (
-        (1, 110.0),
-        (1, 180.0),
-        (1, 270.0),
-        (2, 120.0),
-        (2, 190.0),
-        (2, 280.0),
-    )
     m = torch.arange(horizon_steps, dtype=torch.float32)
-    rows = []
-    taus = []
-    for dead_steps, tau_s in specs:
-        t_sec = torch.clamp((m - float(dead_steps) + 1.0) * dt_seconds, min=0.0)
-        tau2 = max(float(tau_s) * 0.85, 1.0)
-        x = t_sec / tau2
-        r = 1.0 - (1.0 + x) * torch.exp(-x)
-        r = r / r[-1].clamp(min=1e-6)
-        rows.append(r)
-        taus.append(float(tau_s))
-    return torch.stack(rows, dim=0), torch.tensor(taus, dtype=torch.float32)
+    rows: list[torch.Tensor] = []
+    taus: list[float] = []
+    deads: list[float] = []
+    for dead_s in dead_time_grid_s:
+        for tau_s in tau_grid_s:
+            t_sec = torch.clamp((m + 1.0) * float(dt_seconds) - float(dead_s), min=0.0)
+            tau2 = max(float(tau_s) * 0.85, 1.0)
+            x = t_sec / tau2
+            r = 1.0 - (1.0 + x) * torch.exp(-x)
+            r = r / r[-1].clamp(min=1e-6)
+            rows.append(r)
+            taus.append(float(tau_s))
+            deads.append(float(dead_s))
+    bank_t = torch.stack(rows, dim=0)
+    taus_t = torch.tensor(taus, dtype=torch.float32)
+    if return_dead_times:
+        return bank_t, taus_t, torch.tensor(deads, dtype=torch.float32)
+    return bank_t, taus_t
+
+
+def build_inflight_tail_kernel(basis_bank: torch.Tensor) -> torch.Tensor:
+    """根据杜哈梅线性卷积叠加定理，从阶跃基矩阵 `B` [M, H] 预计算历史在途煤粉尾迹卷积核 `W_tail` [M, H, H-1]。
+
+    物理意义与计算公式：
+        过去第 j 步（j ∈ {0, ..., H-2}，对应时刻 -j*dt）发生的历史煤量增量 Δu_hist(-j)，
+        到当前 t=0 已释放 B_m(j)，到未来第 k 步（k ∈ {0, ..., H-1}）将累计释放 B_m(min(k+1+j, H-1))，
+        故其在未来第 k 步相对 t=0 继续释放的未尽余热核权重为：
+            W_tail[m, k, j] = B_m(min(k + 1 + j, H - 1)) - B_m(j) >= 0
+    """
+    m_bases, h = basis_bank.shape
+    if h <= 1:
+        return torch.zeros(m_bases, h, 1, dtype=basis_bank.dtype, device=basis_bank.device)
+    k_idx = torch.arange(h, device=basis_bank.device)[:, None]        # [H, 1]
+    j_idx = torch.arange(h - 1, device=basis_bank.device)[None, :]    # [1, H-1]
+    fut_idx = (k_idx + 1 + j_idx).clamp(max=h - 1)                    # [H, H-1]
+    b_fut = basis_bank[:, fut_idx]                                    # [M, H, H-1]
+    b_cur = basis_bank[:, : h - 1].unsqueeze(1)                       # [M, 1, H-1]
+    return (b_fut - b_cur).clamp(min=0.0)
 
 
 def causal_linear_step_convolution(
@@ -179,27 +215,40 @@ def causal_linear_step_convolution(
 
 
 class StateAdaptiveCoalFOPDT(nn.Module):
-    """V8 状态自适应 6-基阶跃响应生成器与严格线性卷积模块：
+    """V8.1 状态自适应 12-基正交阶跃响应生成器、在途煤粉尾迹卷积与严格线性受迫卷积模块：
     - 由全局状态上下文与慢变工况特征实时调制稳态增益 `K_t ∈ [gain_low, gain_high]` 与
-      6 基凸组合权重 `w_basis ∈ Δ^5`，输出严格单调、零代数环的 60 步阶跃响应 `step_response_full`；
-    - 内含中心锚定 + 15% 边距二次排斥 + Logit L2 + 基权重 KL 熵四重防坍塌正则。
+      12 基正交凸组合权重 `w_basis ∈ Δ^11`，独立解耦输出等效时间常数 `tau_t` (s) 与等效滞后时间 `dead_time_t` (s)；
+    - 基于同源阶跃基核对过去 60 步历史煤量增量执行因果尾迹卷积，输出未来 60 步在途余热卷积特征 `[B, H, 4]`；
+    - 内含动态读取配置的中心锚定 + 15% 边距二次排斥 + 纯滞后软锚定 + Logit L2 + 基权重 KL 熵防坍塌正则。
     """
 
     def __init__(self, cfg: ForecastConfig):
         super().__init__()
         self.cfg = cfg
-        multi_bank, multi_taus = build_multi_lag_step_basis_bank(
+        multi_bank, multi_taus, multi_deads = build_multi_lag_step_basis_bank(
             horizon_steps=cfg.horizon_steps,
             dt_seconds=cfg.dt_seconds,
+            dead_time_grid_s=cfg.dead_time_grid_s,
+            tau_grid_s=cfg.tau_grid_s,
+            return_dead_times=True,
         )
-        self.register_buffer("multi_basis_bank", multi_bank)  # [6, H]
-        self.register_buffer("multi_basis_taus", multi_taus)  # [6]
+        self.n_dead = len(cfg.dead_time_grid_s)
+        self.n_tau = len(cfg.tau_grid_s)
+        self.n_bases = int(multi_bank.shape[0])
+        self.register_buffer("multi_basis_bank", multi_bank)  # [M, H]
+        self.register_buffer("multi_basis_taus", multi_taus)  # [M]
+        self.register_buffer("multi_basis_deads", multi_deads, persistent=False)  # [M]
+        self.register_buffer(
+            "inflight_tail_kernel",
+            build_inflight_tail_kernel(multi_bank),
+            persistent=False,
+        )  # [M, H, H-1]
 
         sched_in_dim = cfg.d_model + 2 + (cfg.state_extra_dim if cfg.use_exogenous else 0)
         self.scheduler = nn.Sequential(
             nn.Linear(sched_in_dim, 64),
             nn.GELU(),
-            nn.Linear(64, 7),  # 1 维增益 logit + 6 维阶跃基权重 logits
+            nn.Linear(64, 1 + self.n_bases),  # 1 维增益 logit + M 维正交阶跃基权重 logits
         )
         nn.init.normal_(self.scheduler[2].weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.scheduler[2].bias)
@@ -210,12 +259,13 @@ class StateAdaptiveCoalFOPDT(nn.Module):
         coal_recent_mean: torch.Tensor,
         coal_recent_std: torch.Tensor,
         state_extra: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """根据工况特征计算 `(K_t, tau_t, raw_logits, w_basis)`。
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """根据工况特征计算 `(K_t, tau_t, dead_t, raw_logits, w_basis)`（时间单位全为秒 s）。
 
         公式:
             K_t = 0.5*(K_lo + K_hi) + 0.5*(K_hi - K_lo) * tanh(scale * z_0)
-            w_basis = softmax(scale * z_{1:6}),   tau_t = sum_m w_{basis,m} * tau_m
+            w_basis = softmax(scale * z_{1:M})
+            tau_t = sum_m w_{basis,m} * tau_m (s),   dead_t = sum_m w_{basis,m} * dead_m (s)
         """
         if coal_recent_mean.ndim == 1:
             coal_recent_mean = coal_recent_mean[:, None]
@@ -235,16 +285,17 @@ class StateAdaptiveCoalFOPDT(nn.Module):
                 if extra.ndim == 1:
                     extra = extra[:, None]
             feats.append(extra)
-        raw_logits = self.scheduler(torch.cat(feats, dim=-1))  # [B, 7]
+        raw_logits = self.scheduler(torch.cat(feats, dim=-1))  # [B, 1 + M]
 
         cfg = self.cfg
         scaled = cfg.state_logit_scale * raw_logits
         k_center = 0.5 * (cfg.gain_low + cfg.gain_high)
         k_half = 0.5 * (cfg.gain_high - cfg.gain_low)
         k_t = (k_center + k_half * torch.tanh(scaled[:, 0])).clamp(cfg.gain_low, cfg.gain_high)
-        w_basis = F.softmax(scaled[:, 1:], dim=-1)  # [B, 6]
+        w_basis = F.softmax(scaled[:, 1:], dim=-1)  # [B, M]
         tau_t = torch.matmul(w_basis, self.multi_basis_taus.to(k_t.dtype))
-        return k_t, tau_t, raw_logits, w_basis
+        dead_t = torch.matmul(w_basis, self.multi_basis_deads.to(k_t.dtype))
+        return k_t, tau_t, dead_t, raw_logits, w_basis
 
     def params(
         self,
@@ -253,8 +304,8 @@ class StateAdaptiveCoalFOPDT(nn.Module):
         coal_recent_std: torch.Tensor,
         state_extra: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """生成状态自适应总增益 `K_t`、等效时间常数 `tau_t` 与一阶惯性系数 `alpha_t`。"""
-        k_t, tau_t, _, _ = self._params_and_basis(
+        """生成状态自适应总增益 `K_t`、等效时间常数 `tau_t` (s) 与一阶惯性系数 `alpha_t`。"""
+        k_t, tau_t, _, _, _ = self._params_and_basis(
             context, coal_recent_mean, coal_recent_std, state_extra=state_extra
         )
         alpha_t = torch.exp(-self.cfg.dt_seconds / tau_t)
@@ -271,12 +322,58 @@ class StateAdaptiveCoalFOPDT(nn.Module):
 
         公式: S_φ(s_0) = K_t * (w_basis @ multi_basis_bank)
         """
-        k_t, tau_t, _, w_basis = self._params_and_basis(
+        k_t, tau_t, _, _, w_basis = self._params_and_basis(
             context, coal_recent_mean, coal_recent_std, state_extra=state_extra
         )
         step_seq_full = k_t[:, None] * torch.matmul(w_basis, self.multi_basis_bank.to(k_t.dtype))
         alpha_t = torch.exp(-self.cfg.dt_seconds / tau_t)
         return step_seq_full, k_t, tau_t, alpha_t
+
+    def compute_inflight_convolution(
+        self,
+        coal_hist: torch.Tensor,
+        k_t: torch.Tensor,
+        w_basis: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """对历史最后 H 步（15min）已入炉煤量增量执行因果阶跃尾迹卷积，生成未来 60 步在途余热序列。
+
+        计算公式：
+            Δu_norm(-j) = uf(L-1-j) - uf(L-2-j),   j ∈ {0, ..., H-2}
+            Ψ_inflight[b, m, k] = sum_{j=0}^{H-2} W_tail[m, k, j] * Δu_norm[b, j]
+            C_inflight[b, k] = sum_{m=1}^{M} w_basis[b, m] * Ψ_inflight[b, m, k]
+            ΔT_inflight_c[b, k] = K_t[b] * coal_scale_tph * C_inflight[b, k]
+        返回 `(inflight_seq [B, H, 4], inflight_delta_c [B, H])`。
+        """
+        b = coal_hist.shape[0]
+        h = self.cfg.horizon_steps
+        tail_len = h - 1
+        if tail_len <= 0 or coal_hist.shape[1] < 2:
+            return (
+                torch.zeros(b, h, 4, device=coal_hist.device, dtype=coal_hist.dtype),
+                torch.zeros(b, h, device=coal_hist.device, dtype=coal_hist.dtype),
+            )
+        uf = coal_hist[:, :, 0]
+        du_all = uf[:, 1:] - uf[:, :-1]  # [B, L-1]
+        if du_all.shape[1] >= tail_len:
+            du_recent = du_all[:, -tail_len:]
+        else:
+            du_recent = F.pad(du_all, (tail_len - du_all.shape[1], 0), value=0.0)
+        # 翻转为 j=0 对应最新一步 Δu(0) = u(0) - u(-1)，j=H-2 对应最老一步
+        du_lag = du_recent.flip(dims=[1])  # [B, H-1]
+        kernel = self.inflight_tail_kernel.to(device=du_lag.device, dtype=du_lag.dtype)  # [M, H, H-1]
+        psi_all = torch.einsum("mhk,bk->bmh", kernel, du_lag)  # [B, M, H]
+
+        if self.n_dead * self.n_tau == self.n_bases and self.n_tau == 3:
+            psi_grid = psi_all.view(b, self.n_dead, self.n_tau, h)
+            psi_3tau = psi_grid.mean(dim=1).transpose(1, 2)  # [B, H, 3] (快/中/慢三档响应时间在途曲线)
+        else:
+            psi_mean = psi_all.mean(dim=1, keepdim=True).transpose(1, 2)
+            psi_3tau = psi_mean.expand(b, h, 3)
+
+        c_inflight = torch.einsum("bm,bmh->bh", w_basis.to(psi_all.dtype), psi_all)  # [B, H]
+        inflight_seq = torch.cat([psi_3tau, c_inflight.unsqueeze(-1)], dim=-1)  # [B, H, 4]
+        inflight_delta_c = k_t[:, None].to(c_inflight.dtype) * (c_inflight * self.cfg.coal_scale_tph)
+        return inflight_seq, inflight_delta_c
 
     def prior_loss(
         self,
@@ -284,12 +381,14 @@ class StateAdaptiveCoalFOPDT(nn.Module):
         tau_t: torch.Tensor,
         raw_logits: torch.Tensor,
         basis_weights: torch.Tensor,
+        dead_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """物理先验中心锚定 + 15% 边距排斥 + Logit L2 + 基权重 KL 熵防坍塌正则。
+        """动态读取配置的物理先验中心锚定 + 15% 边距排斥 + 滞后软锚定 + Logit L2 + 基权重 KL 熵防坍塌正则。
 
         公式:
             L_prior = ((K_t - K_ref)/K_ref)^2 + 0.25*bound(K_t)
-                    + ((τ_t - 185)/185)^2 + 0.25*bound(τ_t)
+                    + ((τ_t - τ_ref)/τ_ref)^2 + 0.25*bound(τ_t)
+                    + 0.25*((θ_t - θ_ref)/θ_ref)^2
                     + 0.05*mean(raw_logits^2) + 0.10*KL(w_basis || Uniform)
         """
         cfg = self.cfg
@@ -301,13 +400,21 @@ class StateAdaptiveCoalFOPDT(nn.Module):
             + F.relu(k_t - (cfg.gain_high - k_margin)).square()
         ).mean() / (k_margin ** 2)
 
-        tau_ref = 185.0
-        tau_anchor = ((tau_t - tau_ref) / tau_ref).square().mean()
-        t_margin = 0.15 * (280.0 - 110.0)
+        tau_lo = float(cfg.tau_low)
+        tau_hi = float(cfg.tau_high)
+        tau_ref = 0.5 * (tau_lo + tau_hi)
+        tau_anchor = ((tau_t - tau_ref) / max(tau_ref, 1.0)).square().mean()
+        t_margin = 0.15 * max(tau_hi - tau_lo, 1.0)
         t_bound = (
-            F.relu(110.0 + t_margin - tau_t).square()
-            + F.relu(tau_t - (280.0 - t_margin)).square()
+            F.relu(tau_lo + t_margin - tau_t).square()
+            + F.relu(tau_t - (tau_hi - t_margin)).square()
         ).mean() / (t_margin ** 2)
+
+        if dead_t is not None:
+            dead_ref = 0.5 * (float(cfg.dead_time_low) + float(cfg.dead_time_high))
+            dead_anchor = 0.25 * ((dead_t - dead_ref) / max(dead_ref, 1.0)).square().mean()
+        else:
+            dead_anchor = torch.tensor(0.0, device=k_t.device, dtype=k_t.dtype)
 
         n_b = float(basis_weights.shape[-1])
         kl_uniform = (
@@ -318,6 +425,7 @@ class StateAdaptiveCoalFOPDT(nn.Module):
             + 0.25 * k_bound
             + tau_anchor
             + 0.25 * t_bound
+            + dead_anchor
             + 0.05 * raw_logits.square().mean()
             + 0.10 * kl_uniform
         )
@@ -330,8 +438,9 @@ class StateAdaptiveCoalFOPDT(nn.Module):
         coal_recent_mean: torch.Tensor,
         coal_recent_std: torch.Tensor,
         state_extra: torch.Tensor | None = None,
+        coal_hist: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """合成实时阶跃序列并计算未来受迫响应 `forced_delta_c`。"""
+        """合成实时阶跃序列、计算未来受迫响应 `forced_delta_c` 及历史在途尾迹卷积序列。"""
         if candidate_future_coal.ndim != 2:
             raise ValueError("candidate_future_coal 形状应为 [batch, horizon]")
         if current_coal.ndim == 1:
@@ -339,20 +448,27 @@ class StateAdaptiveCoalFOPDT(nn.Module):
         if not (torch.isfinite(candidate_future_coal).all() and torch.isfinite(current_coal).all()):
             raise ValueError("煤量输入必须有限")
 
-        k_t, tau_t, raw_logits, w_basis = self._params_and_basis(
+        k_t, tau_t, dead_t, raw_logits, w_basis = self._params_and_basis(
             context, coal_recent_mean, coal_recent_std, state_extra=state_extra
         )
         step_seq_full = k_t[:, None] * torch.matmul(w_basis, self.multi_basis_bank.to(k_t.dtype))
         delta_u = candidate_future_coal - current_coal
         forced_delta = causal_linear_step_convolution(delta_u, step_seq_full)
 
-        return {
+        out: dict[str, torch.Tensor] = {
             "forced_delta_c": forced_delta,
             "step_response_full": step_seq_full,
             "k_t": k_t,
             "tau_t": tau_t,
-            "prior_loss": self.prior_loss(k_t, tau_t, raw_logits, w_basis),
+            "dead_time_t": dead_t,
+            "w_basis": w_basis,
+            "prior_loss": self.prior_loss(k_t, tau_t, raw_logits, w_basis, dead_t=dead_t),
         }
+        if coal_hist is not None:
+            inflight_seq, inflight_delta_c = self.compute_inflight_convolution(coal_hist, k_t, w_basis)
+            out["inflight_seq"] = inflight_seq
+            out["inflight_delta_c"] = inflight_delta_c
+        return out
 
 
 # ===========================================================================
@@ -561,8 +677,50 @@ class MultiScaleDilatedResBlock(nn.Module):
         return self.norm(x + out)
 
 
+def _build_matched_harmonic_bank(
+    history_steps: int = 240,
+    horizon_steps: int = 60,
+    dt_seconds: float = 15.0,
+    n_periods: int = 17,
+    period_low_s: float = 600.0,
+    period_high_s: float = 1800.0,
+    recency_tau_steps: float = 120.0,
+    ridge: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """预计算以历史末端 τ=0 为相位原点的 17 档连续周期匹配谐波滤波组 `(A_bank [M, 2, L], Phi_fut_rel [M, 2, H])`。
+    既彻底消除离散矩形窗 FFT 在非整除周期（如 17min/23min）下的窗口拼接相位断裂，
+    又通过单频独立求解 + 谱共振 Softmax 注意力避免多频联合最小二乘的拍频龙格发散。
+
+    计算公式（对第 m 个候选周期 P_m ∈ [600s, 1800s]）：
+        τ_hist = [-(L-1), ..., 0]^T,   τ_fut = [1, ..., H]^T,   w(τ) = exp(τ / recency_tau) / Z
+        Φ_hist,m(τ) = [cos(ω_m τ), sin(ω_m τ)],   Φ_fut_rel,m(k) = [cos(ω_m k) - 1, sin(ω_m k)]
+        A_m = (Φ_hist,m^T W Φ_hist,m + λ I_2)^{-1} Φ_hist,m^T W   ∈ R^{2 × L}
+    """
+    periods = torch.linspace(float(period_low_s), float(period_high_s), int(n_periods), dtype=torch.float64)
+    tau_hist = torch.arange(-(history_steps - 1), 1, dtype=torch.float64)  # [L], 末端为 0.0
+    tau_fut = torch.arange(1, horizon_steps + 1, dtype=torch.float64)      # [H]
+    w_rec = torch.exp(tau_hist / max(float(recency_tau_steps), 1.0))
+    w_rec = w_rec / w_rec.sum().clamp(min=1e-12)
+
+    a_list: list[torch.Tensor] = []
+    f_list: list[torch.Tensor] = []
+    eye2 = float(ridge) * torch.eye(2, dtype=torch.float64)
+    for p_s in periods:
+        omega = 2.0 * math.pi * float(dt_seconds) / max(float(p_s), 1.0)
+        phi_h = torch.stack([torch.cos(omega * tau_hist), torch.sin(omega * tau_hist)], dim=-1)  # [L, 2]
+        phi_f = torch.stack(
+            [torch.cos(omega * tau_fut) - 1.0, torch.sin(omega * tau_fut)], dim=-1
+        )  # [H, 2], τ=0 处严格为 0
+        w_phi = phi_h * w_rec[:, None]
+        gram = phi_h.transpose(0, 1) @ w_phi + eye2
+        a_m = torch.linalg.solve(gram, w_phi.transpose(0, 1))  # [2, L]
+        a_list.append(a_m.to(torch.float32))
+        f_list.append(phi_f.transpose(0, 1).to(torch.float32))  # [2, H]
+    return torch.stack(a_list, dim=0), torch.stack(f_list, dim=0)
+
+
 class FourierDilatedConvDecoder(nn.Module):
-    """连续傅里叶 Query + 工作点条件注入 + OLS 去趋势条件阻尼 FFT 先验 + replicate 空洞残差解码器，
+    """连续傅里叶 Query + 工作点条件注入 + 端点连续匹配谐波滤波组先验 + 60 步在途尾迹卷积注入 + replicate 空洞残差解码器，
     同步输出严格非交叉 `(P10, P50, P90)` 分位数风险带。
     """
 
@@ -577,12 +735,24 @@ class FourierDilatedConvDecoder(nn.Module):
             fourier_list.append(torch.sin(k * np.pi * tau))
             fourier_list.append(torch.cos(k * np.pi * tau))
         self.register_buffer("fourier_feats", torch.stack(fourier_list, dim=-1).unsqueeze(0))  # [1, H, 10]
+        a_bank, f_bank = _build_matched_harmonic_bank(
+            history_steps=cfg.history_steps,
+            horizon_steps=cfg.horizon_steps,
+            dt_seconds=cfg.dt_seconds,
+        )
+        self.register_buffer("harmonic_a_bank", a_bank, persistent=False)  # [M, 2, L]
+        self.register_buffer("harmonic_f_bank", f_bank, persistent=False)  # [M, 2, H]
 
         self.query_pos_proj = nn.Linear(10, cfg.d_model)
         self.recent_kinematics_proj = nn.Linear(3, cfg.d_model)
         self.op_point_proj = nn.Linear(2, cfg.d_model)
         nn.init.zeros_(self.op_point_proj.weight)
         nn.init.zeros_(self.op_point_proj.bias)
+
+        # 未来 60 步逐时间步对齐的历史在途煤粉尾迹卷积特征流 [B, H, 4] -> [B, H, d_model]
+        self.inflight_conv_proj = nn.Linear(4, cfg.d_model)
+        nn.init.zeros_(self.inflight_conv_proj.weight)
+        nn.init.zeros_(self.inflight_conv_proj.bias)
 
         self.dilated_blocks = nn.ModuleList(
             [
@@ -602,7 +772,8 @@ class FourierDilatedConvDecoder(nn.Module):
         self.wave_damp_logit = nn.Parameter(torch.tensor(-1.0))
 
     def extract_harmonic_wave_prior(self, temp_hist: torch.Tensor) -> torch.Tensor:
-        """从过去 60min 温度序列做 OLS 线性去趋势并提取 10~30min 主周期谐波外推先验：
+        """从过去 60min 温度序列做 OLS 线性去趋势并通过端点连续加权谐波岭回归提取 10~30min 周期外推先验：
+        - 消除矩形窗 FFT 在非整周期截断处的相位跳变；
         - 仅在振幅趋于收敛衰减（alpha_wave < 0.90）时激活远期指数阻尼；
         - 在持续震荡期（alpha_wave >= 0.90）保持衰减强度为 0，完整保留周期峰谷幅值。
         """
@@ -617,28 +788,37 @@ class FourierDilatedConvDecoder(nn.Module):
         n_grid = torch.arange(n_hist, device=x.device, dtype=torch.float32)
         n_c = n_grid - n_grid.mean()
         slope = (x_centered * n_c[None, :]).sum(dim=1, keepdim=True) / n_c.square().sum().clamp(min=1e-6)
-        x_for_fft = x_centered - slope * n_c[None, :]
+        x_detrend = x_centered - slope * n_c[None, :]
 
-        spec = torch.fft.rfft(x_for_fft, n=n_hist, dim=1)
-        max_bin = spec.shape[1] - 1
-        valid_bins = [k for k in (2, 3, 4, 5, 6) if k <= max_bin]
-        if not valid_bins:
-            return torch.zeros(x.shape[0], h, device=x.device, dtype=temp_hist.dtype)
+        if (
+            self.harmonic_a_bank.shape[2] == n_hist
+            and self.harmonic_f_bank.shape[2] == h
+        ):
+            a_bank = self.harmonic_a_bank.to(device=x.device, dtype=x_detrend.dtype)
+            f_bank = self.harmonic_f_bank.to(device=x.device, dtype=x_detrend.dtype)
+        else:
+            a_b, f_b = _build_matched_harmonic_bank(
+                history_steps=n_hist,
+                horizon_steps=h,
+                dt_seconds=self.cfg.dt_seconds,
+            )
+            a_bank = a_b.to(device=x.device, dtype=x_detrend.dtype)
+            f_bank = f_b.to(device=x.device, dtype=x_detrend.dtype)
 
-        k_bins = torch.tensor(valid_bins, device=x.device, dtype=torch.long)
-        spec_band = torch.index_select(spec, dim=1, index=k_bins)
-        t_idx = torch.arange(n_hist - 1, n_hist + h, device=x.device, dtype=torch.float32)
-        angles = 2.0 * np.pi * k_bins[:, None].float() * t_idx[None, :] / float(n_hist)
-        wave_all = (2.0 / float(n_hist)) * (
-            torch.matmul(spec_band.real, torch.cos(angles))
-            - torch.matmul(spec_band.imag, torch.sin(angles))
-        )
-        wave_fut = wave_all[:, 1:] - wave_all[:, 0:1]
+        # 公式: c_{b,m} = A_m @ x_detrend[b] ∈ R^2,   E_{b,m} = ||c_{b,m}||^2
+        #       w_{b,m} = softmax(12.0 * E_{b,m} / Var(x_detrend[b]))
+        #       wave_fut[b, k] = sum_{m=1}^{M} w_{b,m} * (c_{b,m}^T Φ_fut_rel,m(k))
+        coeff = torch.einsum("mkl,bl->bmk", a_bank, x_detrend)         # [B, M, 2]
+        amp_sq = coeff.square().sum(dim=-1)                            # [B, M]
+        var_x = x_detrend.square().mean(dim=-1, keepdim=True).clamp(min=1e-6)
+        w_spec = F.softmax(12.0 * amp_sq / var_x, dim=-1)              # [B, M]
+        y_candidates = torch.einsum("bmk,mkh->bmh", coeff, f_bank)     # [B, M, H]
+        wave_fut = (w_spec.unsqueeze(-1) * y_candidates).sum(dim=1)    # [B, H]
 
         if n_hist >= 80:
             recent_len = min(60, max(16, n_hist // 4))
-            early_std = x_for_fft[:, : n_hist - recent_len].std(dim=1, keepdim=True)
-            recent_std = x_for_fft[:, -recent_len:].std(dim=1, keepdim=True)
+            early_std = x_detrend[:, : n_hist - recent_len].std(dim=1, keepdim=True)
+            recent_std = x_detrend[:, -recent_len:].std(dim=1, keepdim=True)
             alpha_wave = (recent_std / early_std.clamp(min=1.5 / self.cfg.temperature_scale_c)).clamp(
                 0.25, 1.15
             )
@@ -675,14 +855,19 @@ class FourierDilatedConvDecoder(nn.Module):
         decoded_seq: torch.Tensor,
         origin_gate: torch.Tensor,
         temp_hist: torch.Tensor | None = None,
+        inflight_seq: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """执行空洞残差解码并输出严格非交叉 `(free_delta_c, lower_spread_c, upper_spread_c)`。
+        """将 60 步在途煤粉尾迹卷积序列逐拍注入空洞残差块，并输出严格非交叉 `(free_delta_c, lower_spread_c, upper_spread_c)`。
+        注：仅将 `inflight_seq` 注入空洞卷积层作为条件输入，不在输出端显式硬加 `inflight_delta_c`，避免与编码器历史特征重复叠加。
 
         公式:
-            free = (raw_0 + scale * wave_prior) * temp_scale * origin_gate
+            h_in(k) = decoded_seq(k) + W_inflight * Ψ_inflight(k)
+            free = (raw_0 + γ_wave * wave_prior) * temp_scale * origin_gate
             spread_lo/hi = softplus(raw_1/2) * (0.5 * temp_scale) * origin_gate >= 0
         """
         h = decoded_seq
+        if inflight_seq is not None:
+            h = h + self.inflight_conv_proj(inflight_seq.to(h.dtype))
         for block in self.dilated_blocks:
             h = block(h)
         raw_out = self.out_head(h)
@@ -708,16 +893,52 @@ _LEGACY_ARCHIVE_KEY_PREFIXES: tuple[str, ...] = (
     "coal_response.tau_grid",
     "coal_response.running_logit_mean",
     "coal_response.num_batches_tracked",
+    "decoder.inflight_prior_scale",
 )
 
 
 def load_v8_state_dict(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
-    """加载 V8 模型权重，兼容早期归档中已废弃且不参与计算的冗余缓存键。"""
+    """加载 V8 / V8.1 模型权重，自动兼容早期归档中已废弃的缓存键以及 6-基 -> 12-基正交阶跃库的平滑升级。"""
     filtered = {
         k: v
         for k, v in state_dict.items()
         if not (k == "query" or k.startswith(_LEGACY_ARCHIVE_KEY_PREFIXES[1:]))
     }
+    model_sd = model.state_dict()
+
+    # 兼容旧 6-基归档权重 (dead∈{15s,30s} × 3档tau) 加载至 12-基正交模型 (dead∈{15s,30s,45s,60s} × 3档tau)
+    w_key = "coal_response.scheduler.2.weight"
+    b_key = "coal_response.scheduler.2.bias"
+    if (
+        w_key in filtered
+        and w_key in model_sd
+        and filtered[w_key].shape[0] == 7
+        and model_sd[w_key].shape[0] == 13
+    ):
+        old_w = filtered[w_key]
+        old_b = filtered[b_key]
+        new_w = torch.zeros_like(model_sd[w_key], device=old_w.device, dtype=old_w.dtype)
+        new_b = torch.full_like(model_sd[b_key], -20.0, device=old_b.device, dtype=old_b.dtype)
+        new_w[:7] = old_w
+        new_b[:7] = old_b
+        filtered[w_key] = new_w
+        filtered[b_key] = new_b
+
+    for buf_key in ("coal_response.multi_basis_bank", "coal_response.multi_basis_taus"):
+        if (
+            buf_key in filtered
+            and buf_key in model_sd
+            and filtered[buf_key].shape != model_sd[buf_key].shape
+        ):
+            filtered[buf_key] = model_sd[buf_key].clone()
+
+    for opt_key in (
+        "decoder.inflight_conv_proj.weight",
+        "decoder.inflight_conv_proj.bias",
+    ):
+        if opt_key not in filtered and opt_key in model_sd:
+            filtered[opt_key] = model_sd[opt_key].clone()
+
     model.load_state_dict(filtered, strict=True)
 
 
@@ -788,6 +1009,7 @@ class ControlOrientedForecaster(nn.Module):
             coal_recent_mean,
             coal_recent_std,
             state_extra=state_extra,
+            coal_hist=coal_hist,
         )
         forced_delta = forced["forced_delta_c"]
 
@@ -809,7 +1031,10 @@ class ControlOrientedForecaster(nn.Module):
         decoded = q + self.fused_attn_drop(a_f)
 
         free, lower_spread, upper_spread = self.decoder.forward_with_quantiles(
-            decoded, self.origin_gate, temp_hist=temp_hist
+            decoded,
+            self.origin_gate,
+            temp_hist=temp_hist,
+            inflight_seq=forced.get("inflight_seq"),
         )
 
         forced_used = forced_delta.detach() if detach_forced else forced_delta
@@ -827,6 +1052,9 @@ class ControlOrientedForecaster(nn.Module):
             "step_response_full": forced["step_response_full"],
             "k_t": forced["k_t"],
             "tau_t": forced["tau_t"],
+            "dead_time_t": forced["dead_time_t"],
+            "inflight_seq": forced.get("inflight_seq"),
+            "inflight_delta_c": forced.get("inflight_delta_c"),
             "prior_loss": forced["prior_loss"],
         }
 
@@ -836,12 +1064,12 @@ class ControlOrientedForecaster(nn.Module):
 # ===========================================================================
 
 def causal_hilbert_phase(t_hist: np.ndarray, cfg: ForecastConfig) -> np.ndarray:
-    """因果希尔伯特正交相位提取：返回 `[history_steps, 2]` 的归一化 `(in_phase, quadrature)`。"""
+    """因果希尔伯特正交相位提取（NumPy 离线诊断等价接口，慢窗口统一为 40）：返回 `[history_steps, 2]` 的 `(in_phase, quadrature)`。"""
     t = np.asarray(t_hist, dtype=np.float32)
     if t.shape != (cfg.history_steps,):
         raise ValueError("温度历史长度不匹配")
     alpha_fast = 2.0 / (min(8, cfg.history_steps) + 1.0)
-    alpha_slow = 2.0 / (min(48, cfg.history_steps) + 1.0)
+    alpha_slow = 2.0 / (min(40, cfg.history_steps) + 1.0)
     fast = np.empty_like(t)
     slow = np.empty_like(t)
     fast[0], slow[0] = t[0], t[0]
@@ -860,20 +1088,30 @@ def causal_hilbert_phase(t_hist: np.ndarray, cfg: ForecastConfig) -> np.ndarray:
 def build_temp_features_v8(
     t_hist: np.ndarray, sp_hist: np.ndarray, cfg: ForecastConfig
 ) -> np.ndarray:
-    """构造 V8 5 通道因果温度+控制误差特征 `[rel, dt1, dt2, (T-SP)/50, (T-mean_60m)/50]`。"""
+    """构造 V8.1 5 通道因果温度+控制误差特征 `[rel, dt1_10, t_mean_rel, (T-SP)/50, d(T-SP)/10]`。
+
+    公式：
+        Ch0: (T(t) - T(L-1)) / 50.0                  (相对当前起点温变)
+        Ch1: clip(diff(T) / 10.0, -5.0, 5.0)         (15s 瞬时升温速率，量纲 O(1))
+        Ch2: clip((T(t) - mean(T)) / 50.0, -6.0, 6.0)(去均值周期摆动)
+        Ch3: clip((T(t) - SP(t)) / 50.0, -6.0, 6.0)  (相对设定值温偏)
+        Ch4: clip(diff(T - SP) / 10.0, -5.0, 5.0)    (温偏变化率，PID 微分驱动源)
+    """
     t = np.asarray(t_hist, dtype=np.float32)
     sp = np.nan_to_num(np.asarray(sp_hist, dtype=np.float32), nan=900.0, posinf=1050.0, neginf=750.0)
     if t.shape != (cfg.history_steps,) or sp.shape != (cfg.history_steps,):
         raise ValueError("温度或设定值历史长度不匹配")
     inv_scale = 1.0 / max(cfg.temperature_scale_c, 1.0)
+    inv_diff_scale = 1.0 / 10.0
     rel = (t - t[-1]) * inv_scale
     dt1 = np.zeros_like(t)
-    dt1[1:] = np.diff(t) * inv_scale
-    dt2 = np.zeros_like(t)
-    dt2[1:] = np.diff(dt1)
-    t_sp = np.clip((t - sp) * inv_scale, -6.0, 6.0)
+    dt1[1:] = np.clip(np.diff(t) * inv_diff_scale, -5.0, 5.0)
     t_mean_rel = np.clip((t - float(t.mean())) * inv_scale, -6.0, 6.0)
-    return np.stack([rel, dt1, dt2, t_sp, t_mean_rel], axis=-1).astype(np.float32)
+    err = t - sp
+    t_sp = np.clip(err * inv_scale, -6.0, 6.0)
+    dt_sp = np.zeros_like(t)
+    dt_sp[1:] = np.clip(np.diff(err) * inv_diff_scale, -5.0, 5.0)
+    return np.stack([rel, dt1, t_mean_rel, t_sp, dt_sp], axis=-1).astype(np.float32)
 
 
 def build_coal_features(u_hist: np.ndarray, cfg: ForecastConfig) -> np.ndarray:
@@ -916,7 +1154,7 @@ def coal_recent_stats(u_hist: np.ndarray, cfg: ForecastConfig) -> tuple[float, f
     recent = u_hist[-12:]
     return (
         float((recent.mean() - cfg.coal_mean_tph) / cfg.coal_scale_tph),
-        float((u_hist[-cfg.coal_std_window :] - cfg.coal_mean_tph).std() / cfg.coal_scale_tph),
+        float(u_hist[-cfg.coal_std_window :].std() / cfg.coal_scale_tph),
     )
 
 
@@ -1057,8 +1295,9 @@ def build_exogenous_and_balance_features_v8(
     sp_hist: np.ndarray,
     cfg: ForecastConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """构造 V8 防漂移 26 维外生+热平衡特征 `[L, 26]` 与 5 维慢变负荷态 `state_extra` `[5]`：
-    - 通道 0~1: 稳态净超额煤量 `(u - u_eq)/scale` 与稳态基准变化 `(u_eq - u_eq[-1])/scale`；
+    """构造 V8.1 防漂移 26 维外生+因果自适应去漂移热平衡特征 `[L, 26]` 与 5 维慢变负荷态 `state_extra` `[5]`：
+    - 通道 0: 扣除 30min (120步) 因果滚动慢变煤质/风温基线 `r_slow(t)` 后的瞬态净超额煤量 `(r(t) - r_slow(t))/scale`；
+    - 通道 1: 稳态负荷需求变化与慢变煤质基线演化 `((u_eq(t) - u_eq[-1]) + 0.5*(r_slow(t) - r_slow[0]))/scale`；
     - 通道 2~25: 8 个动态测点各自的 `[窗口去均值, 相对终点, 1min因果差分斜率]`；
     - `state_extra`: `[入窑投料, 替代燃料, 分料阀, 15min温波std, 起点温偏(T-SP)/50]`。
     """
@@ -1070,12 +1309,22 @@ def build_exogenous_and_balance_features_v8(
     if u.shape != (l_steps,) or t.shape != (l_steps,) or sp.shape != (l_steps,):
         raise ValueError("raw_exog9_win, u_hist, t_hist, sp_hist 长度必须一致")
 
-    b0, b_kf, b_af = cfg.heat_balance_beta
+    # 公式: u_eq(t) = β0 + β_kf * kf(t) + β_af * af(t)
+    #       r(t) = u(t) - u_eq(t),   r_slow(t) = CausalMA_{120}(r)(t)
+    #       ch0(t) = clip((r(t) - r_slow(t)) / coal_scale, -6, 6)
+    b0, b_kf, b_af = cfg.heat_balance_beta[:3]
     u_eq = (b0 + b_kf * ex[:, 0] + b_af * ex[:, 1]).astype(np.float32)
+    raw_imb = (u - u_eq).astype(np.float64)
+    cs_imb = np.r_[0.0, np.cumsum(raw_imb)]
+    end_idx = np.arange(1, l_steps + 1, dtype=np.int64)
+    start_idx = np.maximum(0, end_idx - min(120, l_steps))
+    r_slow = ((cs_imb[end_idx] - cs_imb[start_idx]) / (end_idx - start_idx)).astype(np.float32)
+    transient_imb = raw_imb.astype(np.float32) - r_slow
+
     inv_coal = 1.0 / max(cfg.coal_scale_tph, 1.0)
     chans: list[np.ndarray] = [
-        np.clip((u - u_eq) * inv_coal, -6.0, 6.0),
-        np.clip((u_eq - u_eq[-1]) * inv_coal, -6.0, 6.0),
+        np.clip(transient_imb * inv_coal, -6.0, 6.0),
+        np.clip(((u_eq - u_eq[-1]) + 0.5 * (r_slow - r_slow[0])) * inv_coal, -6.0, 6.0),
     ]
     lag = min(4, max(l_steps - 1, 0))
     for col_idx, scale in _DYNAMIC_EXOG_V8_SPECS:
@@ -1121,6 +1370,7 @@ __all__ = [
     "build_coal_features",
     "build_dmc_first_move_gain",
     "build_exogenous_and_balance_features_v8",
+    "build_inflight_tail_kernel",
     "build_multi_lag_step_basis_bank",
     "build_temp_features_v8",
     "calibrate_controller_scale",

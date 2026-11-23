@@ -27,16 +27,23 @@ def pinball_quantile_loss(
     pred_q90: torch.Tensor,
     target: torch.Tensor,
     weights: torch.Tensor | None = None,
+    include_q50: bool = True,
 ) -> torch.Tensor:
-    """计算 (q10, q50, q90) 三分位数标准弹球损失（Pinball Loss），约束温度风险带经验覆盖率。
+    """计算 (q10, q50, q90) 分位数标准弹球损失（Pinball Loss），约束温度风险带经验覆盖率。
+    当 `include_q50=False` 时仅优化上下界 `(q10, q90)` 风险带宽，不干扰主预测轨迹 `q50`。
 
     计算公式：
         e = y - y_hat_q
-        L_q(y, y_hat_q) = max(q * e, (q - 1) * e),   q ∈ {0.10, 0.50, 0.90}
-        L_pinball = (1 / 3) * sum_{q} mean(w * L_q)
+        L_q(y, y_hat_q) = max(q * e, (q - 1) * e),   q ∈ {0.10, (0.50), 0.90}
+        L_pinball = mean_q mean(w * L_q)
     """
+    pairs: tuple[tuple[float, torch.Tensor], ...] = (
+        ((0.10, pred_q10), (0.50, pred_q50), (0.90, pred_q90))
+        if include_q50
+        else ((0.10, pred_q10), (0.90, pred_q90))
+    )
     total = torch.tensor(0.0, device=target.device, dtype=target.dtype)
-    for q, pred in ((0.10, pred_q10), (0.50, pred_q50), (0.90, pred_q90)):
+    for q, pred in pairs:
         err = target - pred
         pb = torch.maximum(q * err, (q - 1.0) * err)
         if weights is not None:
@@ -45,7 +52,7 @@ def pinball_quantile_loss(
                 w = w[None, :]
             pb = pb * w
         total = total + pb.mean()
-    return total / 3.0
+    return total / float(len(pairs))
 
 
 class V8TrajectoryLoss(nn.Module):
@@ -62,16 +69,16 @@ class V8TrajectoryLoss(nn.Module):
     def __init__(
         self,
         horizon: int = 60,
-        high_threshold_c: float = 950.0,
+        high_threshold_c: float = 930.0,
         low_threshold_c: float = 880.0,
         event_weight: float = 0.60,
         corr_weight: float = 6.0,
         trend_weight: float = 0.45,
-        amp_weight: float = 1.35,
+        amp_weight: float = 1.00,
         win_bias_weight: float = 0.45,
-        horizon_bias_weight: float = 2.0,
+        horizon_bias_weight: float = 2.5,
         origin_weight: float = 1.0,
-        huber_delta_c: float = 4.0,
+        huber_delta_c: float = 8.0,
         max_step_c: float = 6.0,
     ):
         super().__init__()
@@ -116,7 +123,7 @@ class V8TrajectoryLoss(nn.Module):
         far_huber = (point * w).mean()
 
         # (2) 双向对称有界工艺红线越界惩罚:
-        # 公式: red_mask = (T_true >= 950 | T_true <= 880) | (T_pred >= 950 | T_pred <= 880)
+        # 公式: red_mask = (T_true >= 930 | T_true <= 880) | (T_pred >= 930 | T_pred <= 880)
         #       sym_redline = sum(point * red_mask * w) / max(sum(red_mask), 0.10 * B * H)
         true_red = (abs_true >= self.high) | (abs_true <= self.low)
         pred_red = (abs_pred >= self.high) | (abs_pred <= self.low)
@@ -443,7 +450,7 @@ def match_turns_one_to_one(
 def kpi_metrics(
     pred_abs: np.ndarray,
     true_abs: np.ndarray,
-    high_c: float = 950.0,
+    high_c: float = 930.0,
     low_c: float = 880.0,
     max_turn_tol_steps: int = 8,
 ) -> dict:
@@ -571,6 +578,7 @@ def virtual_step_check(
         )["forced_delta_c"]
         k_t = base_out["k_t"]
         tau_t = base_out["tau_t"]
+        dead_t = base_out.get("dead_time_t", torch.full_like(tau_t, 22.5))
         step_seq_full = base_out["step_response_full"]
 
     base_force = base_out["forced_delta_c"]
@@ -590,6 +598,8 @@ def virtual_step_check(
         "k_t_std": float(k_t.std()) if k_t.numel() > 1 else 0.0,
         "tau_t_mean": float(tau_t.mean()),
         "tau_t_std": float(tau_t.std()) if tau_t.numel() > 1 else 0.0,
+        "dead_t_mean": float(dead_t.mean()),
+        "dead_t_std": float(dead_t.std()) if dead_t.numel() > 1 else 0.0,
         "step_response_mid_mean_c": float(step_seq_full[:, mid_idx].mean()),
         "step_response_mid_std_c": (
             float(step_seq_full[:, mid_idx].std()) if step_seq_full.shape[0] > 1 else 0.0
@@ -692,7 +702,6 @@ def calibrate_controller_scale(
     控制律公式：
         Δu(t) = c_de0*Δe(t) + c_de1*Δe(t-1) + c_e*e(t) + c_u*Δu(t-1) + w_dmc*Δu_dmc(t)
     """
-    del dt_s
     temp = np.asarray(temp, dtype=np.float64)
     sp = np.asarray(sp, dtype=np.float64)
     feed_set = np.asarray(feed_set, dtype=np.float64)
@@ -718,13 +727,21 @@ def calibrate_controller_scale(
         & (np.abs(du[2:]) < 5.0)
         & (np.abs(de[2:]) < 25.0)
     )
+    # 控制律公式（PID + DMC 权重各 0.5 同构标定）：
+    #     Δu(t) = c_de0*Δe(t) + c_de1*Δe(t-1) + β_e*e(t) + c_u*Δu(t-1)
+    #     其中稳态误差总反馈系数 β_e 严格按 0.5:0.5 拆分为 PID 积分项 c_e = 0.5*β_e
+    #     与 DMC 预测项 w_dmc = -0.5*β_e / sum(k_dmc)，确保标定与 60 步闭环滚推 100% 同构。
+    k_dmc = build_dmc_first_move_gain(dt_s=dt_s)
+    g_dmc_sum = max(float(np.sum(k_dmc)), 1e-4)
+
     if int(m.sum()) < 50:
+        beta_e_default = -0.006
         return {
             "c_de0": -0.11,
             "c_de1": 0.05,
-            "c_e": -0.003,
+            "c_e": 0.5 * beta_e_default,
             "c_u": 0.45,
-            "w_dmc": 0.05,
+            "w_dmc": (-0.5 * beta_e_default) / g_dmc_sum,
             "ctrl_scale": 0.11,
             "train_du_corr": 0.0,
             "train_du_rmse": 0.0,
@@ -737,10 +754,14 @@ def calibrate_controller_scale(
 
     c_de0 = float(min(-0.02, beta[0]))
     c_de1 = float(np.clip(beta[1], -0.5, 0.5))
-    c_e = float(min(-0.002, beta[2]))
+    beta_e = float(min(-0.004, beta[2]))
+    c_e = float(0.5 * beta_e)
+    w_dmc = float((-0.5 * beta_e) / g_dmc_sum)
     c_u = float(np.clip(beta[3], 0.0, 0.70))
 
-    y_hat = c_de0 * x_mat[:, 0] + c_de1 * x_mat[:, 1] + c_e * x_mat[:, 2] + c_u * x_mat[:, 3]
+    # 一步同构预测：c_e * e + w_dmc * (-g_dmc_sum * e) == beta_e * e
+    eff_ce = c_e - w_dmc * g_dmc_sum
+    y_hat = c_de0 * x_mat[:, 0] + c_de1 * x_mat[:, 1] + eff_ce * x_mat[:, 2] + c_u * x_mat[:, 3]
     corr = (
         float(np.corrcoef(y_vec, y_hat)[0, 1])
         if np.std(y_hat) > 1e-8 and np.std(y_vec) > 1e-8
@@ -752,7 +773,7 @@ def calibrate_controller_scale(
         "c_de1": c_de1,
         "c_e": c_e,
         "c_u": c_u,
-        "w_dmc": 0.05,
+        "w_dmc": w_dmc,
         "ctrl_scale": abs(c_de0),
         "train_du_corr": corr,
         "train_du_rmse": rmse,
@@ -768,8 +789,9 @@ def evaluate_controller_fit(
     auto_mask: np.ndarray,
     params: dict[str, float],
     time_ns: np.ndarray | None = None,
+    dt_s: float = 15.0,
 ) -> float:
-    """在指定集合上验证一步控制器动作预测与真实控制输出的相关系数 `corr(Δu_true, Δu_hat)`。"""
+    """在指定集合上验证一步控制器动作预测与真实控制输出的相关系数 `corr(Δu_true, Δu_hat)`（含 DMC 同构项）。"""
     e = np.asarray(temp, dtype=np.float64) - np.asarray(sp, dtype=np.float64)
     du = np.diff(np.asarray(feed_set, dtype=np.float64))
     de = np.diff(e)
@@ -791,10 +813,12 @@ def evaluate_controller_fit(
     )
     if int(m.sum()) < 20:
         return 0.0
+    g_dmc_sum = float(np.sum(build_dmc_first_move_gain(dt_s=dt_s)))
+    eff_ce = float(params["c_e"]) - float(params.get("w_dmc", 0.0)) * g_dmc_sum
     y_hat = (
         params["c_de0"] * de[2:][m]
         + params["c_de1"] * de[1:-1][m]
-        + params["c_e"] * e[3:][m]
+        + eff_ce * e[3:][m]
         + params["c_u"] * du[1:-1][m]
     )
     y_true = du[2:][m]

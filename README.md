@@ -8,6 +8,8 @@
 
 ## 一、V8 核心架构
 
+![V8 网络结构示意图](./model_1116/sa208_control_forecast_v8/v8_architecture.png)
+
 模型遵循控制导向物理二分结构：
 
 $$\hat{y}(t+h) - T(t) = \underbrace{\Delta \hat{T}_{\text{free}}(t+h)}_{\text{自由扰动响应}} + \underbrace{\Delta \hat{T}_{\text{forced}}(t+h \mid \Delta u)}_{\text{尾煤强迫响应}}$$
@@ -51,18 +53,18 @@ python3 -m pytest -v test_control_forecast.py
 
 ```bash
 python3 model_1116/train_control_forecast.py \
-  --npz /opt/wwl_temp/fjl_temp_rl/fjl_v6_dataset.npz \
-  --out-dir model_1116/sa208_control_forecast_v8 \
+  --csv /opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv \
+  --output model_1116/sa208_control_forecast_v8_2 \
   --eval-blind-test
 ```
 
 ---
 
-## 四、V8 锁定模型关键指标（闭环仿真验证）
+## 四、V8.2 最新锁定模型关键指标（闭环仿真验证）
 
-数据源：`sa208_control_forecast_v8`（[validation_metrics.json](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/validation_metrics.json)、[blind_test_comparison.json](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/blind_test_comparison.json)）。
+数据源：`sa208_control_forecast_v8_2`（[validation_metrics.json](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8_2/validation_metrics.json)、[blind_metrics.json](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8_2/blind_metrics.json)）。
 
-| 数据集 | 样本数 | V8 加权 RMSE | MR 基线 RMSE | Skill Score | Pearson r | 端点方向准确率 | P10–P90 覆盖率 |
+| 数据集 | 样本数 | V8.2 加权 RMSE | MR 基线 RMSE | Skill Score | Pearson r | 端点方向准确率 | P10–P90 覆盖率 |
 |---|---|---|---|---|---|---|---|
-| **Dev 验证集** | 3,960 | **21.822 ℃** | 24.127 ℃ | **+0.1820** | 0.4534 | 76.20% | 76.51% (交叉率 0.0%) |
-| **Blind 盲测集** | 5,265 | **27.136 ℃** | 30.458 ℃ | **+0.2063** | 0.5431 | 73.55% | 77.04% (交叉率 0.0%) |
+| **Dev 验证集** | 3,302 | **21.982 ℃** | 24.388 ℃ | **+0.1876** | **0.4607** | 75.63% | 76.06% (交叉率 0.0%) |
+| **Blind 盲测集** | 5,265 | **26.797 ℃** | 30.883 ℃ | **+0.2471** | **0.5617** | **74.56%** | 74.38% (交叉率 0.0%) |

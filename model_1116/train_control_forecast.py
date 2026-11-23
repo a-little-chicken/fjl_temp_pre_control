@@ -102,11 +102,14 @@ class WindowDataset(Dataset):
 
         # 全局预计算差分与前缀和，确保 __getitem__ 以 O(L) 完成切片且严格因果隔离
         inv_t_scale = 1.0 / max(config.temperature_scale_c, 1.0)
+        inv_diff_scale = 1.0 / 10.0
         self._t_scaled = self.temp * inv_t_scale
         self._dt1 = np.zeros_like(self.temp)
-        self._dt1[1:] = np.diff(self._t_scaled)
-        self._dt2 = np.zeros_like(self.temp)
-        self._dt2[1:] = np.diff(self._dt1)
+        self._dt1[1:] = np.clip(np.diff(self.temp) * inv_diff_scale, -5.0, 5.0)
+        err_all = self.temp - self.sp
+        self._t_sp = np.clip(err_all * inv_t_scale, -6.0, 6.0)
+        self._dt_sp = np.zeros_like(self.temp)
+        self._dt_sp[1:] = np.clip(np.diff(err_all) * inv_diff_scale, -5.0, 5.0)
 
         inv_u_scale = 1.0 / config.coal_scale_tph
         self._uf = (self.coal - config.coal_mean_tph) * inv_u_scale
@@ -131,22 +134,19 @@ class WindowDataset(Dataset):
         return len(self.origins)
 
     def _fast_temp_features(self, s_idx: int, e_idx: int) -> np.ndarray:
-        """切片构造 5 通道因果温度+温偏特征 `[rel, dt1, dt2, (T-SP)/50, (T-mean_60m)/50]`。"""
+        """切片构造 5 通道因果温度+温偏特征 `[rel, dt1_10, t_mean_rel, (T-SP)/50, d(T-SP)/10]`（与 build_temp_features_v8 严格一致）。"""
         t_win = self._t_scaled[s_idx:e_idx]
         rel = t_win - t_win[-1]
         dt1 = self._dt1[s_idx:e_idx].copy()
         dt1[0] = 0.0
-        dt2 = self._dt2[s_idx:e_idx].copy()
-        dt2[0] = 0.0
-        if len(dt2) > 1:
-            dt2[1] = dt1[1]
 
         inv_s = 1.0 / max(self.config.temperature_scale_c, 1.0)
         t_raw = self.temp[s_idx:e_idx]
-        sp_raw = self.sp[s_idx:e_idx]
-        t_sp = np.clip((t_raw - sp_raw) * inv_s, -6.0, 6.0)
         t_mean_rel = np.clip((t_raw - float(t_raw.mean())) * inv_s, -6.0, 6.0)
-        return np.stack([rel, dt1, dt2, t_sp, t_mean_rel], axis=-1).astype(np.float32)
+        t_sp = self._t_sp[s_idx:e_idx]
+        dt_sp = self._dt_sp[s_idx:e_idx].copy()
+        dt_sp[0] = 0.0
+        return np.stack([rel, dt1, t_mean_rel, t_sp, dt_sp], axis=-1).astype(np.float32)
 
     def _fast_coal_features(self, s_idx: int, e_idx: int) -> np.ndarray:
         """基于前缀和在 O(L) 内构造 5 通道因果尾煤特征 `[uf, pulse, mean_30m, std_5m, sat]`。"""
@@ -211,7 +211,7 @@ class WindowDataset(Dataset):
 
         inv_u_scale = 1.0 / cfg.coal_scale_tph
         m = float((u_hist[-12:].mean() - cfg.coal_mean_tph) * inv_u_scale)
-        s = float((u_hist[-cfg.coal_std_window :] - cfg.coal_mean_tph).std() * inv_u_scale)
+        s = float(u_hist[-cfg.coal_std_window :].std() * inv_u_scale)
 
         e_cur = float(self.temp[i] - self.sp[i])
         e_prev = float(self.temp[i - 1] - self.sp[i - 1]) if i > 0 else e_cur
@@ -643,6 +643,7 @@ def _collect_loader_outputs(
         "time",
         "k_t",
         "tau_t",
+        "dead_time_t",
         "step_response_full",
     ]
     acc: dict[str, list[np.ndarray]] = {k: [] for k in keys}
@@ -698,6 +699,8 @@ def _collect_loader_outputs(
         acc["time"].append(batch["ts"].cpu().numpy())
         acc["k_t"].append(out["k_t"].cpu().numpy())
         acc["tau_t"].append(out["tau_t"].cpu().numpy())
+        if "dead_time_t" in out:
+            acc["dead_time_t"].append(out["dead_time_t"].cpu().numpy())
         acc["step_response_full"].append(out["step_response_full"].cpu().numpy())
 
         if "dsp" in batch:
@@ -1073,8 +1076,11 @@ def _run_step_a_epochs(
                     ).clamp(-1.0, 1.0)
                     w_u_act = torch.sigmoid((u_ptp_t - 2.0) / 1.0)
                     coal_corr_loss = ((1.0 - r_u) * w_u_act).sum() / w_u_act.sum().clamp(min=1.0)
+                    ol_k = min(8, truth.shape[1])
                     ol_aux = F.smooth_l1_loss(
-                        outv["temperature_delta_c"][is_auto].float(), truth[is_auto], beta=5.0
+                        outv["temperature_delta_c"][is_auto, :ol_k].float(),
+                        truth[is_auto, :ol_k],
+                        beta=5.0,
                     )
                     loss_a = (
                         lp_cl["total"]
@@ -1085,8 +1091,14 @@ def _run_step_a_epochs(
                     if quantile_weight > 0.0:
                         lo_a = outv["lower_spread_c"][is_auto].float()
                         hi_a = outv["upper_spread_c"][is_auto].float()
+                        t_cl_det = t_cl.detach()
                         loss_a = loss_a + quantile_weight * pinball_quantile_loss(
-                            t_cl - lo_a, t_cl, t_cl + hi_a, truth[is_auto], weights=h_w
+                            t_cl_det - lo_a,
+                            t_cl_det,
+                            t_cl_det + hi_a,
+                            truth[is_auto],
+                            weights=h_w,
+                            include_q50=False,
                         )
                     loss_acc = loss_acc + loss_a * (float(is_auto.sum().item()) / n_tot)
 
@@ -1095,12 +1107,14 @@ def _run_step_a_epochs(
                     pred_m = outv["temperature_delta_c"][man].float()
                     loss_m = loss_fn(pred_m, truth[man], cur_t[man].float())["total"]
                     if quantile_weight > 0.0:
+                        pred_m_det = pred_m.detach()
                         loss_m = loss_m + quantile_weight * pinball_quantile_loss(
-                            outv["pred_q10_delta_c"][man].float(),
-                            pred_m,
-                            outv["pred_q90_delta_c"][man].float(),
+                            pred_m_det - outv["lower_spread_c"][man].float(),
+                            pred_m_det,
+                            pred_m_det + outv["upper_spread_c"][man].float(),
                             truth[man],
                             weights=h_w,
+                            include_q50=False,
                         )
                     loss_acc = loss_acc + loss_m * (float(man.sum().item()) / n_tot)
                 loss = loss_acc
@@ -1108,12 +1122,14 @@ def _run_step_a_epochs(
                 pred_ol = outv["temperature_delta_c"].float()
                 loss = loss_fn(pred_ol, truth, cur_t.float())["total"]
                 if quantile_weight > 0.0:
+                    pred_ol_det = pred_ol.detach()
                     loss = loss + quantile_weight * pinball_quantile_loss(
-                        outv["pred_q10_delta_c"].float(),
-                        pred_ol,
-                        outv["pred_q90_delta_c"].float(),
+                        pred_ol_det - outv["lower_spread_c"].float(),
+                        pred_ol_det,
+                        pred_ol_det + outv["upper_spread_c"].float(),
                         truth,
                         weights=h_w,
+                        include_q50=False,
                     )
 
             if not torch.isfinite(loss):
@@ -1466,7 +1482,7 @@ def train_one_fold(args: argparse.Namespace, device: torch.device) -> dict:
 
     loss_fn = V8TrajectoryLoss(
         horizon=cfg.horizon_steps,
-        high_threshold_c=950.0,
+        high_threshold_c=930.0,
         low_threshold_c=880.0,
         max_step_c=cfg.max_step_delta_c,
     ).to(device)
@@ -1719,7 +1735,7 @@ def main() -> None:
     p.add_argument("--no-gmm-iv", action="store_true", help="消融：关闭闭环 GMM-IV 辨识（冻结先验 S_0）")
     p.add_argument("--cl-coal-weight", type=float, default=1.5, help="Step A 可微闭环煤量轨迹 SmoothL1 权重")
     p.add_argument("--cl-coal-corr-weight", type=float, default=1.5, help="Step A 可微闭环煤量轨迹相位相关损失权重")
-    p.add_argument("--cl-ol-aux-weight", type=float, default=0.35, help="Step A 开环一致性锚定权重")
+    p.add_argument("--cl-ol-aux-weight", type=float, default=0.20, help="Step A 前 2min 开环一致性锚定权重")
     p.add_argument("--quantile-weight", type=float, default=0.35, help="Step A 分位数 Pinball Loss 权重")
     p.add_argument("--iv-coal-weight", type=float, default=0.5, help="Step B 闭环煤量 IV 矩损失权重")
     p.add_argument("--u-min", type=float, default=2.0, help="物理给煤机下限 (t/h)")
