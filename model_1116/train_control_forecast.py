@@ -76,6 +76,8 @@ class WindowDataset(Dataset):
         exog_raw: np.ndarray | None = None,
         sp_arr: np.ndarray | None = None,
         auto_arr: np.ndarray | None = None,
+        u_min_arr: np.ndarray | None = None,
+        u_max_arr: np.ndarray | None = None,
         subsample: int | None = None,
     ):
         self.temp = np.asarray(temp, dtype=np.float32)
@@ -98,6 +100,16 @@ class WindowDataset(Dataset):
             np.nan_to_num(np.asarray(auto_arr, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
             if auto_arr is not None
             else np.ones_like(self.temp)
+        )
+        self.u_min_arr = (
+            np.asarray(u_min_arr, dtype=np.float32)
+            if u_min_arr is not None
+            else np.full_like(self.temp, float(config.u_min_tph))
+        )
+        self.u_max_arr = (
+            np.asarray(u_max_arr, dtype=np.float32)
+            if u_max_arr is not None
+            else np.full_like(self.temp, float(config.u_max_tph))
         )
 
         # 全局预计算差分与前缀和，确保 __getitem__ 以 O(L) 完成切片且严格因果隔离
@@ -236,6 +248,8 @@ class WindowDataset(Dataset):
             "prev_de": torch.tensor(prev_de, dtype=torch.float32),
             "prev_du": torch.tensor(prev_du, dtype=torch.float32),
             "is_full_auto": torch.tensor(1.0 if is_full_auto else 0.0, dtype=torch.float32),
+            "u_min": torch.tensor(float(self.u_min_arr[i]), dtype=torch.float32),
+            "u_max": torch.tensor(float(self.u_max_arr[i]), dtype=torch.float32),
             "ts": torch.tensor(self.times[i].value, dtype=torch.int64),
         }
 
@@ -260,6 +274,8 @@ class SPStepDataset(WindowDataset):
         sp_arr: np.ndarray,
         iv_state_stats: dict[str, tuple[float, float]],
         auto_arr: np.ndarray | None = None,
+        u_min_arr: np.ndarray | None = None,
+        u_max_arr: np.ndarray | None = None,
     ):
         super().__init__(
             temp=temp,
@@ -270,6 +286,8 @@ class SPStepDataset(WindowDataset):
             exog_raw=exog_raw,
             sp_arr=sp_arr,
             auto_arr=auto_arr,
+            u_min_arr=u_min_arr,
+            u_max_arr=u_max_arr,
         )
         self.dsp_vals = np.asarray(dsp_vals, dtype=np.float32)
         self.iv_state_stats = iv_state_stats
@@ -399,6 +417,10 @@ def load_data(
         "ladder_pressure",
         *LADDER_HOT_TC_COLS,
     ]
+    header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
+    for lim_col in ("wmc_low_limit", "wmc_high_limit"):
+        if lim_col in header_cols:
+            cols.append(lim_col)
     frame = pd.read_csv(csv_path, usecols=cols, low_memory=False)
     source_rows = len(frame)
 
@@ -421,6 +443,23 @@ def load_data(
         1050.0,
     )
     auto = np.nan_to_num(frame["wmc_auto_switch"].to_numpy(np.float32), nan=0.0)
+    if "wmc_low_limit" in frame.columns:
+        u_min_arr = np.clip(
+            frame["wmc_low_limit"].ffill().bfill().fillna(u_min_tph).to_numpy(np.float32),
+            0.0,
+            28.0,
+        )
+    else:
+        u_min_arr = np.full_like(coal, float(u_min_tph), dtype=np.float32)
+    if "wmc_high_limit" in frame.columns:
+        u_max_arr = np.clip(
+            frame["wmc_high_limit"].ffill().bfill().fillna(u_max_tph).to_numpy(np.float32),
+            0.5,
+            28.0,
+        )
+    else:
+        u_max_arr = np.full_like(coal, float(u_max_tph), dtype=np.float32)
+    u_max_arr = np.maximum(u_max_arr, u_min_arr + 0.5).astype(np.float32)
 
     ladder_p = frame["ladder_pressure"].to_numpy(np.float32)
     tc_mat = np.column_stack([frame[c].to_numpy(np.float32) for c in LADDER_HOT_TC_COLS])
@@ -483,6 +522,8 @@ def load_data(
         valid_mask=valid & train_time_mask,
         auto_mask=auto > 0.5,
         time_ns=times_ns,
+        u_min_arr=u_min_arr,
+        u_max_arr=u_max_arr,
     )
     ctrl_val_corr_act = evaluate_controller_fit(
         temp=temp,
@@ -492,6 +533,8 @@ def load_data(
         auto_mask=auto > 0.5,
         params=ctrl_params,
         time_ns=times_ns,
+        u_min_arr=u_min_arr,
+        u_max_arr=u_max_arr,
     )
     ctrl_val_corr_set = evaluate_controller_fit(
         temp=temp,
@@ -501,6 +544,8 @@ def load_data(
         auto_mask=auto > 0.5,
         params=ctrl_params,
         time_ns=times_ns,
+        u_min_arr=u_min_arr,
+        u_max_arr=u_max_arr,
     )
     ctrl_params["calibrated_on"] = "feed_actual"
     ctrl_params["val_du_corr"] = ctrl_val_corr_act
@@ -587,6 +632,8 @@ def load_data(
         "exog_raw": exog_raw,
         "sp": sp,
         "auto": auto,
+        "u_min_arr": u_min_arr,
+        "u_max_arr": u_max_arr,
         "times": times,
         "train_ids": train,
         "val_ids": val,
@@ -639,6 +686,8 @@ def _collect_loader_outputs(
         "prev_de",
         "prev_du",
         "is_full_auto",
+        "u_min",
+        "u_max",
         "state_extra",
         "time",
         "k_t",
@@ -695,6 +744,8 @@ def _collect_loader_outputs(
         acc["prev_de"].append(batch["prev_de"].cpu().numpy())
         acc["prev_du"].append(batch["prev_du"].cpu().numpy())
         acc["is_full_auto"].append(batch["is_full_auto"].cpu().numpy())
+        acc["u_min"].append(batch["u_min"].cpu().numpy())
+        acc["u_max"].append(batch["u_max"].cpu().numpy())
         acc["state_extra"].append(batch["state_extra"].cpu().numpy())
         acc["time"].append(batch["ts"].cpu().numpy())
         acc["k_t"].append(out["k_t"].cpu().numpy())
@@ -778,8 +829,8 @@ def evaluate(
         prev_error=arr["prev_err"],
         prev_de=arr["prev_de"],
         prev_du=arr["prev_du"],
-        u_min=cfg.u_min_tph,
-        u_max=cfg.u_max_tph,
+        u_min=arr["u_min"],
+        u_max=arr["u_max"],
     )
     arr["sim_cl_free"] = sim_cl_delta
     arr["sim_cl_coal"] = sim_cl_coal
@@ -862,8 +913,8 @@ def evaluate(
                 prev_error=sp_arr["prev_err"],
                 prev_de=sp_arr["prev_de"],
                 prev_du=sp_arr["prev_du"],
-                u_min=cfg.u_min_tph,
-                u_max=cfg.u_max_tph,
+                u_min=sp_arr["u_min"],
+                u_max=sp_arr["u_max"],
             )
             report[sp_key] = evaluate_sp_step_subset(
                 truth=sp_arr["truth"],
@@ -1057,8 +1108,8 @@ def _run_step_a_epochs(
                         prev_error=prev_err[is_auto],
                         prev_de=prev_de[is_auto],
                         prev_du=prev_du[is_auto],
-                        u_min=cfg.u_min_tph,
-                        u_max=cfg.u_max_tph,
+                        u_min=batch["u_min"].to(device)[is_auto],
+                        u_max=batch["u_max"].to(device)[is_auto],
                     )
                     lp_cl = loss_fn(t_cl, truth[is_auto], cur_t[is_auto].float())
                     u_p_sl = u_cl[:, 1:] if u_cl.shape[1] > 1 else u_cl
@@ -1302,8 +1353,8 @@ def _run_step_b_gmm_iv(
                 prev_error=prev_err,
                 prev_de=prev_de,
                 prev_du=prev_du,
-                u_min=cfg.u_min_tph,
-                u_max=cfg.u_max_tph,
+                u_min=batch["u_min"].to(device),
+                u_max=batch["u_max"].to(device),
             )
             iv_t = iv_loss_fn(truth - t_cl, instruments, dsp)
             # 按 1 t/h ≈ 15℃ 折算至温度等价量纲，避免煤量矩在总损失中被温度平方项淹没
@@ -1333,8 +1384,8 @@ def _run_step_b_gmm_iv(
             prev_error=sp_arr["prev_err"],
             prev_de=sp_arr["prev_de"],
             prev_du=sp_arr["prev_du"],
-            u_min=cfg.u_min_tph,
-            u_max=cfg.u_max_tph,
+            u_min=sp_arr["u_min"],
+            u_max=sp_arr["u_max"],
         )
         sp_rep = evaluate_sp_step_subset(
             truth=sp_arr["truth"],
@@ -1419,7 +1470,13 @@ def train_one_fold(args: argparse.Namespace, device: torch.device) -> dict:
         cfg, c_temp=C_TEMP_V8, c_coal=C_COAL, c_exog=C_EXOG_V8
     ).to(device)
 
-    ds_kw = dict(exog_raw=data["exog_raw"], sp_arr=data["sp"], auto_arr=data["auto"])
+    ds_kw = dict(
+        exog_raw=data["exog_raw"],
+        sp_arr=data["sp"],
+        auto_arr=data["auto"],
+        u_min_arr=data["u_min_arr"],
+        u_max_arr=data["u_max_arr"],
+    )
     train_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["train_ids"], cfg, **ds_kw)
     val_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["val_ids"], cfg, **ds_kw)
     train_sp_ds = SPStepDataset(
@@ -1484,7 +1541,6 @@ def train_one_fold(args: argparse.Namespace, device: torch.device) -> dict:
         horizon=cfg.horizon_steps,
         high_threshold_c=930.0,
         low_threshold_c=880.0,
-        max_step_c=cfg.max_step_delta_c,
     ).to(device)
     iv_loss_fn = ConditionalGMMIVLoss(horizon=cfg.horizon_steps, n_instruments=4).to(device)
 
@@ -1733,10 +1789,10 @@ def main() -> None:
     p.add_argument("--no-diff-cl", action="store_true", help="消融：关闭可微闭环 Step A，退回开环 detach")
     p.add_argument("--no-exogenous", action="store_true", help="消融：关闭外生热平衡分支")
     p.add_argument("--no-gmm-iv", action="store_true", help="消融：关闭闭环 GMM-IV 辨识（冻结先验 S_0）")
-    p.add_argument("--cl-coal-weight", type=float, default=1.5, help="Step A 可微闭环煤量轨迹 SmoothL1 权重")
-    p.add_argument("--cl-coal-corr-weight", type=float, default=1.5, help="Step A 可微闭环煤量轨迹相位相关损失权重")
-    p.add_argument("--cl-ol-aux-weight", type=float, default=0.20, help="Step A 前 2min 开环一致性锚定权重")
-    p.add_argument("--quantile-weight", type=float, default=0.35, help="Step A 分位数 Pinball Loss 权重")
+    p.add_argument("--cl-coal-weight", type=float, default=1.0, help="Step A 可微闭环煤量轨迹 SmoothL1 权重")
+    p.add_argument("--cl-coal-corr-weight", type=float, default=0.0, help="Step A 可微闭环煤量相关损失权重（V8.3 默认关闭）")
+    p.add_argument("--cl-ol-aux-weight", type=float, default=0.0, help="Step A 开环一致性锚定权重（V8.3 默认关闭）")
+    p.add_argument("--quantile-weight", type=float, default=0.25, help="Step A 独立分位数带宽 Pinball Loss 权重")
     p.add_argument("--iv-coal-weight", type=float, default=0.5, help="Step B 闭环煤量 IV 矩损失权重")
     p.add_argument("--u-min", type=float, default=2.0, help="物理给煤机下限 (t/h)")
     p.add_argument("--u-max", type=float, default=28.0, help="物理给煤机上限 (t/h)")

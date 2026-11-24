@@ -375,8 +375,16 @@ class DecoderAndLossV8Tests(unittest.TestCase):
 
         out = loss_fn(pred, target, cur_temp)
         self.assertTrue(torch.isfinite(out["total"]))
+        for k in ("total", "value", "env", "slope", "kink_barrier"):
+            self.assertIn(k, out)
         out["total"].backward()
         self.assertIsNotNone(pred.grad)
+
+        # 验证 3min 局部极值包络损失 env 能识别振幅缺失与平静期假峰
+        pred_flat = torch.zeros(B, H)
+        out_flat = loss_fn(pred_flat, target, cur_temp)
+        out_exact = loss_fn(target, target, cur_temp)
+        self.assertGreater(out_flat["env"].item(), out_exact["env"].item() + 4.0)
 
         pred_smooth = torch.zeros(B, H)
         pred_kink = torch.zeros(B, H)
@@ -439,6 +447,21 @@ class ClosedLoopAndIVV8Tests(unittest.TestCase):
         (t_th.sum() + u_th.sum()).backward()
         self.assertTrue(torch.all(torch.isfinite(free_t.grad)))
         self.assertTrue(torch.all(torch.isfinite(sr_t.grad)))
+
+        # 验证逐样本动态 APC 上下限 [wmc_low_limit, wmc_high_limit] 在 NumPy 与 Torch 中一致生效
+        u_lo_vec = np.array([15.0, 16.0, 17.0, 17.5], dtype=np.float32)
+        u_hi_vec = np.array([19.0, 19.5, 20.0, 21.0], dtype=np.float32)
+        _, u_dyn_np = simulate_known_closed_loop_rollout(
+            free_np, sr_np, cur_t_np, cur_u_np, sp_fut_np, ctrl_params=calib, u_min=u_lo_vec, u_max=u_hi_vec
+        )
+        _, u_dyn_th = simulate_known_closed_loop_rollout_torch(
+            free_t.detach(), sr_t.detach(), torch.tensor(cur_t_np), torch.tensor(cur_u_np), torch.tensor(sp_fut_np),
+            ctrl_params=calib, u_min=torch.tensor(u_lo_vec), u_max=torch.tensor(u_hi_vec),
+        )
+        np.testing.assert_allclose(u_dyn_th.detach().numpy(), u_dyn_np, atol=1e-4)
+        for i in range(B):
+            self.assertTrue(np.all(u_dyn_np[i] >= u_lo_vec[i] - 1e-5))
+            self.assertTrue(np.all(u_dyn_np[i] <= u_hi_vec[i] + 1e-5))
 
     def test_extract_sp_step_origins_anchors_pre_jump(self) -> None:
         """验证 extract_sp_step_origins 将起点锚定在跳变前一步 p-1。"""

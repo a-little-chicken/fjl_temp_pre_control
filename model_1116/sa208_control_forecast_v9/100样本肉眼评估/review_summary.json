@@ -1,0 +1,23 @@
+{
+  "base_name": "V8.2",
+  "cand_name": "V9",
+  "n_samples": 100,
+  "cand_win_count": 56,
+  "base_win_count": 44,
+  "base_mean_rmse": 16.94218956232071,
+  "cand_mean_rmse": 16.277839205265046,
+  "base_median_rmse": 14.75736665725708,
+  "cand_median_rmse": 13.531781673431396,
+  "base_mean_r": 0.5372207311576298,
+  "cand_mean_r": 0.5321295866771891,
+  "base_mean_p2p_ratio": 0.8372889798974166,
+  "cand_mean_p2p_ratio": 0.617247110464071,
+  "base_mean_cov": 0.7675,
+  "cand_mean_cov": 0.7781666666666667,
+  "big_wave_count_p2p_ge_60": 37,
+  "big_wave_cand_wins": 17,
+  "big_wave_base_mean_rmse": 24.571144245766305,
+  "big_wave_cand_mean_rmse": 25.26409591210855,
+  "big_wave_base_mean_p2p_ratio": 0.655979393677957,
+  "big_wave_cand_mean_p2p_ratio": 0.5413435717482733
+}

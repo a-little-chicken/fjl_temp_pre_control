@@ -56,14 +56,10 @@ def pinball_quantile_loss(
 
 
 class V8TrajectoryLoss(nn.Module):
-    """V8 精简对称无冲突轨迹损失函数（7 项协同约束）：
-    1. `far_huber`    : 远期二次递增权重 Smooth L1（beta=4.0℃）；
-    2. `sym_redline`  : 双向对称有界 Smooth L1 工艺红线越界惩罚（真实越界 ∪ 预测误报同权受罚）；
-    3. `corr`         : Sigmoid 平滑门控去均值皮尔逊相关损失；
-    4. `trend`        : 四尺度一阶差分斜率匹配（15s, 1m, 3m, 6m）+ 有界速率势垒 + 死区二阶折角势垒；
-    5. `amp_spec`     : 三元平衡幅频匹配（相位锚定跨度 + 主体 P2P + 低频 FFT）+ 平静期过冲抑制；
-    6. `win_bias` / `horizon_bias`: 单窗口时间均值零偏 + 逐预测步批均值零偏保护；
-    7. `origin_loss`  : 起点 0~1 min 连续衔接平滑锚定。
+    """V8.3 极简正交控制导向轨迹损失（直击主要矛盾的 3 个本质项）：
+    1. `value`: 远期递增权重 × 重点工艺区 (`880~930℃`) 对称越界加权的 SmoothL1（β=8.0℃），管整体精度与工艺边界；
+    2. `env`  : 3 分钟滑动局部极值包络（MaxPool/MinPool, k=12, s=4），容忍微小相位误差、彻底破解削峰与平静期假峰；
+    3. `slope`: 1min/3min 多尺度差分斜率 + 二阶死区折角平滑势垒 (`|d2Y| > 3.5℃`)，保证动态趋势对齐且无单步锯齿。
     """
 
     def __init__(
@@ -71,28 +67,18 @@ class V8TrajectoryLoss(nn.Module):
         horizon: int = 60,
         high_threshold_c: float = 930.0,
         low_threshold_c: float = 880.0,
-        event_weight: float = 0.60,
-        corr_weight: float = 6.0,
-        trend_weight: float = 0.45,
-        amp_weight: float = 1.00,
-        win_bias_weight: float = 0.45,
-        horizon_bias_weight: float = 2.5,
-        origin_weight: float = 1.0,
+        redline_boost: float = 0.60,
+        env_weight: float = 0.80,
+        slope_weight: float = 0.50,
         huber_delta_c: float = 8.0,
-        max_step_c: float = 6.0,
     ):
         super().__init__()
-        self.high = high_threshold_c
-        self.low = low_threshold_c
-        self.event_weight = event_weight
-        self.corr_weight = corr_weight
-        self.trend_weight = trend_weight
-        self.amp_weight = amp_weight
-        self.win_bias_weight = win_bias_weight
-        self.horizon_bias_weight = horizon_bias_weight
-        self.origin_weight = origin_weight
-        self.huber_delta = huber_delta_c
-        self.max_step_c = max_step_c
+        self.high = float(high_threshold_c)
+        self.low = float(low_threshold_c)
+        self.redline_boost = float(redline_boost)
+        self.env_weight = float(env_weight)
+        self.slope_weight = float(slope_weight)
+        self.huber_delta = float(huber_delta_c)
 
         # 公式: w_k = (0.5 + 1.5 * (k / (H - 1))^2) / mean(w), 远期权重约为起点 4 倍
         x = torch.linspace(0.0, 1.0, horizon)
@@ -105,7 +91,7 @@ class V8TrajectoryLoss(nn.Module):
         target: torch.Tensor,
         current_temperature: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """计算 V8 复合轨迹损失各分项与总损失。"""
+        """计算极简正交轨迹损失各分项与总损失。"""
         if prediction.shape != target.shape or prediction.ndim != 2:
             raise ValueError("prediction/target 必须同形 [batch, horizon]")
         if prediction.shape[1] != self.horizon_weights.numel():
@@ -115,49 +101,34 @@ class V8TrajectoryLoss(nn.Module):
 
         abs_pred = current_temperature + prediction
         abs_true = current_temperature + target
-        b, h = prediction.shape
+        _, h = prediction.shape
 
-        # (1) 远期加权 Huber: far_huber = mean(SmoothL1(pred, target; beta=4.0) * w_k)
-        w = self.horizon_weights.to(prediction.dtype)[None, :]
-        point = F.smooth_l1_loss(prediction, target, reduction="none", beta=self.huber_delta)
-        far_huber = (point * w).mean()
+        # (1) 时域基准 + 880~930℃ 重点工艺区间对称加权:
+        # 公式: W_{i,k} = w_k * (1.0 + boost * I(T_true ∉ [880,930] | T_pred ∉ [880,930]))
+        w_h = self.horizon_weights.to(prediction.dtype)[None, :]
+        out_zone = (abs_true >= self.high) | (abs_true <= self.low) | (abs_pred >= self.high) | (abs_pred <= self.low)
+        w_zone = w_h * (1.0 + self.redline_boost * out_zone.to(prediction.dtype))
+        value_loss = (F.smooth_l1_loss(prediction, target, reduction="none", beta=self.huber_delta) * w_zone).mean()
 
-        # (2) 双向对称有界工艺红线越界惩罚:
-        # 公式: red_mask = (T_true >= 930 | T_true <= 880) | (T_pred >= 930 | T_pred <= 880)
-        #       sym_redline = sum(point * red_mask * w) / max(sum(red_mask), 0.10 * B * H)
-        true_red = (abs_true >= self.high) | (abs_true <= self.low)
-        pred_red = (abs_pred >= self.high) | (abs_pred <= self.low)
-        red_mask = (true_red | pred_red).to(point.dtype)
-        sym_denom = red_mask.sum().clamp(min=0.10 * float(b * h))
-        sym_redline = (point * red_mask * w).sum() / sym_denom
-
-        # (3) 平滑 Sigmoid 门控去均值皮尔逊相关损失:
-        # 公式: r_i = sum(pred_c * targ_c) / (||pred_c|| * ||targ_c||),  w_wave = sigmoid((p2p_t - 8)/3)
-        p2p_t = abs_true.max(dim=1).values - abs_true.min(dim=1).values
-        body_p2p_t = (
-            abs_true[:, 3:].max(dim=1).values - abs_true[:, 3:].min(dim=1).values
-            if h > 4
-            else p2p_t
+        # (2) 3 分钟滑动局部极值包络损失（解决“削峰 vs 微小相位误差”的核心矛盾）:
+        # 公式: env_hi = MaxPool1d(Y; k=12, s=4),  env_lo = -MaxPool1d(-Y; k=12, s=4)
+        k_pool = min(12, h)
+        s_pool = min(4, k_pool)
+        p_1d = prediction.unsqueeze(1)
+        t_1d = target.unsqueeze(1)
+        env_p_hi = F.max_pool1d(p_1d, kernel_size=k_pool, stride=s_pool).squeeze(1)
+        env_t_hi = F.max_pool1d(t_1d, kernel_size=k_pool, stride=s_pool).squeeze(1)
+        env_p_lo = -F.max_pool1d(-p_1d, kernel_size=k_pool, stride=s_pool).squeeze(1)
+        env_t_lo = -F.max_pool1d(-t_1d, kernel_size=k_pool, stride=s_pool).squeeze(1)
+        env_loss = 0.5 * (
+            F.smooth_l1_loss(env_p_hi, env_t_hi, reduction="mean", beta=4.0)
+            + F.smooth_l1_loss(env_p_lo, env_t_lo, reduction="mean", beta=4.0)
         )
-        pred_c = prediction - prediction.mean(dim=1, keepdim=True)
-        targ_c = target - target.mean(dim=1, keepdim=True)
-        cov = (pred_c * targ_c).sum(dim=1)
-        std_p = torch.sqrt(pred_c.square().sum(dim=1) + 1e-3)
-        std_t = torch.sqrt(targ_c.square().sum(dim=1) + 1e-3)
-        pearson_r = (cov / (std_p * std_t)).clamp(-1.0, 1.0)
-        w_wave = torch.sigmoid((p2p_t - 8.0) / 3.0).to(prediction.dtype)
-        corr_loss = ((1.0 - pearson_r) * w_wave).sum() / w_wave.sum().clamp(min=1.0)
 
-        # (4) 四尺度一阶差分斜率匹配 + 单步速率势垒 + 死区二阶折角势垒:
-        # 公式: dp1 = pred[t] - pred[t-1], d2p = dp1[t] - dp1[t-1]
-        #       kink_excess = max(|d2p| - 3.5, 0)  -> 平稳正弦波零惩罚，单步锯齿尖刺重罚
+        # (3) 1min / 3min 趋势斜率匹配 + 二阶死区折角平滑势垒:
         pred_pad = F.pad(prediction, (1, 0), value=0.0)
         targ_pad = F.pad(target, (1, 0), value=0.0)
         dp1 = pred_pad[:, 1:] - pred_pad[:, :-1]
-        roc_excess = F.relu(dp1.abs() - self.max_step_c)
-        roc_barrier = F.smooth_l1_loss(
-            roc_excess, torch.zeros_like(roc_excess), reduction="mean", beta=2.0
-        )
         if h > 1:
             d2p = dp1[:, 1:] - dp1[:, :-1]
             kink_excess = F.relu(d2p.abs() - 3.5)
@@ -166,92 +137,25 @@ class V8TrajectoryLoss(nn.Module):
             )
         else:
             kink_barrier = torch.tensor(0.0, device=prediction.device, dtype=prediction.dtype)
-        ms_trend = torch.tensor(0.0, device=prediction.device, dtype=prediction.dtype)
-        for stride, w_s in ((1, 0.20), (4, 0.30), (12, 0.25), (24, 0.25)):
+
+        ms_slope = torch.tensor(0.0, device=prediction.device, dtype=prediction.dtype)
+        for stride, w_s in ((4, 0.50), (12, 0.50)):
             if h >= stride:
                 dp_s = pred_pad[:, stride:] - pred_pad[:, :-stride]
                 dy_s = targ_pad[:, stride:] - targ_pad[:, :-stride]
-                ms_trend = ms_trend + w_s * F.smooth_l1_loss(
-                    dp_s, dy_s, reduction="mean", beta=max(1.0, 0.5 * stride)
+                ms_slope = ms_slope + w_s * F.smooth_l1_loss(
+                    dp_s, dy_s, reduction="mean", beta=max(2.0, 0.5 * stride)
                 )
-        trend = ms_trend + 4.0 * roc_barrier + 6.0 * kink_barrier
+        slope_loss = ms_slope + 4.0 * kink_barrier
 
-        # (5) 三元平衡幅频匹配 + 有界平静期假峰抑制:
-        # 公式: aligned = sum(softmax(target/5)*x) - sum(softmax(-target/5)*x)
-        #       fft_amp_err = (2/H) * mean(|rfft(pred_c)[1:7]| - |rfft(targ_c)[1:7]|)
-        w_pk = F.softmax(target / 5.0, dim=1).detach()
-        w_vv = F.softmax(-target / 5.0, dim=1).detach()
-        aligned_t = (w_pk * target).sum(dim=1) - (w_vv * target).sum(dim=1)
-        aligned_p = (w_pk * prediction).sum(dim=1) - (w_vv * prediction).sum(dim=1)
-
-        max_k = min(7, h // 2 + 1)
-        if max_k > 1:
-            fft_p = torch.fft.rfft(pred_c.float(), dim=1)[:, 1:max_k].abs()
-            fft_t = torch.fft.rfft(targ_c.float(), dim=1)[:, 1:max_k].abs()
-            fft_amp_err = ((fft_p - fft_t).abs().mean(dim=1) * (2.0 / max(h, 1))).to(
-                prediction.dtype
-            )
-        else:
-            fft_amp_err = torch.zeros_like(aligned_t)
-
-        body_p2p_p = (
-            abs_pred[:, 3:].max(dim=1).values - abs_pred[:, 3:].min(dim=1).values
-            if h > 4
-            else abs_pred.max(dim=1).values - abs_pred.min(dim=1).values
-        )
-        phase_gate = pearson_r.detach().clamp(min=0.0, max=1.0)
-        amp_per_win = (
-            0.40 * F.smooth_l1_loss(aligned_p, aligned_t, reduction="none", beta=3.0)
-            + 0.45 * F.smooth_l1_loss(body_p2p_p, body_p2p_t, reduction="none", beta=3.0)
-            + 0.15 * phase_gate * fft_amp_err
-        )
-        w_active = torch.sigmoid((p2p_t - 12.0) / 3.0).to(prediction.dtype)
-        w_calm = 1.0 - w_active
-        calm_excess = F.relu(body_p2p_p - p2p_t - 2.5)
-        calm_overshoot = F.smooth_l1_loss(
-            calm_excess, torch.zeros_like(calm_excess), reduction="none", beta=2.0
-        )
-        calm_suppress = (calm_overshoot * w_calm).sum() / w_calm.sum().clamp(min=1.0)
-        amp_spec = (amp_per_win * w_active).sum() / w_active.sum().clamp(min=1.0) + 0.20 * calm_suppress
-
-        # (6) 单窗口均值零偏 + 逐预测步批均值零偏保护 + 起点 0~1 min 连续衔接锚定
-        win_bias = F.smooth_l1_loss(
-            prediction.mean(dim=1), target.mean(dim=1), reduction="mean", beta=3.0
-        )
-        horizon_bias = F.smooth_l1_loss(
-            (prediction - target).mean(dim=0),
-            torch.zeros(h, device=prediction.device, dtype=prediction.dtype),
-            reduction="mean",
-            beta=1.0,
-        )
-        origin_k = min(4, h)
-        origin_loss = F.smooth_l1_loss(
-            prediction[:, :origin_k], target[:, :origin_k], reduction="mean", beta=1.5
-        )
-
-        total = (
-            far_huber
-            + self.event_weight * sym_redline
-            + self.corr_weight * corr_loss
-            + self.trend_weight * trend
-            + self.amp_weight * amp_spec
-            + self.win_bias_weight * win_bias
-            + self.horizon_bias_weight * horizon_bias
-            + self.origin_weight * origin_loss
-        )
+        total = value_loss + self.env_weight * env_loss + self.slope_weight * slope_loss
         return {
             "total": total,
-            "far_huber": far_huber,
-            "sym_redline": sym_redline,
-            "corr": corr_loss,
-            "trend": trend,
+            "value": value_loss,
+            "far_huber": value_loss,
+            "env": env_loss,
+            "slope": slope_loss,
             "kink_barrier": kink_barrier,
-            "amp_spec": amp_spec,
-            "win_bias": win_bias,
-            "horizon_bias": horizon_bias,
-            "origin_loss": origin_loss,
-            "mean_pearson_r": pearson_r.mean(),
-            "amp_active_fraction": w_active.mean(),
         }
 
 
@@ -695,13 +599,10 @@ def calibrate_controller_scale(
     auto_mask: np.ndarray,
     dt_s: float = 15.0,
     time_ns: np.ndarray | None = None,
+    u_min_arr: np.ndarray | None = None,
+    u_max_arr: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """仅在训练集有效自动步上标定已知现场控制器 (`0.5*PID + 0.5*DMC`) 的工程量纲与执行平滑系数。
-    强制负反馈物理约束 (`c_de0 <= -0.02`, `c_e <= -0.002`, `0 <= c_u <= 0.70`)，杜绝反符号拟合。
-
-    控制律公式：
-        Δu(t) = c_de0*Δe(t) + c_de1*Δe(t-1) + c_e*e(t) + c_u*Δu(t-1) + w_dmc*Δu_dmc(t)
-    """
+    """仅在训练集有效自动步（且未触及动态 APC 限幅饱和）上标定已知现场控制器 (`0.5*PID + 0.5*DMC`) 参数。"""
     temp = np.asarray(temp, dtype=np.float64)
     sp = np.asarray(sp, dtype=np.float64)
     feed_set = np.asarray(feed_set, dtype=np.float64)
@@ -716,14 +617,16 @@ def calibrate_controller_scale(
     else:
         dt_ok = np.ones(len(du), dtype=bool)
 
+    u_lo = np.asarray(u_min_arr[2:-1], dtype=np.float64) if u_min_arr is not None else 1.0
+    u_hi = np.asarray(u_max_arr[2:-1], dtype=np.float64) if u_max_arr is not None else 28.0
     ok_step = valid_mask & auto_mask & np.isfinite(e) & np.isfinite(feed_set)
     step_ok = ok_step[1:] & ok_step[:-1] & dt_ok
     m = (
         step_ok[2:]
         & step_ok[1:-1]
         & step_ok[:-2]
-        & (feed_set[2:-1] > 1.0)
-        & (feed_set[2:-1] < 28.0)
+        & (feed_set[2:-1] > u_lo + 0.2)
+        & (feed_set[2:-1] < u_hi - 0.2)
         & (np.abs(du[2:]) < 5.0)
         & (np.abs(de[2:]) < 25.0)
     )
@@ -790,6 +693,8 @@ def evaluate_controller_fit(
     params: dict[str, float],
     time_ns: np.ndarray | None = None,
     dt_s: float = 15.0,
+    u_min_arr: np.ndarray | None = None,
+    u_max_arr: np.ndarray | None = None,
 ) -> float:
     """在指定集合上验证一步控制器动作预测与真实控制输出的相关系数 `corr(Δu_true, Δu_hat)`（含 DMC 同构项）。"""
     e = np.asarray(temp, dtype=np.float64) - np.asarray(sp, dtype=np.float64)
@@ -800,14 +705,16 @@ def evaluate_controller_fit(
         if time_ns is not None
         else np.ones(len(du), dtype=bool)
     )
+    u_lo = np.asarray(u_min_arr[2:-1], dtype=np.float64) if u_min_arr is not None else 1.0
+    u_hi = np.asarray(u_max_arr[2:-1], dtype=np.float64) if u_max_arr is not None else 28.0
     ok_step = valid_mask & auto_mask & np.isfinite(e) & np.isfinite(feed_set)
     step_ok = ok_step[1:] & ok_step[:-1] & dt_ok
     m = (
         step_ok[2:]
         & step_ok[1:-1]
         & step_ok[:-2]
-        & (feed_set[2:-1] > 1.0)
-        & (feed_set[2:-1] < 28.0)
+        & (feed_set[2:-1] > u_lo + 0.2)
+        & (feed_set[2:-1] < u_hi - 0.2)
         & (np.abs(du[2:]) < 5.0)
         & (np.abs(de[2:]) < 25.0)
     )
@@ -863,25 +770,19 @@ def simulate_known_closed_loop_rollout(
     prev_error: np.ndarray | None = None,
     prev_de: np.ndarray | None = None,
     prev_du: np.ndarray | None = None,
-    u_min: float = 2.0,
-    u_max: float = 28.0,
+    u_min: float | np.ndarray = 2.0,
+    u_max: float | np.ndarray = 28.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """在完全不读取未来真实煤量的前提下，联立模型自由轨迹、状态自适应阶跃序列与标定融合控制器，
-    执行 60 步（15 min）无未来煤量泄漏闭环前向滚推（默认现场给煤机限幅 [2.0, 28.0] t/h）。
-
-    计算公式（步 t = 0..H-1）：
-        T_sim(t) = T(0) + free(t) + sum_{j<t} Δu(j) * S(t - j)
-        e(t) = T_sim(t) - SP(t),  Δe(t) = e(t) - e(t-1)
-        Δu_cmd(t) = clip(c_de0*Δe(t) + c_de1*Δe(t-1) + c_e*e(t) + c_u*Δu(t-1) + w_dmc*Δu_dmc(t), -2, 2)
-        u_sim(t) = clip(u_sim(t-1) + Δu_cmd(t), u_min, u_max)
-    返回 `(sim_temp_delta_c, sim_coal)`。
-    """
+    执行 60 步（15 min）无未来煤量泄漏闭环前向滚推（支持逐样本动态 APC 上下限 `[u_min_i, u_max_i]`）。"""
     free = np.asarray(free_delta_c, dtype=np.float64)
     sr = np.asarray(step_response_full, dtype=np.float64)
     cur_t = np.asarray(current_temp, dtype=np.float64).reshape(-1)
     cur_u = np.asarray(current_coal, dtype=np.float64).reshape(-1)
     sp = np.asarray(sp_future, dtype=np.float64)
     n, h = free.shape
+    u_lo = np.broadcast_to(np.asarray(u_min, dtype=np.float64).reshape(-1), (n,))
+    u_hi = np.broadcast_to(np.asarray(u_max, dtype=np.float64).reshape(-1), (n,))
 
     c_de0, c_de1, c_e, c_u, w_dmc, k_dmc = _resolve_ctrl_coeffs(ctrl_params, dt_s)
     pred_p = int(k_dmc.shape[0])
@@ -923,7 +824,7 @@ def simulate_known_closed_loop_rollout(
 
         du_cmd = c_de0 * de_t + c_de1 * de_prev + c_e * e_t + c_u * du_prev + w_dmc * du_dmc
         du_cmd = np.clip(du_cmd, -2.0, 2.0)
-        u_new = np.clip(u_sim + du_cmd, u_min, u_max)
+        u_new = np.clip(u_sim + du_cmd, u_lo, u_hi)
         actual_du = u_new - u_sim
 
         sim_coal[:, t] = u_new
@@ -949,16 +850,10 @@ def simulate_known_closed_loop_rollout_torch(
     prev_error: torch.Tensor | None = None,
     prev_de: torch.Tensor | None = None,
     prev_du: torch.Tensor | None = None,
-    u_min: float = 2.0,
-    u_max: float = 28.0,
+    u_min: float | torch.Tensor = 2.0,
+    u_max: float | torch.Tensor = 28.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """V8 PyTorch 零原位可微 60 步闭环前向滚推算子：
-    - 全程禁用混合精度并强制使用 `float32`，防止 60 步递推累积数值误差；
-    - 采用非原位切片滑动缓存 `buf = buf[:, 1:] + actual_du[:, None] * sr[:, 1:rem]`，
-      彻底杜绝 Autograd inplace 修改冲突，支持同时向 `free_delta_c`（Step A）与
-      `step_response_full`（Step B 闭环简约型 IV）反向传播精确解析梯度；
-    - 与 NumPy 版 `simulate_known_closed_loop_rollout` 在数学上严格 1:1 等价。
-    """
+    """V8.3 PyTorch 零原位可微 60 步闭环前向滚推算子（支持逐样本动态 APC 上下限 `[u_min, u_max]`）。"""
     dev = free_delta_c.device
     c_de0, c_de1, c_e, c_u, w_dmc, k_dmc_np = _resolve_ctrl_coeffs(ctrl_params, dt_s)
     pred_p = int(k_dmc_np.shape[0])
@@ -970,6 +865,16 @@ def simulate_known_closed_loop_rollout_torch(
         cur_u = current_coal.float().reshape(-1)
         sp = sp_future.float()
         b, h = free.shape
+        u_lo = (
+            u_min.float().reshape(-1).to(dev)
+            if isinstance(u_min, torch.Tensor)
+            else torch.full((b,), float(u_min), device=dev, dtype=torch.float32)
+        )
+        u_hi = (
+            u_max.float().reshape(-1).to(dev)
+            if isinstance(u_max, torch.Tensor)
+            else torch.full((b,), float(u_max), device=dev, dtype=torch.float32)
+        )
 
         k_dmc = torch.as_tensor(k_dmc_np, device=dev, dtype=torch.float32)
         buf = torch.zeros(b, h, device=dev, dtype=torch.float32)
@@ -1012,7 +917,7 @@ def simulate_known_closed_loop_rollout_torch(
             du_cmd = (
                 c_de0 * de_t + c_de1 * de_prev + c_e * e_t + c_u * du_prev + w_dmc * du_dmc
             ).clamp(-2.0, 2.0)
-            u_new = (u_sim + du_cmd).clamp(u_min, u_max)
+            u_new = torch.minimum(torch.maximum(u_sim + du_cmd, u_lo), u_hi)
             actual_du = u_new - u_sim
 
             sim_coal_steps.append(u_new)
