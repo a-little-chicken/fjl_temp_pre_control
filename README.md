@@ -2,7 +2,7 @@
 
 本项目面向水泥窑分解炉尾煤温度控制场景，输入过去 60 分钟（240 步 × 15s）分解炉出口温度、尾煤流量与外生工况测点，输出未来 15 分钟（60 步 × 15s）的温度预测轨迹、多情景概率分布及非交叉分位数风险带 `(P10, P50, P90)`，支持独立评估任意候选控制动作 `Δu` 的因果强迫响应。
 
-> 完整数学原理与公式推导请参见：[V8算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/V8算法设计说明.md)，项目背景与测点定义见 [AGENTS.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/AGENTS.md)。
+> 完整数学原理、物理机理与真实工况联动验证请参见：**[V9算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/V9算法设计说明.md)**（早期 V8 架构说明见 [V8算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/V8算法设计说明.md)），项目背景与测点定义见 [AGENTS.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/AGENTS.md)。
 
 ---
 
