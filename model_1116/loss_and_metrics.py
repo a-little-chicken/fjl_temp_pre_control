@@ -110,10 +110,10 @@ class V8TrajectoryLoss(nn.Module):
         w_zone = w_h * (1.0 + self.redline_boost * out_zone.to(prediction.dtype))
         value_loss = (F.smooth_l1_loss(prediction, target, reduction="none", beta=self.huber_delta) * w_zone).mean()
 
-        # (2) 3 分钟滑动局部极值包络损失（解决“削峰 vs 微小相位误差”的核心矛盾）:
-        # 公式: env_hi = MaxPool1d(Y; k=12, s=4),  env_lo = -MaxPool1d(-Y; k=12, s=4)
+        # (2) 3 分钟全滑动局部极值包络损失（stride=1 消除 stride=4 的 60s 棋盘网格伪影）:
+        # 公式: env_hi = MaxPool1d(Y; k=12, s=1),  env_lo = -MaxPool1d(-Y; k=12, s=1)
         k_pool = min(12, h)
-        s_pool = min(4, k_pool)
+        s_pool = 1
         p_1d = prediction.unsqueeze(1)
         t_1d = target.unsqueeze(1)
         env_p_hi = F.max_pool1d(p_1d, kernel_size=k_pool, stride=s_pool).squeeze(1)
@@ -125,28 +125,32 @@ class V8TrajectoryLoss(nn.Module):
             + F.smooth_l1_loss(env_p_lo, env_t_lo, reduction="mean", beta=4.0)
         )
 
-        # (3) 1min / 3min 趋势斜率匹配 + 二阶死区折角平滑势垒:
+        # (3) 15s / 1min / 3min 多尺度趋势斜率匹配 + 二阶曲率平滑（堵死 30s/60s 周期盲区，对齐真实曲率 |d2|≈0.54℃）:
         pred_pad = F.pad(prediction, (1, 0), value=0.0)
         targ_pad = F.pad(target, (1, 0), value=0.0)
         dp1 = pred_pad[:, 1:] - pred_pad[:, :-1]
+        dy1 = targ_pad[:, 1:] - targ_pad[:, :-1]
         if h > 1:
             d2p = dp1[:, 1:] - dp1[:, :-1]
-            kink_excess = F.relu(d2p.abs() - 3.5)
-            kink_barrier = F.smooth_l1_loss(
-                kink_excess, torch.zeros_like(kink_excess), reduction="mean", beta=1.0
+            d2y = dy1[:, 1:] - dy1[:, :-1]
+            # 收紧死区至 0.5℃（对标真实热工曲率），并叠加轻量曲率匹配
+            kink_excess = F.relu(d2p.abs() - 0.5)
+            kink_barrier = (
+                F.smooth_l1_loss(kink_excess, torch.zeros_like(kink_excess), reduction="mean", beta=0.5)
+                + 0.35 * F.smooth_l1_loss(d2p, d2y, reduction="mean", beta=0.5)
             )
         else:
             kink_barrier = torch.tensor(0.0, device=prediction.device, dtype=prediction.dtype)
 
         ms_slope = torch.tensor(0.0, device=prediction.device, dtype=prediction.dtype)
-        for stride, w_s in ((4, 0.50), (12, 0.50)):
+        for stride, w_s in ((1, 0.25), (4, 0.40), (12, 0.35)):
             if h >= stride:
                 dp_s = pred_pad[:, stride:] - pred_pad[:, :-stride]
                 dy_s = targ_pad[:, stride:] - targ_pad[:, :-stride]
                 ms_slope = ms_slope + w_s * F.smooth_l1_loss(
-                    dp_s, dy_s, reduction="mean", beta=max(2.0, 0.5 * stride)
+                    dp_s, dy_s, reduction="mean", beta=max(1.5, 0.5 * stride)
                 )
-        slope_loss = ms_slope + 4.0 * kink_barrier
+        slope_loss = ms_slope + 2.5 * kink_barrier
 
         total = value_loss + self.env_weight * env_loss + self.slope_weight * slope_loss
         return {

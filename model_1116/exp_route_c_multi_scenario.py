@@ -96,8 +96,15 @@ class RouteCMultiScenarioForecaster(nn.Module):
         self.transformer = nn.TransformerEncoder(enc_layer, num_layers=2)
         self.ctx_norm = nn.LayerNorm(self.d_model)
 
-        # 解码主干 + 谐波先验
-        self.fut_pos = nn.Parameter(torch.randn(1, cfg.horizon_steps, self.d_model) * 0.02)
+        # 解码主干 + 连续低频傅里叶位置编码（替代自由随机 fut_pos，从结构上封死 60s/30s 高频锯齿）
+        # 公式: phi(tau) = [tau, tau^2, sin(k*pi*tau), cos(k*pi*tau)] (k=1..4)，最高截止周期 >= 7.5min
+        tau_fut = torch.linspace(1.0 / cfg.horizon_steps, 1.0, cfg.horizon_steps, dtype=torch.float32)
+        f_list = [tau_fut, tau_fut.square()]
+        for k_harm in (1.0, 2.0, 3.0, 4.0):
+            f_list.append(torch.sin(k_harm * np.pi * tau_fut))
+            f_list.append(torch.cos(k_harm * np.pi * tau_fut))
+        self.register_buffer("fut_fourier_feats", torch.stack(f_list, dim=-1).unsqueeze(0))  # [1, H, 10]
+        self.fut_pos_proj = nn.Linear(10, self.d_model)
         self.query_cond = nn.Linear(self.d_model + 4, self.d_model)
         self.cross_attn = nn.MultiheadAttention(self.d_model, cfg.n_heads, dropout=cfg.dropout, batch_first=True)
         self.attn_norm = nn.LayerNorm(self.d_model)
@@ -197,7 +204,8 @@ class RouteCMultiScenarioForecaster(nn.Module):
             op_pt = torch.zeros(bsz, 2, device=temp_hist.device, dtype=temp_hist.dtype)
 
         cond_vec = torch.cat([context, op_pt, regime_amp], dim=-1)
-        q = self.fut_pos.expand(bsz, -1, -1) + self.query_cond(cond_vec)[:, None, :]
+        fut_pos = self.fut_pos_proj(self.fut_fourier_feats.to(dtype=temp_hist.dtype))
+        q = fut_pos.expand(bsz, -1, -1) + self.query_cond(cond_vec)[:, None, :]
         a_out, _ = self.cross_attn(q, mem, mem, need_weights=False)
         dec = self.attn_norm(q + a_out)  # [B, H, D]
         for blk in self.dec_blocks:
