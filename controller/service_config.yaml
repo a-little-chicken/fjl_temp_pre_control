@@ -1,0 +1,88 @@
+# 分解炉尾煤预测+控制子服务配置文件
+# 对接兴业公司 IIoT 平台与 InfluxDB（参考 iiot-platform skill 交互协议）
+
+service:
+  host: "0.0.0.0"
+  port: 8090
+  device: "cpu"  # 纯 CPU 端到端实测 ~8ms，普通工控机无需 GPU
+  model_checkpoint: "model_1116/sa208_control_forecast_v9_full_20261126/best.pt"
+  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V9
+  poll_seconds: 5.0
+  control_step_seconds: 5.0
+  model_step_seconds: 15.0
+  history_steps: 240
+  max_temp_jump_c: 10.0  # 5s 单拍主温度允许最大突变幅值，叠加 3 拍 Hampel 中位剔除热电偶尖峰
+  # 数据陈旧告警阈值（超过该秒数未更新则标记 stale）
+  max_data_age_seconds: 30.0
+  # 启动时是否从 InfluxDB 拉取过去 60 分钟 (720 步×5s) 完成秒级冷启动回填
+  enable_influx_backfill: true
+
+# V9 全量上线模型标定常数（与 sa208_control_forecast_v9_full_20261126/protocol.json 严格一致，覆盖 2025-10-31 ~ 2026-11-26 09:30，零 CSV 依赖）
+model_meta:
+  temperature_scale_c: 50.0
+  coal_mean_tph: 10.641064643859863
+  coal_scale_tph: 5.303647041320801
+  heat_balance_beta: [6.578574386766584, 0.03562140199492434, -0.6640713933136515]
+
+# IIoT 实时接口与 InfluxDB 历史库配置（敏感密码优先通过环境变量 INFLUX_PASSWORD 覆盖，不在仓库明文存放）
+iiot:
+  company: "兴业"
+  iot_base_url: "http://192.168.172.222"
+  read_latest_path: "/iot/api/measure-point/read/latest"
+  http_timeout_s: 3.0
+  influxdb:
+    host: "192.168.172.221"
+    port: 8086
+    user: "root"
+    password_env: "INFLUX_PASSWORD"
+    database: "iot_data"
+    timeout_s: 10
+
+# 现场测点位号映射（源自 fjl_tags.csv）
+# 若现场 APC 节点名与 DCS 不同，直接修改对应位号的 node 即可
+tags:
+  decompose_temp:    {node: "DCS", tag: "441PR01T01.PV"}          # 分解炉出口温度 (℃)
+  decompose_press:   {node: "DCS", tag: "441PR01P01.PV"}          # 分解炉出口压力 (Pa)
+  feed_set:          {node: "DCS", tag: "DP_K41LP1_AO5.OUT"}      # 尾煤用量设定 (t/h)
+  feed_actual:       {node: "DCS", tag: "RWM_L1_MFC_LL_FK.VALUE"} # 尾煤实际流量 (t/h)
+  alt_fuel:          {node: "DCS", tag: "TDRL_PDC_LL_FK.VALUE"}   # 替代燃料用量 (t/h)
+  c5b_valve:         {node: "DCS", tag: "AO441DA5BS01_1.VALUE"}   # C5B翻板阀给定 (%)
+  sat_temp:          {node: "DCS", tag: "471KH01TT01.PV"}         # 二次风温 (℃)
+  kiln_current:      {node: "DCS", tag: "AIF50MT1I.PV"}           # 窑电流 (A)
+  kiln_feed:         {node: "DCS", tag: "AIF20AT1_FB.PV"}         # 入窑投料量 (t/h)
+  ladder_pressure:   {node: "DCS", tag: "AI_631SB01_P01.PV"}      # 阶梯炉负压 (Pa)
+  ladder_t1:         {node: "DCS", tag: "AI_631SB01_T01.PV"}
+  ladder_t5:         {node: "DCS", tag: "AI_631SB01_T05.PV"}
+  ladder_t6:         {node: "DCS", tag: "AI_631SB01_T06.PV"}
+  ladder_t7:         {node: "DCS", tag: "AI_631SB01_T07.PV"}
+  ladder_t8:         {node: "DCS", tag: "AI_631SB01_T08.PV"}
+  ladder_t9:         {node: "DCS", tag: "AI_631SB01_T09.PV"}
+  ladder_t10:        {node: "DCS", tag: "AI_631SB01_T10.PV"}
+  # 以下 APC 设定/限幅点位为可选读取；调用 /v1/control 时传入的参数优先级更高
+  decompose_temp_sp: {node: "DCS", tag: "APC_WMC_SP.VALUE"}       # 分解炉温度设定 (℃)
+  mv_low:            {node: "DCS", tag: "APC_WMC_MVL.VALUE"}      # 尾煤下限 (t/h)
+  mv_high:           {node: "DCS", tag: "APC_WMC_MVH.VALUE"}      # 尾煤上限 (t/h)
+
+# 控制器默认参数（每次调用 POST /v1/control 时可实时传参覆盖）
+# 注：pred_horizon/ctrl_horizon/w_move/w_accel/pred_filter_alpha 均按 15s 物理基准标定，5s 下内部自动时间尺度不变换算
+default_mpc:
+  mode: "scenario"
+  pred_horizon: 40       # 对应 600s (10 分钟) 预测时域（5s 下自动展开为 120 步）
+  pred_start_s: 45.0     # DMC 最小预测时域 N1：屏蔽前 45s 纯滞后不可控死区，杜绝死区污染 CVaR
+  ctrl_horizon: 6        # 对应 90s (1.5 分钟) 控制时域（5s 下自动展开为 18 步）
+  dmv_max: 0.30          # 单控制拍 (5s) 最大允许煤量变化幅值 |dmv| (t/h，等效 15s ~0.90 t/h)
+  dmv_deadband: 0.01     # 安全走廊核心区单拍 (5s) 防抖死区 (t/h)
+  temp_low: 880.0
+  temp_high: 930.0
+  mv_low: 2.0
+  mv_high: 24.0
+  sp: 900.0
+  w_track: 1.2
+  w_low: 12.0   # 欠温防生料分解不足/灭火优先
+  w_high: 8.0
+  w_move: 220.0
+  w_accel: 100.0
+  risk_weight: 0.35
+  pred_filter_alpha: 0.55
+  robust_gain_scales: [1.0, 1.28]
+  robust_gain_weights: [0.65, 0.35]

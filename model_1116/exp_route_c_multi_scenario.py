@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+from dataclasses import asdict
 import json
 import time
 from pathlib import Path
@@ -267,6 +269,8 @@ def eval_multi_scenario_metrics(
     model.eval()
     err_best_sq, err_map_sq, err_mean_sq = [], [], []
     p2p_map_list, p2p_true_list, diversity_list = [], [], []
+    d2_free_list, d2_u_list, entropy_list = [], [], []
+    nan_count = 0
     with torch.no_grad():
         for batch in val_loader:
             th = batch["th"].to(device)
@@ -289,8 +293,11 @@ def eval_multi_scenario_metrics(
 
             out = model(th, ch, cc, fc, cm, cs, exog_hist=ex, state_extra=se, detach_forced=True, current_temp=ct, current_sp=csp)
             bsz, k_num, h_len = out["free_scenarios_c"].shape
+            for key in ("free_scenarios_c", "scenario_probs", "step_response_full", "free_delta_c"):
+                nan_count += int((~torch.isfinite(out[key])).sum().item())
+
             # 批量展平 [B*K, H] 一次性跑可微闭环仿真
-            sim_t_all, _ = simulate_known_closed_loop_rollout_torch(
+            sim_t_all, sim_u_all = simulate_known_closed_loop_rollout_torch(
                 out["free_scenarios_c"].reshape(bsz * k_num, h_len),
                 out["step_response_full"].repeat_interleave(k_num, dim=0),
                 ct.repeat_interleave(k_num),
@@ -305,10 +312,19 @@ def eval_multi_scenario_metrics(
                 u_max=u_max_b.repeat_interleave(k_num),
             )
             sim_t_k = sim_t_all.view(bsz, k_num, h_len)
+            sim_u_k = sim_u_all.view(bsz, k_num, h_len)
             probs = out["scenario_probs"]  # [B, K]
             sim_mean = (probs[:, :, None] * sim_t_k).sum(dim=1)
+            sim_u_mean = (probs[:, :, None] * sim_u_k).sum(dim=1)
             map_idx = probs.argmax(dim=1)
             sim_map = sim_t_k[torch.arange(bsz, device=device), map_idx]
+
+            # 平滑度检查（二阶差分幅值 |Δ²y|, |Δ²u|）与概率熵（防模态塌缩）
+            # 公式: |Δ²x_h| = |x_{h+2} - 2 x_{h+1} + x_h|; H(π) = -∑ π_m ln(π_m)
+            free_m = out["free_delta_c"]  # [B, H]
+            d2_free = (free_m[:, 2:] - 2.0 * free_m[:, 1:-1] + free_m[:, :-2]).abs().mean(dim=1)
+            d2_u = (sim_u_mean[:, 2:] - 2.0 * sim_u_mean[:, 1:-1] + sim_u_mean[:, :-2]).abs().mean(dim=1)
+            prob_ent = -(probs * probs.clamp_min(1e-8).log()).sum(dim=1)
 
             mse_k = (sim_t_k - y_true[:, None, :]).square().mean(dim=2)  # [B, K]
             err_best_sq.append(mse_k.min(dim=1).values.cpu().numpy())
@@ -317,6 +333,9 @@ def eval_multi_scenario_metrics(
             p2p_map_list.append((sim_map.max(dim=1).values - sim_map.min(dim=1).values).cpu().numpy())
             p2p_true_list.append((y_true.max(dim=1).values - y_true.min(dim=1).values).cpu().numpy())
             diversity_list.append(sim_t_k.std(dim=1).mean(dim=1).cpu().numpy())
+            d2_free_list.append(d2_free.cpu().numpy())
+            d2_u_list.append(d2_u.cpu().numpy())
+            entropy_list.append(prob_ent.cpu().numpy())
 
     return {
         "best_of_5_rmse_c": round(float(np.sqrt(np.mean(np.concatenate(err_best_sq)))), 4),
@@ -324,14 +343,36 @@ def eval_multi_scenario_metrics(
         "prob_mean_rmse_c": round(float(np.sqrt(np.mean(np.concatenate(err_mean_sq)))), 4),
         "map_p2p_ratio": round(float(np.mean(np.concatenate(p2p_map_list)) / max(np.mean(np.concatenate(p2p_true_list)), 1e-6)), 4),
         "scenario_diversity_std_c": round(float(np.mean(np.concatenate(diversity_list))), 4),
+        "mean_abs_d2_free_c": round(float(np.mean(np.concatenate(d2_free_list))), 4),
+        "mean_abs_d2_sim_u_tph": round(float(np.mean(np.concatenate(d2_u_list))), 5),
+        "scenario_prob_entropy": round(float(np.mean(np.concatenate(entropy_list))), 4),
+        "nan_count": int(nan_count),
     }
 
 
+def _write_history_csv(path: Path, rows: list[dict]) -> None:
+    """将每轮训练指标写入 CSV，便于上线前审阅收敛曲线。"""
+    if not rows:
+        return
+    fieldnames = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def train_route_c(args: argparse.Namespace) -> dict:
-    """运行路线 C 端到端训练与 Dev 验证。"""
+    """运行路线 C 端到端训练（支持标准 Dev 切分模式与 100% 全量生产训练模式 `--full-data`）。"""
     set_seed(SEED)
     device = torch.device(args.device)
-    data = load_data(args.csv, stride=args.window_stride, d_model=args.d_model, n_layers=2)
+    full_data = bool(getattr(args, "full_data", False))
+    data = load_data(
+        args.csv,
+        stride=args.window_stride,
+        d_model=args.d_model,
+        n_layers=2,
+        full_train=full_data,
+    )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
 
@@ -340,26 +381,54 @@ def train_route_c(args: argparse.Namespace) -> dict:
         u_min_arr=data["u_min_arr"], u_max_arr=data["u_max_arr"],
     )
     train_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["train_ids"], cfg, **ds_kw)
-    val_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["val_ids"], cfg, **ds_kw)
-    val_sp_strict_ds = SPStepDataset(
-        data["temp"], data["coal"], data["times"], data["va_sp_strict"], data["va_dsp_strict"],
-        cfg, iv_state_stats=data["iv_state_stats"], **ds_kw,
-    )
-    val_sp_loose_ds = SPStepDataset(
-        data["temp"], data["coal"], data["times"], data["va_sp_loose"], data["va_dsp_loose"],
-        cfg, iv_state_stats=data["iv_state_stats"], **ds_kw,
-    )
-
     use_pin = device.type == "cuda"
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=use_pin)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=use_pin)
-    val_sp_strict_loader = DataLoader(val_sp_strict_ds, batch_size=128, shuffle=False, num_workers=0)
-    val_sp_loose_loader = DataLoader(val_sp_loose_ds, batch_size=128, shuffle=False, num_workers=0)
+
+    if full_data:
+        sanity_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["recent_sanity_ids"], cfg, **ds_kw)
+        sanity_loader = DataLoader(sanity_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=use_pin)
+        val_loader = None
+        val_sp_strict_loader = None
+        val_sp_loose_loader = None
+    else:
+        val_ds = WindowDataset(data["temp"], data["coal"], data["times"], data["val_ids"], cfg, **ds_kw)
+        val_sp_strict_ds = SPStepDataset(
+            data["temp"], data["coal"], data["times"], data["va_sp_strict"], data["va_dsp_strict"],
+            cfg, iv_state_stats=data["iv_state_stats"], **ds_kw,
+        )
+        val_sp_loose_ds = SPStepDataset(
+            data["temp"], data["coal"], data["times"], data["va_sp_loose"], data["va_dsp_loose"],
+            cfg, iv_state_stats=data["iv_state_stats"], **ds_kw,
+        )
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=use_pin)
+        val_sp_strict_loader = DataLoader(val_sp_strict_ds, batch_size=128, shuffle=False, num_workers=0)
+        val_sp_loose_loader = DataLoader(val_sp_loose_ds, batch_size=128, shuffle=False, num_workers=0)
+        sanity_loader = None
 
     model = RouteCMultiScenarioForecaster(cfg, n_scenarios=5).to(device)
     loss_fn = V8TrajectoryLoss(horizon=cfg.horizon_steps, high_threshold_c=930.0, low_threshold_c=880.0).to(device)
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 持久化标定元信息（直接对应 controller/service_config.yaml 的 model_meta 字段）
+    model_meta = {
+        "temperature_scale_c": float(cfg.temperature_scale_c),
+        "coal_mean_tph": float(cfg.coal_mean_tph),
+        "coal_scale_tph": float(cfg.coal_scale_tph),
+        "heat_balance_beta": [float(x) for x in cfg.heat_balance_beta],
+    }
+    protocol = {
+        "mode": "full_data_prod" if full_data else "standard_split",
+        "model_class": "RouteCMultiScenarioForecaster",
+        "n_scenarios": 5,
+        "seed": SEED,
+        "model_meta": model_meta,
+        "config": asdict(cfg),
+        "ctrl_params": ctrl_params,
+        "split_info": data["split_info"],
+        "train_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+    }
+    (out_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2), encoding="utf-8")
 
     for p in model.parameters():
         p.requires_grad_(True)
@@ -371,10 +440,14 @@ def train_route_c(args: argparse.Namespace) -> dict:
 
     best_score = float("inf")
     started = time.time()
+    history_rows: list[dict] = []
+    rep: dict = {}
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        tot_loss, n_seen = 0.0, 0
+        tot_loss, tot_wta, tot_mean, tot_cls, tot_coal, tot_q = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        n_seen = 0
+        cur_lr = float(opt.param_groups[0]["lr"])
         for batch in train_loader:
             th = batch["th"].to(device, non_blocking=True)
             ch = batch["uh"].to(device, non_blocking=True)
@@ -451,39 +524,110 @@ def train_route_c(args: argparse.Namespace) -> dict:
             opt.step()
 
             tot_loss += float(loss.item()) * bsz
+            tot_wta += float(l_wta.item()) * bsz
+            tot_mean += float(l_mean.item()) * bsz
+            tot_cls += float(l_cls.item()) * bsz
+            tot_coal += float(l_coal.item()) * bsz
+            tot_q += float(l_q.item()) * bsz
             n_seen += bsz
 
         sched.step()
-        rep, arr = evaluate(
-            model, val_loader, cfg, device, loss_fn, with_kpi=True,
-            ctrl_params=ctrl_params, val_sp_strict_loader=val_sp_strict_loader, val_sp_loose_loader=val_sp_loose_loader,
-        )
-        ms = eval_multi_scenario_metrics(model, val_loader, device, ctrl_params)
-        rep["multi_scenario_validation"] = ms
+        denom = max(n_seen, 1)
+        if full_data:
+            row = {
+                "epoch": epoch,
+                "lr": round(cur_lr, 6),
+                "train_loss": round(tot_loss / denom, 4),
+                "l_wta": round(tot_wta / denom, 4),
+                "l_mean": round(tot_mean / denom, 4),
+                "l_cls": round(tot_cls / denom, 4),
+                "l_coal": round(tot_coal / denom, 4),
+                "l_q": round(tot_q / denom, 4),
+                "n_samples": int(n_seen),
+                "elapsed_s": round(time.time() - started, 1),
+            }
+            history_rows.append(row)
+            _write_history_csv(out_dir / "history.csv", history_rows)
+            print("RouteC_Full", json.dumps(row, ensure_ascii=False), flush=True)
+        else:
+            rep, arr = evaluate(
+                model, val_loader, cfg, device, loss_fn, with_kpi=True,
+                ctrl_params=ctrl_params, val_sp_strict_loader=val_sp_strict_loader, val_sp_loose_loader=val_sp_loose_loader,
+            )
+            ms = eval_multi_scenario_metrics(model, val_loader, device, ctrl_params)
+            rep["multi_scenario_validation"] = ms
 
-        cl = rep["closed_loop_sim_validation"]
-        cl_rmse = float(cl["weighted_15min_rmse_c"])
-        cl_r = float(cl["kpi"]["mean_pearson_r"])
-        cl_body = float(cl["kpi"]["body_p2p_ratio"])
-        sel = cl_rmse + 4.0 * max(0.0, 0.70 - cl_body)
-        row = {
-            "epoch": epoch,
-            "train_loss": round(tot_loss / max(n_seen, 1), 4),
-            "cl_w_rmse": round(cl_rmse, 4),
-            "cl_r": round(cl_r, 4),
-            "cl_body_p2p": round(cl_body, 4),
+            cl = rep["closed_loop_sim_validation"]
+            cl_rmse = float(cl["weighted_15min_rmse_c"])
+            cl_r = float(cl["kpi"]["mean_pearson_r"])
+            cl_body = float(cl["kpi"]["body_p2p_ratio"])
+            sel = cl_rmse + 4.0 * max(0.0, 0.70 - cl_body)
+            row = {
+                "epoch": epoch,
+                "lr": round(cur_lr, 6),
+                "train_loss": round(tot_loss / denom, 4),
+                "cl_w_rmse": round(cl_rmse, 4),
+                "cl_r": round(cl_r, 4),
+                "cl_body_p2p": round(cl_body, 4),
+                **ms,
+                "elapsed_s": round(time.time() - started, 1),
+            }
+            history_rows.append(row)
+            _write_history_csv(out_dir / "history.csv", history_rows)
+            print("RouteC", json.dumps(row, ensure_ascii=False), flush=True)
+            if sel < best_score:
+                best_score = sel
+                torch.save({"state_dict": model.state_dict(), "epoch": epoch}, out_dir / "best.pt")
+                _save_validation_npz(out_dir, arr)
+                (out_dir / "validation_metrics.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if full_data:
+        # 100% 全量生产模式：固定轮次完成后直接导出终态权重（保留 state_dict 顶层键，100% 兼容 strict=True 加载）
+        torch.save(
+            {
+                "state_dict": model.state_dict(),
+                "epoch": args.epochs,
+                "full_data": True,
+                "model_meta": model_meta,
+                "data_end": str(data["times"][-1]),
+            },
+            out_dir / "best.pt",
+        )
+        # 训练后样本内近 7 天物理与平滑度健康体检（明确标注非留出验证）
+        rep, _ = evaluate(
+            model, sanity_loader, cfg, device, loss_fn, with_kpi=True,
+            ctrl_params=ctrl_params, val_sp_strict_loader=None, val_sp_loose_loader=None,
+        )
+        ms = eval_multi_scenario_metrics(model, sanity_loader, device, ctrl_params)
+        rep["audit_scope"] = "in_sample_recent_7d_sanity_NOT_heldout"
+        rep["multi_scenario_sanity"] = ms
+        rep["model_meta"] = model_meta
+        rep["final_epoch_train"] = history_rows[-1] if history_rows else {}
+        (out_dir / "sanity_metrics.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("RouteC_Full_Sanity", json.dumps({
+            "audit_scope": rep["audit_scope"],
+            "in_sample_cl_w_rmse": round(float(rep["closed_loop_sim_validation"]["weighted_15min_rmse_c"]), 4),
+            "in_sample_cl_r": round(float(rep["closed_loop_sim_validation"]["kpi"]["mean_pearson_r"]), 4),
+            "k_t_mean": round(float(rep["k_t_mean"]), 4),
+            "tau_t_mean": round(float(rep["tau_t_mean"]), 2),
+            "virtual_step_check": rep.get("virtual_step_check", {}),
             **ms,
-            "elapsed_s": round(time.time() - started, 1),
-        }
-        print("RouteC", json.dumps(row, ensure_ascii=False), flush=True)
-        if sel < best_score:
-            best_score = sel
-            torch.save({"state_dict": model.state_dict(), "epoch": epoch}, out_dir / "best.pt")
-            _save_validation_npz(out_dir, arr)
-            (out_dir / "validation_metrics.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+        }, ensure_ascii=False), flush=True)
 
     (out_dir / "status.json").write_text(
-        json.dumps({"status": "completed", "route": "RouteC_MultiScenario_K5", "elapsed_seconds": time.time() - started}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {
+                "status": "completed",
+                "mode": "full_data_prod" if full_data else "standard_split",
+                "route": "RouteC_MultiScenario_K5",
+                "epochs": int(args.epochs),
+                "train_origins": int(len(data["train_ids"])),
+                "data_end": str(data["times"][-1]),
+                "elapsed_seconds": round(time.time() - started, 2),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return rep
@@ -500,6 +644,7 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=4e-4)
     p.add_argument("--d-model", type=int, default=96)
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--full-data", action="store_true", help="使用100%全量开窑数据训练固定轮次并直接导出上线权重，不留验证集")
     args = p.parse_args()
     train_route_c(args)
 

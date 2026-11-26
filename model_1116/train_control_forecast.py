@@ -397,9 +397,15 @@ def load_data(
     n_heads: int = 4,
     n_layers: int = 3,
     origin_ramp_steps: float = 3.0,
+    full_train: bool = False,
 ) -> dict:
     """读取 5s 源 CSV 数据，重采样至 15s，执行开窑连续窗口过滤、抗断偶阶梯炉因果聚合、
-    仅在训练集上拟合纯物料/燃料稳态热平衡与 `feed_actual` 控制器参数，并提取 Train/Dev/Blind 切片及 SP 阶跃子集。
+    拟合纯物料/燃料稳态热平衡与 `feed_actual` 控制器参数，并提取切片及 SP 阶跃子集。
+
+    当 `full_train=True` 时（上线生产模式）：
+    - 100% 全部开窑数据纳入训练集（不留 Dev/Blind 留出集）；
+    - `coal_mean_tph / coal_scale_tph / heat_balance_beta / ctrl_params` 在 100% 全量开窑数据上标定；
+    - 额外切出末尾 7 天窗口作为 `recent_sanity_ids`（仅用于训练后样本内健康/平滑度体检，严禁当作留出验证）。
     """
     cols = [
         "time",
@@ -487,9 +493,16 @@ def load_data(
         & (sat > 800.0)
     )
 
-    train_time_mask = np.asarray(times < CUT, dtype=bool)
-    val_time_mask = np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
-    blind_time_mask = np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
+    if full_train:
+        train_time_mask = np.ones(len(frame), dtype=bool)
+        val_time_mask = np.zeros(len(frame), dtype=bool)
+        blind_time_mask = np.zeros(len(frame), dtype=bool)
+        ctrl_eval_mask = np.asarray(times >= (times[-1] - pd.Timedelta(days=14)), dtype=bool)
+    else:
+        train_time_mask = np.asarray(times < CUT, dtype=bool)
+        val_time_mask = np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
+        blind_time_mask = np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
+        ctrl_eval_mask = val_time_mask
     stat_mask = valid & train_time_mask
     if not stat_mask.any():
         stat_mask = valid
@@ -529,7 +542,7 @@ def load_data(
         temp=temp,
         sp=sp,
         feed_set=coal,
-        valid_mask=valid & val_time_mask,
+        valid_mask=valid & ctrl_eval_mask,
         auto_mask=auto > 0.5,
         params=ctrl_params,
         time_ns=times_ns,
@@ -540,7 +553,7 @@ def load_data(
         temp=temp,
         sp=sp,
         feed_set=feed_set,
-        valid_mask=valid & val_time_mask,
+        valid_mask=valid & ctrl_eval_mask,
         auto_mask=auto > 0.5,
         params=ctrl_params,
         time_ns=times_ns,
@@ -551,6 +564,8 @@ def load_data(
     ctrl_params["val_du_corr"] = ctrl_val_corr_act
     ctrl_params["val_du_corr_act"] = ctrl_val_corr_act
     ctrl_params["val_du_corr_set"] = ctrl_val_corr_set
+    if full_train:
+        ctrl_params["corr_eval_scope"] = "in_sample_recent_14d"
 
     cfg = ForecastConfig(
         d_model=d_model,
@@ -583,11 +598,22 @@ def load_data(
 
     t_orig = times[origins]
     t_end = times[origins + cfg.horizon_steps]
-    train = origins[t_end < CUT]
-    val = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
-    blind = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
-    if len(train) == 0 or len(val) == 0:
-        raise RuntimeError(f"切分后无足够窗口: train={len(train)}, val={len(val)}")
+    if full_train:
+        train = origins
+        val = np.empty(0, dtype=np.int64)
+        blind = np.empty(0, dtype=np.int64)
+        recent_sanity = origins[t_orig >= (times[-1] - pd.Timedelta(days=7))]
+        if len(recent_sanity) == 0:
+            recent_sanity = origins[-min(len(origins), 512):]
+        if len(train) == 0:
+            raise RuntimeError("全量模式下无足够有效开窑窗口")
+    else:
+        train = origins[t_end < CUT]
+        val = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
+        blind = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
+        recent_sanity = val
+        if len(train) == 0 or len(val) == 0:
+            raise RuntimeError(f"切分后无足够窗口: train={len(train)}, val={len(val)}")
 
     sp_strict = extract_sp_step_origins(
         temp, sp, auto, valid, times, cfg, min_gap=20, strict_quiet_prior=True, anchor_before_step=True
@@ -601,6 +627,9 @@ def load_data(
         return float((healthy_count[m] == 0).mean()) if m.any() else 0.0
 
     split_info = {
+        "full_train": bool(full_train),
+        "data_start": str(times[0]),
+        "data_end": str(times[-1]),
         "source_rows": source_rows,
         "rows_15s": len(frame),
         "valid_fraction": float(valid.mean()),
@@ -608,6 +637,7 @@ def load_data(
         "train_origins": len(train),
         "validation_origins": len(val),
         "blind_origins": len(blind),
+        "recent_sanity_origins": len(recent_sanity),
         "train_sp_strict": len(sp_strict["train"][0]),
         "val_sp_strict": len(sp_strict["dev"][0]),
         "blind_sp_strict": len(sp_strict["blind"][0]),
@@ -620,9 +650,11 @@ def load_data(
         "heat_balance_beta": list(hb_beta),
         "ctrl_params": ctrl_params,
         "iv_state_stats": {k: list(v) for k, v in iv_state_stats.items()},
+        "train_first_origin": str(times[train[0]]),
         "train_last_origin": str(times[train[-1]]),
-        "validation_first_origin": str(times[val[0]]),
-        "validation_last_target": str(times[val[-1] + cfg.horizon_steps]),
+        "train_last_target": str(times[train[-1] + cfg.horizon_steps]),
+        "validation_first_origin": str(times[val[0]]) if len(val) else None,
+        "validation_last_target": str(times[val[-1] + cfg.horizon_steps]) if len(val) else None,
         "blind_first_origin": str(times[blind[0]]) if len(blind) else None,
         "blind_last_target": str(times[blind[-1] + cfg.horizon_steps]) if len(blind) else None,
     }
@@ -638,6 +670,7 @@ def load_data(
         "train_ids": train,
         "val_ids": val,
         "blind_ids": blind,
+        "recent_sanity_ids": recent_sanity,
         "tr_sp_strict": sp_strict["train"][0],
         "tr_dsp_strict": sp_strict["train"][1],
         "va_sp_strict": sp_strict["dev"][0],

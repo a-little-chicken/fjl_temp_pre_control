@@ -1,0 +1,156 @@
+{
+  "mode": "full_data_prod",
+  "model_class": "RouteCMultiScenarioForecaster",
+  "n_scenarios": 5,
+  "seed": 20261116,
+  "model_meta": {
+    "temperature_scale_c": 50.0,
+    "coal_mean_tph": 10.641064643859863,
+    "coal_scale_tph": 5.303647041320801,
+    "heat_balance_beta": [
+      6.578574386766584,
+      0.03562140199492434,
+      -0.6640713933136515
+    ]
+  },
+  "config": {
+    "history_steps": 240,
+    "horizon_steps": 60,
+    "dt_seconds": 15.0,
+    "patch_len": 8,
+    "patch_stride": 4,
+    "d_model": 96,
+    "n_heads": 4,
+    "n_layers": 2,
+    "dropout": 0.1,
+    "gain_low": 10.0,
+    "gain_high": 20.0,
+    "dead_time_low": 15.0,
+    "dead_time_high": 60.0,
+    "tau_low": 110.0,
+    "tau_high": 280.0,
+    "dead_time_grid_s": [
+      15.0,
+      30.0,
+      45.0,
+      60.0
+    ],
+    "tau_grid_s": [
+      110.0,
+      200.0,
+      300.0
+    ],
+    "state_logit_scale": 1.0,
+    "temperature_scale_c": 50.0,
+    "coal_mean_tph": 10.641064643859863,
+    "coal_scale_tph": 5.303647041320801,
+    "coal_mean_window": 120,
+    "coal_std_window": 20,
+    "sat_low_tph": 5.0,
+    "sat_low_max_steps": 12,
+    "use_exogenous": true,
+    "exog_channels": 26,
+    "state_extra_dim": 5,
+    "origin_ramp_steps": 3.0,
+    "max_step_delta_c": 6.0,
+    "heat_balance_beta": [
+      6.578574386766584,
+      0.03562140199492434,
+      -0.6640713933136515
+    ],
+    "u_min_tph": 2.0,
+    "u_max_tph": 28.0
+  },
+  "ctrl_params": {
+    "c_de0": -0.21088271339169454,
+    "c_de1": 0.1471083856310876,
+    "c_e": -0.002,
+    "c_u": 0.4568498219318146,
+    "w_dmc": 0.04998115695818924,
+    "ctrl_scale": 0.21088271339169454,
+    "train_du_corr": 0.7899079785094052,
+    "train_du_rmse": 0.23865425076473673,
+    "calibrated_samples": 1670936,
+    "calibrated_on": "feed_actual",
+    "val_du_corr": 0.9094019286469581,
+    "val_du_corr_act": 0.9094019286469581,
+    "val_du_corr_set": 0.8970089305022675,
+    "corr_eval_scope": "in_sample_recent_14d"
+  },
+  "split_info": {
+    "full_train": true,
+    "data_start": "2025-10-31 00:00:00",
+    "data_end": "2026-11-26 09:30:00",
+    "source_rows": 6763321,
+    "rows_15s": 2254441,
+    "valid_fraction": 0.8143752708542827,
+    "stride_samples": 16,
+    "train_origins": 112794,
+    "validation_origins": 0,
+    "blind_origins": 0,
+    "recent_sanity_origins": 2428,
+    "train_sp_strict": 1289,
+    "val_sp_strict": 30,
+    "blind_sp_strict": 49,
+    "train_sp_loose": 2451,
+    "val_sp_loose": 62,
+    "blind_sp_loose": 192,
+    "ladder_zero_healthy_frac_train": 0.005099781531307038,
+    "ladder_zero_healthy_frac_dev": 0.0,
+    "ladder_zero_healthy_frac_blind": 0.0,
+    "heat_balance_beta": [
+      6.578574386766584,
+      0.03562140199492434,
+      -0.6640713933136515
+    ],
+    "ctrl_params": {
+      "c_de0": -0.21088271339169454,
+      "c_de1": 0.1471083856310876,
+      "c_e": -0.002,
+      "c_u": 0.4568498219318146,
+      "w_dmc": 0.04998115695818924,
+      "ctrl_scale": 0.21088271339169454,
+      "train_du_corr": 0.7899079785094052,
+      "train_du_rmse": 0.23865425076473673,
+      "calibrated_samples": 1670936,
+      "calibrated_on": "feed_actual",
+      "val_du_corr": 0.9094019286469581,
+      "val_du_corr_act": 0.9094019286469581,
+      "val_du_corr_set": 0.8970089305022675,
+      "corr_eval_scope": "in_sample_recent_14d"
+    },
+    "iv_state_stats": {
+      "kiln_feed": [
+        381.5229797363281,
+        41.45203399658203
+      ],
+      "alt_fuel": [
+        14.347692489624023,
+        6.575475215911865
+      ],
+      "c5b_valve": [
+        52.998016357421875,
+        21.070228576660156
+      ]
+    },
+    "train_first_origin": "2025-11-03 12:15:45",
+    "train_last_origin": "2026-11-26 09:11:45",
+    "train_last_target": "2026-11-26 09:26:45",
+    "validation_first_origin": null,
+    "validation_last_target": null,
+    "blind_first_origin": null,
+    "blind_last_target": null
+  },
+  "train_args": {
+    "csv": "/opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv",
+    "output": "run_v9_full_prod_20261126",
+    "device": "cuda:1",
+    "window_stride": 16,
+    "batch_size": 256,
+    "epochs": 12,
+    "lr": 0.0004,
+    "d_model": 96,
+    "workers": 4,
+    "full_data": true
+  }
+}
