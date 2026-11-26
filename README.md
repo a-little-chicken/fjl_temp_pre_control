@@ -48,6 +48,9 @@ $$\hat{y}(t+h) - T(t) = \underbrace{\Delta \hat{T}_{\text{free}}(t+h)}_{\text{�
 | [controller/iot_buffer.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/iot_buffer.py) | 按 `iiot-platform` 协议自动批量读取实时测点、InfluxDB 60min 冷启动回填与 5s→15s 抗野值环形历史队列 |
 | [controller/service_config.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml) | 子服务测点映射表、IIoT/InfluxDB 连接地址、模型标定常量与默认 MPC 权重配置 |
 | [controller/service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service.py) | 对接现有 APC 平台的极简 HTTP 预测+控制子服务（`GET /health`、`GET /v1/buffer/latest`、`POST /v1/control`） |
+| [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py) | 纯 Python 标准库（零依赖，兼容 Python 3.7+）APC 平台调用客户端、安全降级与 5s 影子运行 CLI |
+| [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) | iAPC 平台尾煤控制建议校验节点脚本（校验响应一致性/限幅并输出 `mv_target` 与 `mpc_valid`） |
+| [controller/test_apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_apc_client.py) | APC 调用客户端离线单元测试（校验超时降级、手自动无扰切入与响应边界校验） |
 | [controller/eval_results_v2/闭环仿真验证报告.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/eval_results_v2/闭环仿真验证报告.md) | 6h Dev / 6h Blind 反事实闭环仿真与 14 项失配压力测试验证报告 |
 
 ---
@@ -124,24 +127,30 @@ python3 eval_100_samples_paired.py \
 ### 1. 启动服务与运行测试
 
 ```bash
-# 运行全量单元测试（预测模型 16 + 控制器 20 + HTTP 子服务 3 = 共 39 项）
-python3 -m pytest -v controller/test_controller.py controller/test_service.py model_1116/test_control_forecast.py
+# 运行全量单元测试（预测模型 16 + 控制器 20 + HTTP 子服务 3 + APC 客户端测试）
+python3 -m pytest -v controller/test_controller.py controller/test_service.py controller/test_apc_client.py model_1116/test_control_forecast.py
 
-# 启动预测 + 控制 HTTP 子服务（默认 5s 控制周期，监听 0.0.0.0:8090）
-python3 controller/service.py --config controller/service_config.yaml --port 8090
+# 启动预测 + 控制 HTTP 子服务（兴业-RTO 线上实际使用 8091 端口避让已有服务，由 Supervisor 托管）
+python3 controller/service.py --config controller/service_config.yaml --port 8091
 ```
 
-### 2. APC 平台极简调用示例（每 5s 调用一次）
+### 2. APC 平台接入与调用示例（每 5s 调用一次）
+
+- **线上地址**：`http://192.168.172.224:8091`（Supervisor 配置 `/etc/supervisor/conf.d/fjl_pre_controller.ini`，部署目录 `/opt/fjl_pre_controller/`）
+- **Python 调用脚本**：直接部署 [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py)（零第三方依赖）或使用 [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) 作为 iAPC 节点校验：
 
 ```bash
+# 单次联调探测（从 APC 节点直接测试线上服务）
+python3 controller/apc_client.py --url http://192.168.172.224:8091 --once --reset-state
+
 # 1) 健康探活与冷启动队列状态
-curl -s http://127.0.0.1:8090/health
+curl -s http://192.168.172.224:8091/health
 
 # 2) 查看后台队列最新一拍已清洗测点（用于现场核对点位）
-curl -s http://127.0.0.1:8090/v1/buffer/latest
+curl -s http://192.168.172.224:8091/v1/buffer/latest
 
 # 3) 预测 + 控制计算（仅传实时配置项，也可直接传 {} 全走默认/IoT 实时限幅）
-curl -s -X POST http://127.0.0.1:8090/v1/control \
+curl -s -X POST http://192.168.172.224:8091/v1/control \
   -H "Content-Type: application/json" \
   -d '{
     "mv_low": 4.0,

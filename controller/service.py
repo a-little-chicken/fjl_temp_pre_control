@@ -1,0 +1,447 @@
+"""分解炉尾煤「预测 + 控制」极简 HTTP 子服务（对接现有 APC 平台）。
+
+核心定位：
+- 后台守护线程按 `iiot-platform` 协议自动采集实时测点并维护 60min (240步×15s) 环形历史队列，
+  启动时自动从 InfluxDB 拉取过去 60min 完成秒级冷启动回填；
+- 现有 APC 平台只需传入极简配置项（尾煤上下限、分解炉温度安全边际、dmv 上限、设定值等），
+  调用 `POST /v1/control` 即可在 ~5ms（纯 CPU）内获得目标煤量 `mv_target`、增量 `dmv` 与未来 15min 多情景预测。
+
+启动示例：
+    python3 controller/service.py --config controller/service_config.yaml --port 8090
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import asynccontextmanager
+import json
+import logging
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, Field, ValidationError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+import torch
+import uvicorn
+import yaml
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MODEL_DIR = ROOT_DIR / "model_1116"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+if str(MODEL_DIR) not in sys.path:
+    sys.path.insert(0, str(MODEL_DIR))
+
+from control_forecast import (
+    ForecastConfig,
+    aggregate_healthy_ladder_temps,
+    build_coal_features,
+    build_exogenous_and_balance_features_v8,
+    build_temp_features_v8,
+    coal_recent_stats,
+)
+from exp_route_c_multi_scenario import RouteCMultiScenarioForecaster
+
+from controller.iot_buffer import (
+    CalcinerHistoryBuffer,
+    IIoTDataClient,
+    LADDER_FIELDS,
+    LiveDataProvider,
+)
+from controller.mpc_controller import MPCConfig, V9ScenarioMPCController
+
+logger = logging.getLogger("fjl_mpc_service")
+
+
+# ---------------------------------------------------------------------------
+# API 请求 / 响应模型（极简配置项入参，零历史数组负担）
+# ---------------------------------------------------------------------------
+
+class ControlRequest(BaseModel):
+    """APC 平台每次调用传入的实时配置项（全部可选，未传项自动取 IoT 实时值或服务默认配置）。"""
+
+    mv_low: float | None = Field(default=None, description="尾煤下限 (t/h)，默认取 IoT APC_WMC_MVL 或配置值")
+    mv_high: float | None = Field(default=None, description="尾煤上限 (t/h)，默认取 IoT APC_WMC_MVH 或配置值")
+    dmv_max: float | None = Field(default=None, gt=0.0, description="单控制拍 (默认 5s) 最大允许变化幅值 |dmv| 上限 (t/h)")
+    temp_low: float | None = Field(default=None, description="分解炉温度安全下边际 (℃)，默认 880.0")
+    temp_high: float | None = Field(default=None, description="分解炉温度安全上边际 (℃)，默认 930.0")
+    sp: float | None = Field(default=None, description="分解炉温度设定值 SP (℃)，默认取 IoT APC_WMC_SP")
+    mv_current: float | None = Field(default=None, description="可选：指定本拍增量起点基准煤量 (t/h)，默认取实时 feed_actual")
+    # 可选微调旋钮（一般无需传，保持 V3 5s 最优默认）
+    w_low: float | None = Field(default=None, ge=0.0, description="欠温越界惩罚权重（默认 12.0，防灭火优先）")
+    w_high: float | None = Field(default=None, ge=0.0, description="超温越界惩罚权重（默认 8.0）")
+    w_move: float | None = Field(default=None, ge=0.0, description="尾煤动作阻尼权重 R（15s 基准默认 220.0，5s 内部自动尺度换算）")
+    dmv_deadband: float | None = Field(default=None, ge=0.0, description="安全区内部防抖死区 (t/h，5s 默认 0.01)")
+    pred_start_s: float | None = Field(default=None, ge=0.0, description="DMC 最小预测时域死区屏蔽秒数 N1（默认 45.0s）")
+    reset_state: bool = Field(default=False, description="手切自动时可置 true 重置内部 IMC 滤波与热启动状态")
+
+
+# ---------------------------------------------------------------------------
+# 预测 + 控制执行引擎（线程安全，封装 V9 推理与 M2_Robust_IMC_V2）
+# ---------------------------------------------------------------------------
+
+class V9ControlEngine:
+    """加载锁模 V9 权重，消费后台环形队列，按实时配置项计算下一拍控制输出与 15min 预测。"""
+
+    def __init__(self, cfg_dict: dict[str, Any], provider: LiveDataProvider | None = None):
+        self.cfg_dict = cfg_dict
+        svc = cfg_dict.get("service", {})
+        meta = cfg_dict.get("model_meta", {})
+        self.def_mpc = cfg_dict.get("default_mpc", {})
+        self.max_data_age_s = float(svc.get("max_data_age_seconds", 60.0))
+
+        # 1. 构造与锁模权重严格一致的 ForecastConfig（零 CSV 依赖）
+        self.fcfg = ForecastConfig(
+            history_steps=int(svc.get("history_steps", 240)),
+            horizon_steps=60,
+            d_model=96,
+            n_heads=4,
+            n_layers=2,
+            temperature_scale_c=float(meta.get("temperature_scale_c", 50.0)),
+            coal_mean_tph=float(meta.get("coal_mean_tph", 10.529467582702637)),
+            coal_scale_tph=float(meta.get("coal_scale_tph", 5.303619384765625)),
+            heat_balance_beta=tuple(float(x) for x in meta.get("heat_balance_beta", [9.086435, 0.028976, -0.674747])),
+            origin_ramp_steps=3.0,
+        )
+
+        # 2. 加载 V9 锁模权重
+        req_dev = str(svc.get("device", "cpu"))
+        self.device = torch.device(req_dev if (req_dev == "cpu" or torch.cuda.is_available()) else "cpu")
+        ckpt_path = Path(svc.get("model_checkpoint", "model_1116/sa208_control_forecast_v9/best.pt"))
+        if not ckpt_path.is_absolute():
+            ckpt_path = ROOT_DIR / ckpt_path
+        self.ckpt_path = ckpt_path
+
+        self.model = RouteCMultiScenarioForecaster(self.fcfg, n_scenarios=5).to(self.device)
+        ckpt = torch.load(self.ckpt_path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["state_dict"], strict=True)
+        self.model.eval()
+
+        # 3. 初始化多情景鲁棒 MPC 控制器（支持每次请求热覆盖配置项）
+        self._ctrl_lock = threading.Lock()
+        self.controller = V9ScenarioMPCController(self._build_mpc_config(None))
+
+        # 4. 初始化后台 IIoT 5s 滑动采集与 60min 环形缓冲
+        self.provider: LiveDataProvider = provider if provider is not None else IIoTDataClient(cfg_dict)
+        model_step_s = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
+        self.control_step_s = float(svc.get("control_step_seconds", svc.get("poll_seconds", 5.0)))
+        self.buffer = CalcinerHistoryBuffer(
+            provider=self.provider,
+            history_steps=self.fcfg.history_steps,
+            poll_seconds=float(svc.get("poll_seconds", 5.0)),
+            step_seconds=model_step_s,
+            max_temp_jump_c=float(svc.get("max_temp_jump_c", 10.0)),
+        )
+
+    def _build_mpc_config(self, req: ControlRequest | None) -> MPCConfig:
+        """融合服务默认配置与本次请求实时透传的参数。"""
+        svc = self.cfg_dict.get("service", {})
+        d = self.def_mpc
+        model_dt = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
+        ctrl_dt = float(svc.get("control_step_seconds", svc.get("poll_seconds", 5.0)))
+        return MPCConfig(
+            mode=str(d.get("mode", "scenario")),
+            dt_s=ctrl_dt,
+            model_dt_s=model_dt,
+            pred_horizon=int(d.get("pred_horizon", 40)),
+            pred_start_s=float(req.pred_start_s if (req and req.pred_start_s is not None) else d.get("pred_start_s", 45.0)),
+            ctrl_horizon=int(d.get("ctrl_horizon", 6)),
+            du_max=float(req.dmv_max if (req and req.dmv_max is not None) else d.get("dmv_max", 0.30)),
+            du_deadband=float(req.dmv_deadband if (req and req.dmv_deadband is not None) else d.get("dmv_deadband", 0.01)),
+            temp_low_c=float(req.temp_low if (req and req.temp_low is not None) else d.get("temp_low", 880.0)),
+            temp_high_c=float(req.temp_high if (req and req.temp_high is not None) else d.get("temp_high", 930.0)),
+            w_track=float(d.get("w_track", 1.2)),
+            w_low=float(req.w_low if (req and req.w_low is not None) else d.get("w_low", 12.0)),
+            w_high=float(req.w_high if (req and req.w_high is not None) else d.get("w_high", 8.0)),
+            w_move=float(req.w_move if (req and req.w_move is not None) else d.get("w_move", 220.0)),
+            w_accel=float(d.get("w_accel", 100.0)),
+            risk_weight=float(d.get("risk_weight", 0.35)),
+            pred_filter_alpha=float(d.get("pred_filter_alpha", 0.55)),
+            robust_gain_scales=tuple(float(x) for x in d.get("robust_gain_scales", [1.0, 1.28])),
+            robust_gain_weights=tuple(float(x) for x in d.get("robust_gain_weights", [0.65, 0.35])),
+        )
+
+    def start(self, enable_backfill: bool | None = None, start_poller: bool = True) -> None:
+        """启动引擎：执行可选 60min 历史回填并拉起后台定时采样线程。"""
+        do_bf = self.cfg_dict.get("service", {}).get("enable_influx_backfill", True) if enable_backfill is None else enable_backfill
+        if do_bf:
+            n_bf = self.buffer.backfill_from_history()
+            logger.info("InfluxDB 60min 冷启动回填完成: %d / %d 步", n_bf, self.fcfg.history_steps)
+        if start_poller:
+            self.buffer.start_background_polling()
+
+    def stop(self) -> None:
+        """停止后台采集线程。"""
+        self.buffer.stop_background_polling()
+
+    @torch.no_grad()
+    def predict_and_control(self, req: ControlRequest) -> dict[str, Any]:
+        """从后台环形队列读取 60min 历史，执行一次 V9 推理 + 多情景鲁棒 MPC 求解。"""
+        t_start = time.perf_counter()
+        snap = self.buffer.get_window_arrays()
+        if snap is None:
+            st = self.buffer.status()
+            return {
+                "ok": False,
+                "ready": False,
+                "message": f"历史队列预热中 ({st['buffer_len']}/{st['required_len']} 步)，暂不出控",
+                "buffer_status": st,
+            }
+
+        arrs = snap["arrays"]
+        latest = snap["latest"]
+        data_age_s = float(snap["data_age_s"])
+
+        # 1. 抗断偶阶梯炉 7 支高温热电偶聚合 -> 构造 exog_raw [240, 9]
+        # 注意返回顺序与 train_control_forecast.py 严格一致: (ladder_med, ladder_hot, healthy_count)
+        ladder_mat = np.stack([arrs[c] for c in LADDER_FIELDS], axis=-1)  # [240, 7]
+        ladder_med, ladder_hot, healthy_cnt = aggregate_healthy_ladder_temps(ladder_mat)
+        healthy_now = int(healthy_cnt[-1])
+
+        exog_raw = np.stack(
+            [
+                arrs["kiln_feed"],
+                arrs["alt_fuel"],
+                arrs["c5b_valve"],
+                arrs["sat_temp"],
+                arrs["kiln_current"],
+                arrs["decompose_press"],
+                arrs["ladder_pressure"],
+                ladder_med.astype(np.float32),
+                ladder_hot.astype(np.float32),
+            ],
+            axis=-1,
+        )  # [240, 9]
+
+        t_hist = arrs["decompose_temp"]
+        u_hist = arrs["feed_actual"]
+        sp_hist = arrs["decompose_temp_sp"]
+        cur_temp = float(t_hist[-1])
+        cur_sp = float(req.sp if req.sp is not None else latest.get("decompose_temp_sp", self.def_mpc.get("sp", 900.0)))
+        cur_mv = float(req.mv_current if req.mv_current is not None else latest["feed_actual"])
+
+        mv_low = float(req.mv_low if req.mv_low is not None else latest.get("mv_low", self.def_mpc.get("mv_low", 2.0)))
+        mv_high = float(req.mv_high if req.mv_high is not None else latest.get("mv_high", self.def_mpc.get("mv_high", 24.0)))
+        if mv_low > mv_high:
+            raise ValueError(f"非法尾煤限幅: mv_low({mv_low}) > mv_high({mv_high})")
+
+        # 2. V9 因果特征构造与单步推理
+        t_inf0 = time.perf_counter()
+        th = build_temp_features_v8(t_hist, sp_hist, self.fcfg)
+        uh = build_coal_features(u_hist, self.fcfg)
+        ex_h, st_ex = build_exogenous_and_balance_features_v8(exog_raw, u_hist, t_hist, sp_hist, self.fcfg)
+        c_mean, c_std = coal_recent_stats(u_hist, self.fcfg)
+
+        out = self.model(
+            torch.from_numpy(th).unsqueeze(0).to(self.device),
+            torch.from_numpy(uh).unsqueeze(0).to(self.device),
+            torch.tensor([cur_mv], dtype=torch.float32, device=self.device),
+            torch.full((1, self.fcfg.horizon_steps), cur_mv, dtype=torch.float32, device=self.device),
+            torch.tensor([c_mean], dtype=torch.float32, device=self.device),
+            torch.tensor([c_std], dtype=torch.float32, device=self.device),
+            exog_hist=torch.from_numpy(ex_h).unsqueeze(0).to(self.device),
+            state_extra=torch.from_numpy(st_ex).unsqueeze(0).to(self.device),
+            detach_forced=True,
+            current_temp=torch.tensor([cur_temp], dtype=torch.float32, device=self.device),
+            current_sp=torch.tensor([cur_sp], dtype=torch.float32, device=self.device),
+        )
+        infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+        free_sc = out["free_scenarios_c"][0].cpu().numpy().astype(np.float64)     # [5, 60]
+        probs = out["scenario_probs"][0].cpu().numpy().astype(np.float64)         # [5]
+        sr_full = out["step_response_full"][0].cpu().numpy().astype(np.float64)   # [60]
+        free_mean = out["free_delta_c"][0].cpu().numpy().astype(np.float64)       # [60]
+        lo_sp = out["lower_spread_c"][0].cpu().numpy().astype(np.float64)         # [60]
+        hi_sp = out["upper_spread_c"][0].cpu().numpy().astype(np.float64)         # [60]
+
+        # 3. 实时应用本次配置项执行多情景鲁棒 MPC 求解（线程安全）
+        mpc_cfg = self._build_mpc_config(req)
+        if mpc_cfg.temp_low_c >= mpc_cfg.temp_high_c:
+            raise ValueError(f"非法温度安全边际: temp_low({mpc_cfg.temp_low_c}) >= temp_high({mpc_cfg.temp_high_c})")
+
+        with self._ctrl_lock:
+            self.controller.cfg = mpc_cfg
+            if req.reset_state:
+                self.controller.reset(prev_du=0.0)
+            u_target, info = self.controller.compute_action(
+                cur_temp_c=cur_temp,
+                cur_coal_tph=cur_mv,
+                sp_future_c=np.full(self.fcfg.horizon_steps, cur_sp, dtype=np.float64),
+                step_response_full=sr_full,
+                free_scenarios_c=free_sc,
+                scenario_probs=probs,
+                u_min_tph=mv_low,
+                u_max_tph=mv_high,
+            )
+
+        dmv = float(u_target - cur_mv)
+        # 叠加本拍首步动作后的预期 15min 温度轨迹（绝对温度 ℃）
+        temp_pred_abs = cur_temp + free_mean + sr_full * dmv
+        temp_q10_abs = temp_pred_abs - lo_sp
+        temp_q90_abs = temp_pred_abs + hi_sp
+
+        scenarios_summary = [
+            {
+                "id": int(m),
+                "prob": round(float(probs[m]), 4),
+                "max_c": round(float(np.max(cur_temp + free_sc[m] + sr_full * dmv)), 2),
+                "min_c": round(float(np.min(cur_temp + free_sc[m] + sr_full * dmv)), 2),
+            }
+            for m in range(free_sc.shape[0])
+        ]
+
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        return {
+            "ok": True,
+            "ready": True,
+            "stale_warning": data_age_s > self.max_data_age_s,
+            "mv_current": round(cur_mv, 4),
+            "mv_target": round(float(u_target), 4),
+            "dmv": round(dmv, 4),
+            "applied_config": {
+                "control_step_s": mpc_cfg.dt_s,
+                "pred_start_s": mpc_cfg.pred_start_s,
+                "mv_low": mv_low,
+                "mv_high": mv_high,
+                "dmv_max": mpc_cfg.du_max,
+                "temp_low": mpc_cfg.temp_low_c,
+                "temp_high": mpc_cfg.temp_high_c,
+                "sp": cur_sp,
+            },
+            "forecast": {
+                "horizon_seconds": [int((i + 1) * 15) for i in range(self.fcfg.horizon_steps)],
+                "temp_pred_c": [round(float(x), 2) for x in temp_pred_abs],
+                "temp_q10_c": [round(float(x), 2) for x in temp_q10_abs],
+                "temp_q90_c": [round(float(x), 2) for x in temp_q90_abs],
+                "scenarios_summary": scenarios_summary,
+            },
+            "diagnostics": {
+                "current_temp_c": round(cur_temp, 2),
+                "sp_c": round(cur_sp, 2),
+                "max_free_risk_c": round(float(info["max_free_c"]), 2),
+                "min_free_risk_c": round(float(info["min_free_c"]), 2),
+                "healthy_ladder_count": healthy_now,
+                "buffer_len": self.fcfg.history_steps,
+                "data_age_s": round(data_age_s, 2),
+                "infer_ms": round(infer_ms, 2),
+                "qp_ms": round(float(info["solve_ms"]), 2),
+                "total_ms": round(total_ms, 2),
+            },
+        }
+
+
+def create_app(
+    config_path: str | Path = ROOT_DIR / "controller/service_config.yaml",
+    provider: LiveDataProvider | None = None,
+    enable_backfill: bool | None = None,
+    start_poller: bool = True,
+) -> Starlette:
+    """构建 ASGI (Starlette + Pydantic) 预测+控制子服务应用实例。
+
+    选用底层 Starlette 路由避免 FastAPI/Starlette 跨版本兼容问题，并支持注入
+    Mock Provider 进行离线联调与单元测试。
+    """
+    cfg_dict = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    engine = V9ControlEngine(cfg_dict, provider=provider)
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        engine.start(enable_backfill=enable_backfill, start_poller=start_poller)
+        try:
+            yield
+        finally:
+            engine.stop()
+
+    async def health(_request: Request) -> JSONResponse:
+        st = engine.buffer.status()
+        return JSONResponse(
+            {
+                "status": "ok",
+                "model_version": "V9_smooth_M2_Robust_IMC_V3_5s",
+                "control_step_s": engine.control_step_s,
+                "device": str(engine.device),
+                "ready": st["ready"],
+                "buffer_len": st["buffer_len"],
+                "required_len": st["required_len"],
+                "data_age_s": st["data_age_s"],
+                "poll_ok_count": st["poll_ok_count"],
+                "poll_err_count": st["poll_err_count"],
+                "last_error": st["last_error"],
+            }
+        )
+
+    async def buffer_latest(_request: Request) -> JSONResponse:
+        """查看后台队列最新一拍已清洗的实时测点值，方便现场联调核对点位。"""
+        return JSONResponse(engine.buffer.status())
+
+    async def control(request: Request) -> JSONResponse:
+        """执行一次预测 + 前瞻控制求解；请求体可为空或仅传需要覆盖的配置项。"""
+        raw_body = await request.body()
+        if not raw_body or not raw_body.strip():
+            payload: dict[str, Any] = {}
+        else:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return JSONResponse({"detail": f"请求体不是合法 JSON: {exc}"}, status_code=400)
+            if parsed is None:
+                payload = {}
+            elif isinstance(parsed, dict):
+                payload = parsed
+            else:
+                return JSONResponse({"detail": "请求体必须为 JSON 对象"}, status_code=400)
+
+        try:
+            req_model = ControlRequest.model_validate(payload)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        try:
+            result = engine.predict_and_control(req_model)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(result)
+
+    app = Starlette(
+        routes=[
+            Route("/health", health, methods=["GET"]),
+            Route("/v1/buffer/latest", buffer_latest, methods=["GET"]),
+            Route("/v1/control", control, methods=["POST"]),
+        ],
+        lifespan=lifespan,
+    )
+    app.state.engine = engine
+    return app
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="启动分解炉尾煤 V9 预测+控制 HTTP 子服务")
+    p.add_argument("--config", default=str(ROOT_DIR / "controller/service_config.yaml"), help="YAML 配置文件路径")
+    p.add_argument("--host", default=None, help="监听地址（覆盖 YAML）")
+    p.add_argument("--port", type=int, default=None, help="监听端口（覆盖 YAML）")
+    p.add_argument("--no-backfill", action="store_true", help="跳过启动时 InfluxDB 60min 回填")
+    args = p.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    svc = cfg.get("service", {})
+    host = args.host or str(svc.get("host", "0.0.0.0"))
+    port = args.port or int(svc.get("port", 8090))
+
+    app = create_app(
+        config_path=args.config,
+        enable_backfill=(False if args.no_backfill else None),
+        start_poller=True,
+    )
+    uvicorn.run(app, host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()

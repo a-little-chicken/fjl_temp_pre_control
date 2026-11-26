@@ -1,0 +1,141 @@
+"""分解炉尾煤预测+控制 HTTP 子服务与 IIoT 环形缓冲端到端测试。
+
+覆盖：
+1. 未蓄满 240 步时 `/health` 与 `/v1/control` 优雅返回 `ready=false`；
+2. 60min 冷启动历史回填后 `/v1/control` 极简配置项（甚至空体 `{}`）即毫秒级返回有效 `mv_target / dmv / forecast`；
+3. 动态传入 `mv_low / mv_high / dmv_max / temp_low / temp_high / sp` 实时严格生效；
+4. 5s→15s 3 点抗野值中位聚合与主温度突发毛刺钳位保护；
+5. 非法限幅参数返回 HTTP 400 明确报错。
+"""
+
+from __future__ import annotations
+
+from starlette.testclient import TestClient
+import numpy as np
+
+from controller.iot_buffer import CalcinerHistoryBuffer, CORE_FIELDS, FIELD_FALLBACK_DEFAULTS
+from controller.service import create_app
+
+
+class MockIIoTProvider:
+    """离线可复现的模拟 IIoT + InfluxDB 数据源（可模拟稳定态、大热浪与热电偶毛刺）。"""
+
+    def __init__(self, history_len: int = 720, base_temp: float = 900.0, trend_c: float = 0.0):
+        self.history_len = history_len
+        self.base_temp = base_temp
+        self.trend_c = trend_c
+        self.calls = 0
+
+    def _make_point(self, temp_c: float) -> dict[str, float]:
+        pt = dict(FIELD_FALLBACK_DEFAULTS)
+        pt["decompose_temp"] = temp_c
+        pt["decompose_temp_sp"] = 900.0
+        pt["feed_actual"] = 10.5
+        pt["feed_set"] = 10.5
+        pt["mv_low"] = 2.0
+        pt["mv_high"] = 24.0
+        return pt
+
+    def read_latest_batch(self) -> dict[str, float]:
+        self.calls += 1
+        return self._make_point(self.base_temp + self.trend_c)
+
+    def fetch_history_60m(self, steps: int = 720, interval_s: int = 5) -> list[dict[str, float]]:
+        n = min(self.history_len, steps)
+        temps = np.linspace(self.base_temp - self.trend_c, self.base_temp + self.trend_c, max(n, 1))
+        return [self._make_point(float(t)) for t in temps[:n]]
+
+
+def test_buffer_5s_hampel_spike_rejection_and_stride_window():
+    """验证 5s 实时即时入队：正常变化零滞后、单拍 1500℃ 尖峰 Hampel 剔除、连续突跳 ±10℃ 钳位与 15s 等距锚定切片。"""
+    prov = MockIIoTProvider(history_len=0)
+    buf = CalcinerHistoryBuffer(prov, history_steps=10, poll_seconds=5.0, step_seconds=15.0, max_temp_jump_c=10.0)
+
+    # 正常 5s 采样立即入队，零滞后
+    assert buf.ingest_sample({"decompose_temp": 900.0, "feed_actual": 10.0})
+    assert buf.ingest_sample({"decompose_temp": 902.0, "feed_actual": 10.0})
+    assert abs(buf.status()["latest"]["decompose_temp"] - 902.0) < 1e-6
+
+    # 单拍热电偶 1500℃ 尖峰毛刺 -> 近 3 拍中位数 median(900, 902, 1500) = 902.0 完全剔除毛刺
+    assert buf.ingest_sample({"decompose_temp": 1500.0, "feed_actual": 10.0})
+    assert abs(buf.status()["latest"]["decompose_temp"] - 902.0) < 1e-6
+
+    # 若连续多拍均异常卡高 1200℃，单步突变钳位应严格限制最多只涨 +10℃ (912℃)
+    assert buf.ingest_sample({"decompose_temp": 1200.0, "feed_actual": 10.0})
+    assert abs(buf.status()["latest"]["decompose_temp"] - 912.0) < 1e-6
+
+    # 继续补齐至 28 步 (=(10-1)*3+1)，验证 get_window_arrays 切出严格 10 步且末端严格等于最新 5s 采样
+    for i in range(25):
+        buf.ingest_sample({"decompose_temp": 912.0 + i * 0.1, "feed_actual": 10.0})
+    snap = buf.get_window_arrays()
+    assert snap is not None
+    assert len(snap["arrays"]["decompose_temp"]) == 10
+    assert abs(snap["arrays"]["decompose_temp"][-1] - snap["latest"]["decompose_temp"]) < 1e-5
+
+
+def test_service_warmup_not_ready():
+    """缓冲不足 718 步 (60min×5s) 时，服务健康探活正常，/v1/control 安全返回 ready=False 不出控。"""
+    app = create_app(provider=MockIIoTProvider(history_len=60), enable_backfill=True, start_poller=False)
+    with TestClient(app) as client:
+        h = client.get("/health").json()
+        assert h["status"] == "ok" and h["ready"] is False and h["buffer_len"] == 60 and h["control_step_s"] == 5.0
+
+        resp = client.post("/v1/control", json={"dmv_max": 0.25}).json()
+        assert resp["ok"] is False and resp["ready"] is False
+
+
+def test_service_control_end_to_end_and_dynamic_config_override():
+    """验证 60min (720步×5s) 回填后：空请求与动态配置项（含 5s 控制周期与 pred_start_s）毫秒级正确生效。"""
+    app = create_app(
+        provider=MockIIoTProvider(history_len=720, base_temp=920.0, trend_c=25.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        h = client.get("/health").json()
+        assert h["ready"] is True and h["buffer_len"] == 720 and h["control_step_s"] == 5.0
+
+        # 1. 空请求体（不传 body 或传 {}）均可直接使用默认 5s 配置 + 队列最新限幅计算
+        r_empty = client.post("/v1/control")
+        assert r_empty.status_code == 200 and r_empty.json()["ok"] is True
+
+        r0 = client.post("/v1/control", json={})
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["ok"] is True and d0["ready"] is True
+        assert d0["applied_config"]["control_step_s"] == 5.0
+        assert d0["applied_config"]["pred_start_s"] == 45.0
+        assert len(d0["forecast"]["temp_pred_c"]) == 60
+        assert len(d0["forecast"]["scenarios_summary"]) == 5
+        assert d0["diagnostics"]["total_ms"] < 200.0
+
+        # 查看队列快照接口
+        b = client.get("/v1/buffer/latest")
+        assert b.status_code == 200 and b.json()["ready"] is True
+
+        # 2. 动态收紧 dmv_max=0.20 与 mv_low=10.35，输出必须严格服从实时下发配置
+        r1 = client.post(
+            "/v1/control",
+            json={
+                "mv_low": 10.35,
+                "mv_high": 12.0,
+                "dmv_max": 0.20,
+                "temp_low": 885.0,
+                "temp_high": 925.0,
+                "sp": 900.0,
+                "mv_current": 10.50,
+                "reset_state": True,
+            },
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert 10.35 - 1e-6 <= d1["mv_target"] <= 12.0 + 1e-6
+        assert abs(d1["dmv"]) <= 0.20 + 1e-6
+        assert d1["applied_config"]["temp_low"] == 885.0
+        assert d1["applied_config"]["temp_high"] == 925.0
+        assert d1["applied_config"]["dmv_max"] == 0.20
+
+        # 3. 非法配置项返回 400 / 422
+        assert client.post("/v1/control", json={"mv_low": 20.0, "mv_high": 10.0}).status_code == 400
+        assert client.post("/v1/control", json={"temp_low": 930.0, "temp_high": 880.0}).status_code == 400
+        assert client.post("/v1/control", json={"dmv_max": -0.5}).status_code == 422

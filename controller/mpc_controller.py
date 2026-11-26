@@ -1,0 +1,718 @@
+"""基于 V9 多情景预测模型的分解炉尾煤前瞻控制器（M1 / M2 / M3 + 现场基线）。
+
+实现四类控制器同台对比（严格遵循相同 15s 采样、动态 APC 限幅与可配置速率约束）：
+1. `BaselinePIDDMCController`: 复现现场标定融合控制器 (0.5*PID + 0.5*DMC)，用于仿真器保真度自检与基准对照；
+2. `V9ScenarioMPCController(mode="expectation")` (M1): 单轨期望前瞻 MPC（使用 V9 概率期望自由轨迹）；
+3. `V9ScenarioMPCController(mode="scenario")`    (M2): 单序列多情景随机/鲁棒 MPC（共享控制序列 Δu，权衡 K=5 剧本与非对称越界风险）；
+4. `V9ScenarioMPCController(mode="twostage")`    (M3): 两阶段情景树 Recourse MPC（仅共享当下首步 Δu_0，允许后续 k>=1 按 5 条剧本各自补偿）。
+
+数学与优化核心：
+- 线性叠加动态矩阵 A [P, M]: A[i, j] = step_response[i - j] (i >= j), 0 (i < j)；
+- 非对称工艺走廊（默认 880~930℃，欠温 <880℃ 惩罚权重重于超温 >930℃，防生料分解不足/灭火优先）；
+- 软约束采用全局 C^1 光滑严格凸二次铰链 [max(0, z)]^2，无需引入数百个显式松弛变量；
+- 多情景鲁棒防护采用平滑 Entropic Risk / CVaR (LogSumExp)，全局严格凸且梯度解析闭合；
+- 硬约束严格执行：采用 `scipy.optimize.minimize(method="SLSQP", jac=True)` 原生求解带精确线性不等式约束
+  `u_min <= u(t0) + L @ Δu <= u_max` 与速率盒约束 `|Δu_k| <= du_max` 的严格凸序列二次规划（零外点罚、零穿墙误差、零 Hessian 病态）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+import numpy as np
+from scipy.optimize import minimize
+
+import sys
+from pathlib import Path
+
+_MODEL_DIR = str(Path(__file__).resolve().parent.parent / "model_1116")
+if _MODEL_DIR not in sys.path:
+    sys.path.insert(0, _MODEL_DIR)
+
+from loss_and_metrics import build_dmc_first_move_gain
+
+
+@dataclass
+class MPCConfig:
+    """分解炉尾煤前瞻 MPC 完整可配置参数（工艺安全边界与速率限制全部显式暴露）。
+
+    关键配置项说明：
+        mode             : "expectation" (M1) | "scenario" (M2) | "twostage" (M3)
+        dt_s             : 实际控制执行周期 (s)，支持 15.0s 或高频 5.0s（自动多速率插值与时间尺度不变换算）
+        model_dt_s       : 底层 V9 预测模型的训练时间网格步长 (s)，固定 15.0
+        pred_horizon     : 优化预测时域参考步数 P_ref（按 model_dt_s=15s 计，默认 40 即 600s = 10 分钟）
+        pred_start_s     : DMC 最小预测时域 N_1 物理秒数（屏蔽前 0~pred_start_s 纯滞后不可控死区，默认 45.0s）
+        ctrl_horizon     : 优化控制时域参考步数 M_ref（按 model_dt_s=15s 计，默认 6 即 90s = 1.5 分钟）
+        du_max           : 单控制拍 (dt_s) 最大允许煤量变化速率 |Δu_max| (t/h)，默认 0.80（5s 建议 0.27~0.30）
+        du_deadband      : 安全走廊核心区单拍防抖死区 (t/h)，15s 默认 0.03（5s 建议 0.01）
+        temp_low_c       : 工艺安全走廊下限 (℃)，默认 880.0
+        temp_high_c      : 工艺安全走廊上限 (℃)，默认 930.0
+        w_track          : 相对设定值 SP 的二次追踪权重 Q，默认 1.2
+        w_low            : 欠温 (<880℃) 越界二次罚权重（默认 12.0，防生料分解不足/灭火优先）
+        w_high           : 超温 (>930℃) 越界二次罚权重（默认 8.0）
+        w_move           : 煤量单步增量阻尼权重 R（按 15s 基准标定，5s 下自动按 (15/dt_s)^2 保持物理爬坡代价不变）
+        w_accel          : 煤量二阶加速度平滑权重（按 15s 基准标定，自动按时间尺度换算压制高频翻转）
+        risk_beta        : 多情景 Entropic/CVaR 风险厌恶温度系数 β，越大越聚焦最坏剧本（0 退化为纯期望）
+        risk_weight      : 鲁棒风险项相对期望项的混合权重 ρ，默认 0.35
+        horizon_decay    : 预测时域视野指数衰减基准系数（按 15s 计，5s 下自动换算为连续衰减率 λ_s = decay/15）
+        pred_filter_alpha: IMC 前馈一阶低通滤波基准系数（按 15s 计，5s 下自动换算保持滤波时间常数 τ_f 不变）
+        u_hard_penalty   : 动态 APC 上下限硬约束的外点罚权重（保证 L-BFGS-B 严格服从限幅且永不无解）
+        max_iter         : L-BFGS-B 最大迭代步数，默认 60
+        enable_warm_start: 是否使用上一拍移位最优解热启动（加速收敛且降低步间微抖动）
+    """
+
+    mode: str = "scenario"
+    dt_s: float = 15.0
+    model_dt_s: float = 15.0
+    pred_horizon: int = 40
+    pred_start_s: float = 45.0
+    ctrl_horizon: int = 6
+    branch_step: int = 3
+    du_max: float = 0.80
+    du_deadband: float = 0.03
+    temp_low_c: float = 880.0
+    temp_high_c: float = 930.0
+    w_track: float = 1.2
+    w_low: float = 12.0
+    w_high: float = 8.0
+    w_move: float = 220.0
+    w_accel: float = 100.0
+    risk_beta: float = 0.015
+    risk_weight: float = 0.35
+    horizon_decay: float = 0.025
+    pred_filter_alpha: float = 0.55
+    robust_gain_scales: tuple[float, ...] = (1.0, 1.28)
+    robust_gain_weights: tuple[float, ...] = (0.65, 0.35)
+    u_hard_penalty: float = 0.0  # 默认 0.0：全时域煤量上下限交由 SLSQP 线性不等式硬约束严格执行
+    max_iter: int = 60
+    enable_warm_start: bool = True
+
+
+def resample_horizon_series(
+    values: np.ndarray,
+    model_dt_s: float,
+    ctrl_dt_s: float,
+    anchor_zero: bool = True,
+) -> np.ndarray:
+    """将 V9 模型输出序列从 `model_dt_s` (15s) 网格分段线性重采样至控制网格 `ctrl_dt_s` (如 5s)。
+
+    公式:
+        源时间节点 t_src = [0, Δt_m, 2Δt_m, ..., H·Δt_m] (anchor_zero=True 时 t=0 处锚定 0)
+        目标时间节点 t_dst = [Δt_c, 2Δt_c, ..., H_c·Δt_c], 其中 H_c = round(H · Δt_m / Δt_c)
+    支持 1D [H] 与 2D [K, H] 张量。
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    if abs(float(model_dt_s) - float(ctrl_dt_s)) < 1e-6:
+        return arr
+
+    h_src = arr.shape[-1]
+    h_dst = max(1, int(round(h_src * float(model_dt_s) / max(float(ctrl_dt_s), 1e-3))))
+    t_src = np.arange(0, h_src + 1, dtype=np.float64) * float(model_dt_s)
+    t_dst = np.arange(1, h_dst + 1, dtype=np.float64) * float(ctrl_dt_s)
+
+    if arr.ndim == 1:
+        v0 = 0.0 if anchor_zero else float(arr[0])
+        y_src = np.concatenate(([v0], arr))
+        return np.interp(t_dst, t_src, y_src)
+
+    out = np.empty((arr.shape[0], h_dst), dtype=np.float64)
+    for k in range(arr.shape[0]):
+        v0 = 0.0 if anchor_zero else float(arr[k, 0])
+        y_src = np.concatenate(([v0], arr[k]))
+        out[k] = np.interp(t_dst, t_src, y_src)
+    return out
+
+
+def build_horizon_weights(
+    p_len: int,
+    dt_s: float,
+    pred_start_s: float,
+    horizon_decay_per_ref_step: float,
+    model_dt_s: float = 15.0,
+) -> np.ndarray:
+    """构造含 DMC 最小预测时域死区屏蔽 N_1 与连续时间温和衰减的视野权重 q [P]。
+
+    公式:
+        t_i = (i + 1) · Δt_c
+        λ_s = horizon_decay / model_dt_s                          # 连续时间衰减率 (s^-1)
+        q_raw[i] = 0                                              (t_i <= pred_start_s，不可控纯滞后死区)
+                 = exp(-λ_s · (t_i - pred_start_s))               (t_i >  pred_start_s，可控响应窗)
+        q[i] = q_raw[i] / mean(q_raw)                             # 均值归一化为 1.0，保持损失绝对量级不变
+    """
+    t_sec = (np.arange(int(p_len), dtype=np.float64) + 1.0) * float(dt_s)
+    lam_s = float(horizon_decay_per_ref_step) / max(float(model_dt_s), 1e-6)
+    start_s = max(0.0, float(pred_start_s))
+    active = t_sec > (start_s + 1e-6)
+    if not np.any(active):
+        return np.ones(int(p_len), dtype=np.float64)
+    q_raw = np.where(active, np.exp(-lam_s * np.maximum(0.0, t_sec - start_s)), 0.0)
+    return q_raw / max(float(np.mean(q_raw)), 1e-12)
+
+
+def build_dynamic_matrix(step_response: np.ndarray, pred_horizon: int, ctrl_horizon: int) -> np.ndarray:
+    """由模型实时输出的单位阶跃响应序列 s [H] 构造下三角动态矩阵 A [P, M]。
+
+    公式:
+        A[i, j] = s[i - j]   (i >= j),   0   (i < j)
+    单位: ℃ / (t/h)
+    """
+    s = np.asarray(step_response, dtype=np.float64)
+    p = min(int(pred_horizon), len(s))
+    m = int(ctrl_horizon)
+    mat = np.zeros((p, m), dtype=np.float64)
+    for j in range(m):
+        if j < p:
+            mat[j:p, j] = s[: p - j]
+    return mat
+
+
+class BaselinePIDDMCController:
+    """现场标定融合控制器 (0.5*PID + 0.5*DMC)，与 `loss_and_metrics.py` 100% 同构。
+
+    用途：
+    1. 放进反事实仿真器验证仿真器物理保真度；
+    2. 作为新前瞻 MPC 控制器在相同失配对象下的公平基线。
+    """
+
+    def __init__(
+        self,
+        ctrl_params: dict[str, float],
+        dt_s: float = 15.0,
+        du_max: float | None = None,
+    ):
+        self.c_de0 = float(ctrl_params["c_de0"])
+        self.c_de1 = float(ctrl_params["c_de1"])
+        self.c_e = float(ctrl_params["c_e"])
+        self.c_u = float(ctrl_params["c_u"])
+        self.w_dmc = float(ctrl_params.get("w_dmc", 0.05))
+        self.k_dmc = build_dmc_first_move_gain(dt_s=dt_s)
+        self.g_dmc_sum = float(np.sum(self.k_dmc))
+        self.du_max = du_max
+        self.reset()
+
+    def reset(self, prev_error: float = 0.0, prev_de: float = 0.0, prev_du: float = 0.0) -> None:
+        """初始化递推控制器的上一拍历史误差与动作。"""
+        self.prev_e = float(prev_error)
+        self.prev_de = float(prev_de)
+        self.prev_du = float(prev_du)
+
+    def compute_action(
+        self,
+        cur_temp_c: float,
+        cur_sp_c: float,
+        cur_coal_tph: float,
+        u_min_tph: float,
+        u_max_tph: float,
+        free_delta_c: np.ndarray | None = None,
+    ) -> tuple[float, dict]:
+        """计算当前步目标尾煤流量 u_next (t/h)。"""
+        t0 = time.perf_counter()
+        e_now = float(cur_temp_c) - float(cur_sp_c)
+        de_now = e_now - self.prev_e
+
+        # 公式: Δu_pid = c_de0*de(t) + c_de1*de(t-1) + c_e*e(t) + c_u*Δu(t-1)
+        du_pid = (
+            self.c_de0 * de_now
+            + self.c_de1 * self.prev_de
+            + self.c_e * e_now
+            + self.c_u * self.prev_du
+        )
+        # 经典 DMC 项（若未提供前馈自由轨迹则按常值偏差假设 e_pred = e_now，与现场传统 DMC 一致）
+        if free_delta_c is not None:
+            p_len = len(self.k_dmc)
+            e_pred = (float(cur_temp_c) + np.asarray(free_delta_c[:p_len], dtype=np.float64)) - float(cur_sp_c)
+            du_dmc = -self.w_dmc * float(np.dot(self.k_dmc, e_pred))
+        else:
+            du_dmc = -self.w_dmc * self.g_dmc_sum * e_now
+
+        du = du_pid + du_dmc
+        if self.du_max is not None:
+            du = float(np.clip(du, -self.du_max, self.du_max))
+        u_next = float(np.clip(float(cur_coal_tph) + du, u_min_tph, u_max_tph))
+        du_actual = u_next - float(cur_coal_tph)
+
+        self.prev_e = e_now
+        self.prev_de = de_now
+        self.prev_du = du_actual
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return u_next, {"du": du_actual, "solve_ms": elapsed_ms}
+
+
+class V9ScenarioMPCController:
+    """基于 V9 多情景预测模型的凸二次规划前瞻尾煤控制器（支持 M1 / M2 / M3 三种模式）。
+
+    使用严格凸光滑解析梯度优化：
+    - M1 (`expectation`): 优化变量 Δu ∈ R^M，针对 V9 概率期望自由轨迹最小化追踪 + 非对称走廊 + 抑动代价；
+    - M2 (`scenario`)   : 优化变量 Δu ∈ R^M，同时针对 K=5 条情景剧本加权优化，并加入平滑 Entropic/CVaR 风险项；
+    - M3 (`twostage`)   : 优化变量 [Δu_0, Δu_{1:M-1}^{(1..K)}] ∈ R^{1 + K*(M-1)}，
+                          强制当下首步 Δu_0 在所有情景间一致（非预期性约束），允许未来步按各剧本分叉纠偏。
+    """
+
+    def __init__(self, cfg: MPCConfig):
+        if cfg.mode not in ("expectation", "scenario", "twostage"):
+            raise ValueError(f"不支持的 MPC 模式: {cfg.mode}")
+        self.cfg = cfg
+        self._q_cache_key: tuple | None = None
+        self.q_weights = self._get_q_weights(int(round(cfg.pred_horizon * (cfg.model_dt_s / max(cfg.dt_s, 1e-3)))))
+        self.reset()
+
+    def _get_q_weights(self, p_len: int) -> np.ndarray:
+        """按当前配置动态获取并缓存视野权重（支持在线热更新 pred_start_s / dt_s）。"""
+        cfg = self.cfg
+        key = (int(p_len), float(cfg.dt_s), float(cfg.pred_start_s), float(cfg.horizon_decay), float(cfg.model_dt_s))
+        if self._q_cache_key != key:
+            self.q_weights = build_horizon_weights(
+                p_len=p_len,
+                dt_s=cfg.dt_s,
+                pred_start_s=cfg.pred_start_s,
+                horizon_decay_per_ref_step=cfg.horizon_decay,
+                model_dt_s=cfg.model_dt_s,
+            )
+            self._q_cache_key = key
+        return self.q_weights
+
+    def reset(self, prev_du: float = 0.0) -> None:
+        """重置热启动缓存、IMC 前馈滤波状态与上一拍煤量增量。"""
+        self.prev_du: float = float(prev_du)
+        self._warm_x: np.ndarray | None = None
+        self._prev_t_free_k: np.ndarray | None = None
+        self._prev_u_cmd: float | None = None
+        self._prev_sr: np.ndarray | None = None
+
+    def _scenario_cost_and_grad(
+        self,
+        du_seq: np.ndarray,
+        t_free_abs: np.ndarray,
+        sp_seq: np.ndarray,
+        dyn_mat: np.ndarray,
+        cur_coal: float,
+        u_min: float,
+        u_max: float,
+        prev_du: float,
+    ) -> tuple[float, float, np.ndarray, np.ndarray]:
+        """计算单条情景下的 (追踪+动作+硬限幅代价, 工艺走廊越界风险代价) 及各自对 Δu 的解析梯度。
+
+        公式：
+            T_hat = T_free + A @ Δu                                        # [P] (℃)
+            L_track = (1/P) * sum_i q_i * w_track * (T_hat_i - SP_i)^2
+            L_zone  = (1/P) * sum_i q_i * (w_high * ReLU(T_hat_i - 930)^2 + w_low * ReLU(880 - T_hat_i)^2)
+            L_move  = (1/M) * (w_move * ||Δu||^2 + w_accel * ||D Δu||^2)
+            L_bound = u_hard_penalty * sum_k (ReLU(u_k - u_max)^2 + ReLU(u_min - u_k)^2)
+        """
+        cfg = self.cfg
+        p_len, m_len = dyn_mat.shape
+        q = self._get_q_weights(p_len)
+        inv_p = 1.0 / float(p_len)
+        inv_m = 1.0 / float(m_len)
+        # 时间尺度不变性换算因子 r = model_dt_s / dt_s (15s->1.0, 5s->3.0)
+        # 公式: 同物理爬坡速率下 Δu_5s = Δu_15s / r => 乘 r^2 保持 L_move 与 L_track 相对比例严格不变
+        rate_ratio = float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3)
+        w_move_eff = float(cfg.w_move) * (rate_ratio ** 2)
+        w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 2)
+
+        # 1. 温度线性叠加轨迹
+        t_hat = t_free_abs + dyn_mat @ du_seq  # [P]
+        err = t_hat - sp_seq                   # [P]
+
+        # 2. 追踪项与解析梯度
+        l_track = inv_p * cfg.w_track * float(np.dot(q, err * err))
+        g_t_track = (2.0 * inv_p * cfg.w_track) * (q * err)  # [P]
+
+        # 3. 非对称工艺安全走廊（<880℃ 欠温重罚，>930℃ 超温次之）
+        over = np.maximum(0.0, t_hat - cfg.temp_high_c)
+        under = np.maximum(0.0, cfg.temp_low_c - t_hat)
+        l_zone = inv_p * float(np.dot(q, cfg.w_high * (over * over) + cfg.w_low * (under * under)))
+        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over - cfg.w_low * under)  # [P]
+
+        # 4. 煤量阻尼与二阶加速度平滑项（耦合上一拍 prev_du，防止相邻采样周期高频翻转）
+        l_move = inv_m * w_move_eff * float(np.dot(du_seq, du_seq))
+        g_du_base = dyn_mat.T @ g_t_track + (2.0 * inv_m * w_move_eff) * du_seq
+
+        if w_accel_eff > 0.0:
+            # 公式: d2u[0] = du[0] - prev_du; d2u[k] = du[k] - du[k-1] (k>=1)
+            d2u = np.empty_like(du_seq)
+            d2u[0] = du_seq[0] - prev_du
+            if m_len > 1:
+                d2u[1:] = du_seq[1:] - du_seq[:-1]
+            l_move += inv_m * w_accel_eff * float(np.dot(d2u, d2u))
+            g_d2 = (2.0 * inv_m * w_accel_eff) * d2u
+            g_du_base += g_d2
+            if m_len > 1:
+                g_du_base[:-1] -= g_d2[1:]
+
+        # 5. 硬限幅由 SLSQP 线性不等式约束严格保证（仅在显式设置 u_hard_penalty > 0 时兼容外点罚）
+        if cfg.u_hard_penalty > 0.0:
+            u_seq = cur_coal + np.cumsum(du_seq)  # [M]
+            u_over = np.maximum(0.0, u_seq - u_max)
+            u_under = np.maximum(0.0, u_min - u_seq)
+            l_bound = cfg.u_hard_penalty * float(np.dot(u_over, u_over) + np.dot(u_under, u_under))
+            g_u = 2.0 * cfg.u_hard_penalty * (u_over - u_under)  # [M]
+            g_du_base += np.cumsum(g_u[::-1])[::-1]
+        else:
+            l_bound = 0.0
+
+        g_du_zone = dyn_mat.T @ g_t_zone
+        return (l_track + l_move + l_bound), l_zone, g_du_base, g_du_zone
+
+    def _combine_scenarios_risk(
+        self,
+        probs: np.ndarray,
+        base_costs: np.ndarray,
+        zone_costs: np.ndarray,
+        base_grads: list[np.ndarray],
+        zone_grads: list[np.ndarray],
+    ) -> tuple[float, list[np.ndarray]]:
+        """融合随机期望代价与平滑 Entropic/CVaR 鲁棒越界风险代价，返回总损失与各情景梯度权重。
+
+        公式:
+            L_exp  = sum_m pi_m * (L_base^{(m)} + L_zone^{(m)})
+            L_cvar = (1/β) * log( sum_m pi_m * exp(β * L_zone^{(m)}) )
+            L_tot  = L_exp + ρ * L_cvar
+            ∂L_cvar / ∂L_zone^{(m)} = softmax_m(log(pi_m) + β * L_zone^{(m)})
+        """
+        cfg = self.cfg
+        l_exp = float(np.dot(probs, base_costs + zone_costs))
+
+        if cfg.risk_weight > 0.0 and len(probs) > 1:
+            if cfg.risk_beta > 1e-8:
+                # 数值稳定 LogSumExp 计算平滑 CVaR 风险权重
+                log_p = np.log(np.maximum(probs, 1e-12))
+                scaled = log_p + cfg.risk_beta * zone_costs
+                m_max = float(np.max(scaled))
+                w_unnorm = np.exp(scaled - m_max)
+                z_sum = float(np.sum(w_unnorm))
+                l_cvar = (m_max + math.log(max(z_sum, 1e-12))) / cfg.risk_beta
+                risk_weights = w_unnorm / max(z_sum, 1e-12)
+            else:
+                l_cvar = float(np.dot(probs, zone_costs))
+                risk_weights = probs
+            l_total = l_exp + cfg.risk_weight * l_cvar
+            eff_zone_w = probs + cfg.risk_weight * risk_weights
+        else:
+            l_total = l_exp
+            eff_zone_w = probs
+
+        combined_grads = [
+            probs[m] * base_grads[m] + eff_zone_w[m] * zone_grads[m]
+            for m in range(len(probs))
+        ]
+        return l_total, combined_grads
+
+    def compute_action(
+        self,
+        cur_temp_c: float,
+        cur_coal_tph: float,
+        sp_future_c: np.ndarray,
+        step_response_full: np.ndarray,
+        free_scenarios_c: np.ndarray,
+        scenario_probs: np.ndarray,
+        u_min_tph: float,
+        u_max_tph: float,
+    ) -> tuple[float, dict]:
+        """给定当前状态与 V9 预测输出，求解凸优化并下发第 1 步最优尾煤流量 u_next (t/h)。
+
+        参数:
+            cur_temp_c        : 当前分解炉出口温度 T(t0) (℃)
+            cur_coal_tph      : 当前尾煤流量 u(t0) (t/h)
+            sp_future_c       : 未来设定值轨迹 [H] (℃)
+            step_response_full: V9 实时单位阶跃响应 [H] (℃/(t/h))
+            free_scenarios_c  : V9 输出的 K=5 条自由温变剧本 [K, H] (℃)
+            scenario_probs    : V9 输出的 K=5 条剧本条件概率 [K]
+            u_min_tph         : 当前动态 APC 下限 (t/h)
+            u_max_tph         : 当前动态 APC 上限 (t/h)
+        返回:
+            (u_next_tph, info_dict)
+        """
+        t0 = time.perf_counter()
+        cfg = self.cfg
+        rate_ratio = float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3)  # 15s->1.0, 5s->3.0
+
+        # 1. 多速率网格对齐：将 V9 的 15s 输出重采样到当前控制步长 dt_s (如 5s)
+        sr_arr = resample_horizon_series(step_response_full, cfg.model_dt_s, cfg.dt_s, anchor_zero=True)
+        free_k_full = resample_horizon_series(free_scenarios_c, cfg.model_dt_s, cfg.dt_s, anchor_zero=True)
+        sp_arr = np.asarray(sp_future_c, dtype=np.float64)
+        if len(sp_arr) != len(sr_arr):
+            sp_arr = resample_horizon_series(sp_arr, cfg.model_dt_s, cfg.dt_s, anchor_zero=False)
+
+        p_target = max(1, int(round(cfg.pred_horizon * rate_ratio)))
+        m_len = max(1, int(round(cfg.ctrl_horizon * rate_ratio)))
+        p_len = min(p_target, len(sr_arr), len(sp_arr))
+
+        dyn_mat = build_dynamic_matrix(sr_arr, p_len, m_len)  # [P, M]
+        # 构造多模型增益鲁棒动态矩阵族（抵御高增益/快响应被控对象失配导致的相位裕度不足与振荡）
+        g_scales = cfg.robust_gain_scales if len(cfg.robust_gain_scales) > 0 else (1.0,)
+        g_weights_raw = np.asarray(
+            cfg.robust_gain_weights if len(cfg.robust_gain_weights) == len(g_scales) else [1.0 / len(g_scales)] * len(g_scales),
+            dtype=np.float64,
+        )
+        g_weights = g_weights_raw / max(float(np.sum(g_weights_raw)), 1e-12)
+        lead_steps = max(1, int(round(float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3))))  # 保持 15s 物理前移量
+        dyn_mats: list[np.ndarray] = []
+        for sc in g_scales:
+            if sc > 1.05:
+                # 模拟“更高增益 + 更快响应（滞后前移 15s）”的极端苛刻失配对象
+                sr_fast = np.empty_like(sr_arr)
+                if lead_steps < len(sr_arr):
+                    sr_fast[:-lead_steps] = sr_arr[lead_steps:]
+                    sr_fast[-lead_steps:] = sr_arr[-1]
+                else:
+                    sr_fast[:] = sr_arr[-1]
+                dyn_mats.append(build_dynamic_matrix(float(sc) * sr_fast, p_len, m_len))
+            else:
+                dyn_mats.append(float(sc) * dyn_mat)
+
+        sp_seq = sp_arr[:p_len]  # [P]
+
+        probs_raw = np.asarray(scenario_probs, dtype=np.float64).reshape(-1)
+        probs = probs_raw / max(float(np.sum(probs_raw)), 1e-12)
+        free_k = free_k_full[:, :p_len]          # [K, P]
+        t_free_raw = float(cur_temp_c) + free_k  # [K, P]
+
+        # IMC 前馈一阶低通滤波（按连续时间常数 τ_f 不变原则换算 α_eff = 1 - (1 - α_ref)^(Δt/15)）：
+        # 15s 下 α=0.55；5s 下 α≈0.234（连续 3 拍累积衰减严格等价），消除高频逐拍微抖动且保持零稳态静差
+        alpha_ref = float(np.clip(cfg.pred_filter_alpha, 0.05, 1.0))
+        alpha_f = 1.0 if alpha_ref >= 0.999 else float(1.0 - (1.0 - alpha_ref) ** (1.0 / max(rate_ratio, 1e-3)))
+        if (
+            alpha_f < 0.999
+            and self._prev_t_free_k is not None
+            and self._prev_t_free_k.shape == t_free_raw.shape
+            and self._prev_u_cmd is not None
+            and self._prev_sr is not None
+        ):
+            du_last_exec = float(cur_coal_tph) - self._prev_u_cmd  # 相对上一拍初值的实际动作差
+            # 上一拍预测的 k=1..P-1 步对应当前拍的 k=0..P-2 步，并叠加上一拍已执行煤量的物理响应
+            shifted = np.empty_like(self._prev_t_free_k)
+            shifted[:, :-1] = self._prev_t_free_k[:, 1:]
+            shifted[:, -1] = self._prev_t_free_k[:, -1]
+            # 锚定当前实测温度偏差做无静差 IMC 偏移校正（offset = cur_temp - prev_pred_step0）
+            prev_pred_now = float(np.dot(probs, self._prev_t_free_k[:, 0])) + float(self._prev_sr[0]) * du_last_exec
+            imc_offset = float(cur_temp_c) - prev_pred_now
+            t_free_prev_aligned = shifted + float(du_last_exec) * self._prev_sr[:p_len][None, :] + imc_offset
+            t_free_k = alpha_f * t_free_raw + (1.0 - alpha_f) * t_free_prev_aligned
+        else:
+            t_free_k = t_free_raw
+
+        # 缓存当前平滑后自由轨迹，供下一拍 IMC 对齐
+        self._prev_t_free_k = t_free_k.copy()
+        self._prev_u_cmd = float(cur_coal_tph)
+        self._prev_sr = sr_arr[:p_len].copy()
+
+        # 按模式构造情景集合与优化变量维度（M3 共享窗口按物理时长 45s 自动换算步数）
+        shared_steps = min(max(int(round(cfg.branch_step * rate_ratio)), 1), m_len)
+        tail_len = m_len - shared_steps
+        if cfg.mode == "expectation":
+            t_free_use = np.sum(probs[:, None] * t_free_k, axis=0, keepdims=True)  # [1, P]
+            probs_use = np.array([1.0], dtype=np.float64)
+            n_vars = m_len
+        elif cfg.mode == "scenario":
+            t_free_use = t_free_k  # [K, P]
+            probs_use = probs
+            n_vars = m_len
+        else:
+            # twostage: 前 shared_steps 步（默认 3 步 = 45s，覆盖物理纯滞后+观测辨识窗）在所有情景间共享，
+            # 第 shared_steps..M-1 步允许按 K 条剧本各自补偿（Recourse）
+            t_free_use = t_free_k
+            probs_use = probs
+            n_vars = shared_steps + len(probs_use) * tail_len
+
+        k_use = len(probs_use)
+
+        # 计算全时域可行硬边界包络：
+        # 正常工况下 (u_min <= cur_coal <= u_max)，eff_u_min[k] == u_min 且 eff_u_max[k] == u_max；
+        # 若因手动切自动或操作员突改限幅导致当前煤量已在走廊外，则按每拍 du_max 尽快拉回走廊，确保约束集合永不空集
+        step_idx = np.arange(1, m_len + 1, dtype=np.float64)
+        eff_u_min = np.minimum(float(u_min_tph), float(cur_coal_tph) + step_idx * cfg.du_max)
+        eff_u_max = np.maximum(float(u_max_tph), float(cur_coal_tph) - step_idx * cfg.du_max)
+
+        du0_lo = max(-cfg.du_max, float(eff_u_min[0]) - float(cur_coal_tph))
+        du0_hi = min(cfg.du_max, float(eff_u_max[0]) - float(cur_coal_tph))
+        if du0_lo > du0_hi:
+            mid = 0.5 * (du0_lo + du0_hi)
+            du0_lo = du0_hi = mid
+
+        bounds = [(du0_lo, du0_hi)] + [(-cfg.du_max, cfg.du_max)] * (n_vars - 1)
+
+        def _project_seq_feasible(du_in: np.ndarray) -> np.ndarray:
+            """前向顺序投影单条增量序列，保证严格满足速率盒约束与全时域累计上下限。"""
+            out_du = np.empty_like(du_in)
+            u_acc = float(cur_coal_tph)
+            for k in range(len(du_in)):
+                lo_k = max(-cfg.du_max, float(eff_u_min[k]) - u_acc)
+                hi_k = min(cfg.du_max, float(eff_u_max[k]) - u_acc)
+                if lo_k > hi_k:
+                    lo_k = hi_k = 0.5 * (lo_k + hi_k)
+                dk = float(np.clip(du_in[k], lo_k, hi_k))
+                out_du[k] = dk
+                u_acc += dk
+            return out_du
+
+        # 构造严格可行的热启动初始猜测（SLSQP 从严格可行点出发收敛极快）
+        if cfg.enable_warm_start and self._warm_x is not None and len(self._warm_x) == n_vars:
+            x0_raw = self._warm_x.copy()
+        else:
+            x0_raw = np.zeros(n_vars, dtype=np.float64)
+
+        if cfg.mode in ("expectation", "scenario") or tail_len == 0:
+            x0 = _project_seq_feasible(x0_raw)
+        else:
+            x0 = np.zeros(n_vars, dtype=np.float64)
+            du_sh = _project_seq_feasible(x0_raw[:shared_steps])
+            x0[:shared_steps] = du_sh
+            u_sh_end = float(cur_coal_tph) + float(np.sum(du_sh))
+            for m in range(k_use):
+                s0 = shared_steps + m * tail_len
+                u_acc = u_sh_end
+                for j in range(tail_len):
+                    k_abs = shared_steps + j
+                    lo_k = max(-cfg.du_max, float(eff_u_min[k_abs]) - u_acc)
+                    hi_k = min(cfg.du_max, float(eff_u_max[k_abs]) - u_acc)
+                    if lo_k > hi_k:
+                        lo_k = hi_k = 0.5 * (lo_k + hi_k)
+                    dk = float(np.clip(x0_raw[s0 + j], lo_k, hi_k))
+                    x0[s0 + j] = dk
+                    u_acc += dk
+
+        # 构造 SLSQP 精确线性不等式硬约束矩阵 C @ x >= rhs（含解析雅可比）
+        # 公式: cur_coal + L @ du >= eff_u_min  <=>  L @ du + (cur_coal - eff_u_min) >= 0
+        #       cur_coal + L @ du <= eff_u_max  <=> -L @ du + (eff_u_max - cur_coal) >= 0
+        if cfg.mode in ("expectation", "scenario") or tail_len == 0:
+            l_mat = np.tril(np.ones((m_len, m_len), dtype=np.float64))
+            c_mat = np.vstack([l_mat, -l_mat])                                       # [2M, M]
+            c_bias = np.concatenate([float(cur_coal_tph) - eff_u_min, eff_u_max - float(cur_coal_tph)])
+        else:
+            # 两阶段情景树：共享前段 1 份 + 各情景后段 K 份累计约束
+            rows_c: list[np.ndarray] = []
+            bias_c: list[float] = []
+            for k in range(shared_steps):
+                r_vec = np.zeros(n_vars, dtype=np.float64)
+                r_vec[: k + 1] = 1.0
+                rows_c.append(r_vec)
+                bias_c.append(float(cur_coal_tph) - float(eff_u_min[k]))
+                rows_c.append(-r_vec)
+                bias_c.append(float(eff_u_max[k]) - float(cur_coal_tph))
+            for m in range(k_use):
+                s0 = shared_steps + m * tail_len
+                for j in range(tail_len):
+                    k_abs = shared_steps + j
+                    r_vec = np.zeros(n_vars, dtype=np.float64)
+                    r_vec[:shared_steps] = 1.0
+                    r_vec[s0 : s0 + j + 1] = 1.0
+                    rows_c.append(r_vec)
+                    bias_c.append(float(cur_coal_tph) - float(eff_u_min[k_abs]))
+                    rows_c.append(-r_vec)
+                    bias_c.append(float(eff_u_max[k_abs]) - float(cur_coal_tph))
+            c_mat = np.asarray(rows_c, dtype=np.float64)
+            c_bias = np.asarray(bias_c, dtype=np.float64)
+
+        linear_constraints = [
+            {
+                "type": "ineq",
+                "fun": lambda x, _c=c_mat, _b=c_bias: _c @ x + _b,
+                "jac": lambda _x, _c=c_mat: _c,
+            }
+        ]
+
+        def obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+            total_obj = 0.0
+            total_grad = np.zeros(n_vars, dtype=np.float64)
+
+            for gw, dm in zip(g_weights, dyn_mats):
+                base_costs = np.empty(k_use, dtype=np.float64)
+                zone_costs = np.empty(k_use, dtype=np.float64)
+                base_grads: list[np.ndarray] = []
+                zone_grads: list[np.ndarray] = []
+
+                if cfg.mode in ("expectation", "scenario") or tail_len == 0:
+                    for m in range(k_use):
+                        bc, zc, bg, zg = self._scenario_cost_and_grad(
+                            x[:m_len], t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du
+                        )
+                        base_costs[m] = bc
+                        zone_costs[m] = zc
+                        base_grads.append(bg)
+                        zone_grads.append(zg)
+                    tot, c_grads = self._combine_scenarios_risk(probs_use, base_costs, zone_costs, base_grads, zone_grads)
+                    total_obj += gw * tot
+                    total_grad += gw * np.sum(c_grads, axis=0)
+                else:
+                    du_shared = x[:shared_steps]
+                    for m in range(k_use):
+                        du_m = np.empty(m_len, dtype=np.float64)
+                        du_m[:shared_steps] = du_shared
+                        du_m[shared_steps:] = x[shared_steps + m * tail_len : shared_steps + (m + 1) * tail_len]
+                        bc, zc, bg, zg = self._scenario_cost_and_grad(
+                            du_m, t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du
+                        )
+                        base_costs[m] = bc
+                        zone_costs[m] = zc
+                        base_grads.append(bg)
+                        zone_grads.append(zg)
+                    tot, c_grads = self._combine_scenarios_risk(probs_use, base_costs, zone_costs, base_grads, zone_grads)
+                    total_obj += gw * tot
+                    for m in range(k_use):
+                        total_grad[:shared_steps] += gw * c_grads[m][:shared_steps]
+                        total_grad[shared_steps + m * tail_len : shared_steps + (m + 1) * tail_len] += (
+                            gw * c_grads[m][shared_steps:]
+                        )
+
+            return total_obj, total_grad
+
+        # 严格硬约束序列二次规划（SLSQP）：全时域满足线性上下限与速率盒约束，零外点罚、零条件数病态
+        res = minimize(
+            obj_and_grad,
+            x0,
+            method="SLSQP",
+            jac=True,
+            bounds=bounds,
+            constraints=linear_constraints,
+            options={"maxiter": cfg.max_iter, "ftol": 1e-7},
+        )
+
+        # 工业安全保护：校验解有限性与硬约束满足精度，异常时退回严格可行的 x0 或无扰保位
+        x_valid = np.all(np.isfinite(res.x)) and float(np.min(c_mat @ res.x + c_bias)) >= -1e-4
+        if x_valid:
+            x_opt = res.x
+            du0_opt = float(np.clip(x_opt[0], du0_lo, du0_hi))
+            in_safe_core = (cfg.temp_low_c + 5.0) <= float(cur_temp_c) <= (cfg.temp_high_c - 5.0)
+            if in_safe_core and abs(du0_opt) < float(cfg.du_deadband):
+                du0_opt = 0.0
+            # 构造下一拍移位热启动向量
+            warm = np.zeros_like(x_opt)
+            if cfg.mode in ("expectation", "scenario") and m_len > 1:
+                warm[:-1] = x_opt[1:]
+            elif cfg.mode == "twostage" and tail_len > 0:
+                if shared_steps > 1:
+                    warm[: shared_steps - 1] = x_opt[1:shared_steps]
+                warm[shared_steps - 1] = float(
+                    np.dot(probs_use, [x_opt[shared_steps + m * tail_len] for m in range(k_use)])
+                )
+                if tail_len > 1:
+                    for m in range(k_use):
+                        s0 = shared_steps + m * tail_len
+                        warm[s0 : s0 + tail_len - 1] = x_opt[s0 + 1 : s0 + tail_len]
+            self._warm_x = warm
+            opt_ok = True
+        else:
+            du0_opt = float(np.clip(x0[0], du0_lo, du0_hi))
+            self._warm_x = None
+            opt_ok = False
+
+        u_next = float(np.clip(float(cur_coal_tph) + du0_opt, float(eff_u_min[0]), float(eff_u_max[0])))
+        du_actual = u_next - float(cur_coal_tph)
+        self.prev_du = du_actual
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 计算可解释的预警诊断：5 条剧本中最高超温与最低欠温，以及全时域最大硬约束违背量
+        max_free_c = float(np.max(t_free_k))
+        min_free_c = float(np.min(t_free_k))
+        max_bound_viol = float(max(0.0, -np.min(c_mat @ res.x + c_bias))) if np.all(np.isfinite(res.x)) else 0.0
+        return u_next, {
+            "du": du_actual,
+            "solve_ms": elapsed_ms,
+            "nit": int(getattr(res, "nit", 0)),
+            "opt_ok": opt_ok,
+            "max_free_c": max_free_c,
+            "min_free_c": min_free_c,
+            "max_bound_viol": max_bound_viol,
+        }
