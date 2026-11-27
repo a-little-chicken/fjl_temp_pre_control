@@ -116,6 +116,8 @@
   .swatch.dashed { background: transparent; border-top: 2px dashed; height: 0; }
   .swatch.band { height: 10px; opacity: 0.45; }
   .canvas-wrap { position: relative; width: 100%; }
+  .coal-split { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+  @media (max-width: 900px) { .coal-split { grid-template-columns: 1fr; } }
   canvas { width: 100%; display: block; border-radius: 6px; background: #0b1220; }
   .tooltip {
     position: absolute;
@@ -212,7 +214,7 @@
     <div class="chart-header">
       <div class="chart-title">① 分解炉出口温度：历史输入曲线 &rarr; 未来 15 分钟多情景自由预测 vs 决策后闭环预期 (℃)</div>
       <div class="legend">
-        <span class="legend-item"><span class="swatch band" style="background:#22c55e;"></span>安全走廊 [880~930℃]</span>
+        <span class="legend-item"><span class="swatch band" style="background:#22c55e;"></span><span id="zoneLegend">安全走廊 [880~930℃]</span></span>
         <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史实测温度</span>
         <span class="legend-item"><span class="swatch dashed" style="border-color:#94a3b8;"></span>设定值 SP</span>
         <span class="legend-item"><span class="swatch dashed" style="border-color:#f59e0b;"></span>自由均值(不调煤)</span>
@@ -221,13 +223,13 @@
       </div>
     </div>
     <div class="canvas-wrap">
-      <canvas id="tempCanvas" height="270"></canvas>
+      <canvas id="tempCanvas" data-height="270" style="height:270px;"></canvas>
       <div id="tempTooltip" class="tooltip"></div>
     </div>
     <div id="scenBar" class="scen-bar"></div>
   </div>
 
-  <!-- 图 2: 尾煤输入 + 未来决策曲线 -->
+  <!-- 图 2: 尾煤输入 + 未来决策曲线（左：全局联动，右：未来 90s 18 步精细放大） -->
   <div class="chart-panel">
     <div class="chart-header">
       <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来 90s 完整 MPC 优化决策曲线 (t/h)</div>
@@ -239,9 +241,15 @@
         <span class="legend-item"><span class="dot" style="background:#facc15;width:9px;height:9px;"></span>本拍下发目标 mv_target</span>
       </div>
     </div>
-    <div class="canvas-wrap">
-      <canvas id="coalCanvas" height="225"></canvas>
-      <div id="coalTooltip" class="tooltip"></div>
+    <div class="coal-split">
+      <div class="canvas-wrap">
+        <canvas id="coalCanvas" data-height="225" style="height:225px;"></canvas>
+        <div id="coalTooltip" class="tooltip"></div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="planZoomCanvas" data-height="225" style="height:225px;"></canvas>
+        <div id="planZoomTooltip" class="tooltip"></div>
+      </div>
     </div>
   </div>
 
@@ -256,7 +264,7 @@
       </div>
     </div>
     <div class="canvas-wrap">
-      <canvas id="exogCanvas" height="175"></canvas>
+      <canvas id="exogCanvas" data-height="175" style="height:175px;"></canvas>
       <div id="exogTooltip" class="tooltip"></div>
     </div>
   </div>
@@ -316,13 +324,16 @@
   window.addEventListener("resize", () => { if (lastData) renderAll(lastData); });
 
   function setupCanvas(canvas) {
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(300, Math.floor(rect.width));
-    const h = parseInt(canvas.getAttribute("height"), 10) || 220;
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+    const w = Math.max(260, Math.floor(rect.width));
+    // 使用 data-height 固定逻辑高度，彻底避免给 canvas.height 赋值覆写 HTML height 属性导致每 5s 高度翻倍爆炸
+    const h = parseInt(canvas.dataset.height, 10) || 220;
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -624,6 +635,80 @@
     });
   }
 
+  function renderPlanZoomChart(dec) {
+    const canvas = $("planZoomCanvas");
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pad = { left: 48, right: 16, top: 22, bottom: 26 };
+    const plotW = w - pad.left - pad.right;
+    const plotH = h - pad.top - pad.bottom;
+
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "600 11.5px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("未来 90s (18 步×5s) 决策曲线放大", pad.left, 14);
+
+    if (!dec || !dec.forecast || !(dec.forecast.u_plan_tph || []).length) {
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "center";
+      ctx.fillText("等待决策数据...", w / 2, h / 2);
+      return;
+    }
+    const app = dec.applied_config || {};
+    const mvLo = app.mv_low ?? 2;
+    const mvHi = app.mv_high ?? 24;
+    const uSec = dec.forecast.u_plan_seconds || [];
+    const uPlan = dec.forecast.u_plan_tph || [];
+    const curMv = dec.mv_current;
+    const xMin = 0, xMax = Math.max(90, uSec[uSec.length - 1] || 90);
+    const [yMin, yMax] = niceRange([mvLo, mvHi, curMv, ...uPlan], 0.14, 1.0);
+    const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
+    const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
+
+    // 网格与秒级 X 轴 (0, 15, 30, 45, 60, 75, 90s)
+    ctx.strokeStyle = "#1e293b";
+    ctx.lineWidth = 1;
+    ctx.font = "11px monospace";
+    for (let i = 0; i <= 4; i++) {
+      const r = i / 4;
+      const y = pad.top + plotH * (1 - r);
+      const val = yMin + (yMax - yMin) * r;
+      ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
+      ctx.fillStyle = "#94a3b8"; ctx.textAlign = "right";
+      ctx.fillText(val.toFixed(1), pad.left - 5, y + 4);
+    }
+    for (let s = 0; s <= xMax; s += 15) {
+      const x = xMap(s);
+      ctx.strokeStyle = s === 0 ? "#facc15" : "#1e293b";
+      ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
+      ctx.fillStyle = s === 0 ? "#facc15" : "#94a3b8"; ctx.textAlign = "center";
+      ctx.fillText(s === 0 ? "0s" : `+${s}s`, x, pad.top + plotH + 16);
+    }
+
+    drawLine(ctx, [xMin, xMax], [mvHi, mvHi], xMap, yMap, "rgba(239,68,68,0.75)", 1.2, [4, 4]);
+    drawLine(ctx, [xMin, xMax], [mvLo, mvLo], xMap, yMap, "rgba(239,68,68,0.75)", 1.2, [4, 4]);
+
+    const px = [0, ...uSec];
+    const py = [curMv, ...uPlan];
+    drawLine(ctx, px, py, xMap, yMap, "#c084fc", 2.4, [], true);
+    // 绘出每个 5s 决策节点圆点
+    for (let i = 0; i < uSec.length; i++) {
+      ctx.fillStyle = i === 0 ? "#facc15" : "#c084fc";
+      ctx.beginPath();
+      ctx.arc(xMap(uSec[i]), yMap(uPlan[i]), i === 0 ? 5.0 : 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    bindHover(canvas, $("planZoomTooltip"), pad, plotW, xMin, xMax, (sec) => {
+      const i = nearestIdx(uSec, sec);
+      const prevU = i === 0 ? curMv : uPlan[i - 1];
+      const stepDu = uPlan[i] - prevU;
+      return `<div><b>未来决策第 ${i + 1} 拍 (+${uSec[i]}s)</b></div>`
+        + `<div>计划煤量: <b style="color:#c084fc">${fmt(uPlan[i], 3)} t/h</b></div>`
+        + `<div>本步增量: ${(stepDu >= 0 ? "+" : "") + fmt(stepDu, 3)} t/h</div>`
+        + `<div>相对起点累计: ${((uPlan[i] - curMv) >= 0 ? "+" : "") + fmt(uPlan[i] - curMv, 3)} t/h</div>`;
+    });
+  }
+
   function renderExogChart(histF, xMin, xMax) {
     const canvas = $("exogCanvas");
     const { ctx, w, h } = setupCanvas(canvas);
@@ -722,10 +807,12 @@
     const sp = diag.sp_c ?? data.latest?.decompose_temp_sp;
     $("kpiTemp").textContent = `${fmt(curT, 1)} / ${fmt(sp, 1)} ℃`;
     const tLow = app.temp_low ?? 880, tHigh = app.temp_high ?? 930;
+    $("zoneLegend").textContent = `安全走廊 [${fmt(tLow, 0)}~${fmt(tHigh, 0)}℃]`;
     if (curT < tLow) { $("kpiTempState").textContent = "欠温预警"; $("kpiTempState").style.color = "#38bdf8"; }
     else if (curT > tHigh) { $("kpiTempState").textContent = "超温预警"; $("kpiTempState").style.color = "#ef4444"; }
     else { $("kpiTempState").textContent = "走廊内"; $("kpiTempState").style.color = "#22c55e"; }
-    $("kpiTempSub").textContent = `安全走廊: ${fmt(tLow, 0)} ~ ${fmt(tHigh, 0)} ℃ | 偏差: ${fmt(curT - sp, 1)} ℃`;
+    const diffStr = (Number.isFinite(Number(curT)) && Number.isFinite(Number(sp))) ? fmt(curT - sp, 1) : "--";
+    $("kpiTempSub").textContent = `安全走廊: ${fmt(tLow, 0)} ~ ${fmt(tHigh, 0)} ℃ | 偏差: ${diffStr} ℃`;
 
     if (dec && dec.ok) {
       const dmvStr = (dec.dmv >= 0 ? "+" : "") + fmt(dec.dmv, 3);
@@ -755,6 +842,7 @@
     const histF = filterHistByWindow(data.history, histMin);
     renderTempChart(histF, dec, xMin, xMax);
     renderCoalChart(histF, dec, xMin, xMax);
+    renderPlanZoomChart(dec);
     renderExogChart(histF, xMin, xMax);
 
     // 近期控制表
