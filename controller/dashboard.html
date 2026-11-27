@@ -110,8 +110,11 @@
     margin-bottom: 6px;
   }
   .chart-title { font-weight: 600; font-size: 13.5px; color: #f8fafc; }
-  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); align-items: center; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: var(--muted); align-items: center; }
   .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-item.clickable { cursor: pointer; user-select: none; padding: 2px 6px; border-radius: 5px; transition: opacity 0.15s, background 0.15s; }
+  .legend-item.clickable:hover { background: rgba(148, 163, 184, 0.14); color: #f8fafc; }
+  .legend-item.clickable.off { opacity: 0.32; text-decoration: line-through; }
   .swatch { width: 16px; height: 3px; display: inline-block; border-radius: 2px; }
   .swatch.dashed { background: transparent; border-top: 2px dashed; height: 0; }
   .swatch.band { height: 10px; opacity: 0.45; }
@@ -149,8 +152,48 @@
   .pos { color: #fb923c; font-weight: 600; }
   .neg { color: #38bdf8; font-weight: 600; }
   .zero { color: var(--muted); }
-  .scen-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
-  .scen-pill { background: #0f172a; border: 1px solid #334155; border-radius: 5px; padding: 2px 7px; }
+  .scen-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 7px; font-size: 11.5px; color: var(--muted); }
+  .scen-pill {
+    position: relative;
+    overflow: hidden;
+    cursor: pointer;
+    user-select: none;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 3px 9px 5px;
+    transition: border-color 0.15s, background 0.15s, opacity 0.15s, transform 0.12s;
+  }
+  .scen-pill:hover { border-color: #94a3b8; color: #f8fafc; transform: translateY(-1px); }
+  .scen-pill.dominant { background: rgba(30, 41, 59, 0.92); border-color: rgba(148, 163, 184, 0.65); color: #e2e8f0; }
+  .scen-pill.selected { background: rgba(30, 41, 59, 1); color: #ffffff; box-shadow: 0 0 10px rgba(56, 189, 248, 0.28); }
+  .scen-pill.dimmed { opacity: 0.42; }
+  .scen-prob-bar { position: absolute; left: 0; bottom: 0; height: 2.5px; opacity: 0.85; pointer-events: none; }
+  .scen-tag {
+    display: inline-block;
+    font-size: 10px;
+    line-height: 1.3;
+    padding: 0 4px;
+    border-radius: 3px;
+    margin-left: 4px;
+    background: rgba(250, 204, 21, 0.15);
+    color: #fde047;
+    border: 1px solid rgba(250, 204, 21, 0.4);
+    vertical-align: middle;
+  }
+  .scen-reset {
+    cursor: pointer;
+    user-select: none;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    transition: background 0.15s, color 0.15s;
+  }
+  .scen-reset:hover { background: rgba(56, 189, 248, 0.28); color: #ffffff; }
+  .scen-hint { color: #64748b; font-size: 11px; margin-left: 2px; }
 </style>
 </head>
 <body>
@@ -213,13 +256,13 @@
   <div class="chart-panel">
     <div class="chart-header">
       <div class="chart-title">① 分解炉出口温度：历史输入曲线 &rarr; 未来 15 分钟多情景自由预测 vs 决策后闭环预期 (℃)</div>
-      <div class="legend">
-        <span class="legend-item"><span class="swatch band" style="background:#22c55e;"></span><span id="zoneLegend">安全走廊 [880~930℃]</span></span>
-        <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史实测温度</span>
-        <span class="legend-item"><span class="swatch dashed" style="border-color:#94a3b8;"></span>设定值 SP</span>
-        <span class="legend-item"><span class="swatch dashed" style="border-color:#f59e0b;"></span>自由均值(不调煤)</span>
-        <span class="legend-item"><span class="swatch" style="background:#22c55e;height:3px;"></span>决策后闭环预测</span>
-        <span class="legend-item"><span class="swatch band" style="background:#2dd4bf;"></span>P10–P90 风险带</span>
+      <div class="legend" id="tempLegend">
+        <span class="legend-item clickable" data-series="zone" title="点击显示/隐藏安全走廊"><span class="swatch band" style="background:#22c55e;"></span><span id="zoneLegend">安全走廊 [880~930℃]</span></span>
+        <span class="legend-item clickable" data-series="hist" title="点击显示/隐藏历史实测温度"><span class="swatch" style="background:#38bdf8;"></span>历史实测温度</span>
+        <span class="legend-item clickable" data-series="sp" title="点击显示/隐藏设定值"><span class="swatch dashed" style="border-color:#94a3b8;"></span>设定值 SP</span>
+        <span class="legend-item clickable" data-series="freeMean" title="点击显示/隐藏自由均值"><span class="swatch dashed" style="border-color:#f59e0b;"></span>自由均值(不调煤)</span>
+        <span class="legend-item clickable" data-series="closed" title="点击显示/隐藏决策后闭环预测"><span class="swatch" style="background:#22c55e;height:3px;"></span>决策后闭环预测</span>
+        <span class="legend-item clickable" data-series="band" title="点击显示/隐藏风险带"><span class="swatch band" style="background:#2dd4bf;"></span>P10–P90 风险带</span>
       </div>
     </div>
     <div class="canvas-wrap">
@@ -306,9 +349,34 @@
   let lastData = null;
   let timerId = null;
   let knownUiVersion = null;
+  const SCEN_COLORS = ["#f472b6", "#facc15", "#a78bfa", "#60a5fa", "#f87171"];
+  const selectedScens = new Set();
+  let hoveredScen = null;
+  const seriesVis = { zone: true, hist: true, sp: true, freeMean: true, closed: true, band: true };
+  let lastTempRenderArgs = null;
 
   const $ = (id) => document.getElementById(id);
   const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(Number(v))) ? "--" : Number(v).toFixed(d);
+
+  function redrawTempCanvasOnly() {
+    if (!lastTempRenderArgs) return;
+    const { histF, dec, xMin, xMax } = lastTempRenderArgs;
+    renderTempCanvas(histF, dec, xMin, xMax);
+  }
+
+  function toggleScenarioSelection(idx) {
+    if (!Number.isInteger(idx) || idx < 0) return;
+    if (!showScenarios) {
+      showScenarios = true;
+      $("toggleScenBtn").classList.add("active");
+    }
+    if (selectedScens.has(idx)) selectedScens.delete(idx);
+    else selectedScens.add(idx);
+    if (lastTempRenderArgs) {
+      renderTempCanvas(lastTempRenderArgs.histF, lastTempRenderArgs.dec, lastTempRenderArgs.xMin, lastTempRenderArgs.xMax);
+      renderScenBar(lastTempRenderArgs.dec?.forecast || {});
+    }
+  }
 
   $("pauseBtn").addEventListener("click", () => {
     paused = !paused;
@@ -320,7 +388,53 @@
   $("toggleScenBtn").addEventListener("click", () => {
     showScenarios = !showScenarios;
     $("toggleScenBtn").classList.toggle("active", showScenarios);
+    if (!showScenarios) {
+      selectedScens.clear();
+      hoveredScen = null;
+    }
     if (lastData) renderAll(lastData);
+  });
+  $("tempLegend").addEventListener("click", (ev) => {
+    const item = ev.target.closest(".legend-item[data-series]");
+    if (!item) return;
+    const key = item.dataset.series;
+    if (!(key in seriesVis)) return;
+    seriesVis[key] = !seriesVis[key];
+    item.classList.toggle("off", !seriesVis[key]);
+    redrawTempCanvasOnly();
+  });
+  $("scenBar").addEventListener("click", (ev) => {
+    const resetBtn = ev.target.closest(".scen-reset");
+    if (resetBtn) {
+      selectedScens.clear();
+      hoveredScen = null;
+      if (lastTempRenderArgs) {
+        renderTempCanvas(lastTempRenderArgs.histF, lastTempRenderArgs.dec, lastTempRenderArgs.xMin, lastTempRenderArgs.xMax);
+        renderScenBar(lastTempRenderArgs.dec?.forecast || {});
+      }
+      return;
+    }
+    const pill = ev.target.closest(".scen-pill[data-scen]");
+    if (!pill) return;
+    toggleScenarioSelection(parseInt(pill.dataset.scen, 10));
+  });
+  $("scenBar").addEventListener("mouseover", (ev) => {
+    const pill = ev.target.closest(".scen-pill[data-scen]");
+    if (!pill) return;
+    const idx = parseInt(pill.dataset.scen, 10);
+    if (hoveredScen !== idx) {
+      hoveredScen = idx;
+      redrawTempCanvasOnly();
+    }
+  });
+  $("scenBar").addEventListener("mouseout", (ev) => {
+    const pill = ev.target.closest(".scen-pill[data-scen]");
+    if (!pill) return;
+    if (pill.contains(ev.relatedTarget)) return;
+    if (hoveredScen !== null) {
+      hoveredScen = null;
+      redrawTempCanvasOnly();
+    }
   });
   window.addEventListener("resize", () => { if (lastData) renderAll(lastData); });
 
@@ -418,12 +532,17 @@
     }
   }
 
-  function drawLine(ctx, xs, ys, xMap, yMap, color, width = 1.8, dash = [], stepMode = false) {
+  function drawLine(ctx, xs, ys, xMap, yMap, color, width = 1.8, dash = [], stepMode = false, alpha = 1.0, glow = false) {
     if (!xs.length) return;
     ctx.save();
+    ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
     ctx.setLineDash(dash);
+    if (glow) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 9;
+    }
     ctx.beginPath();
     let started = false;
     let prevY = null;
@@ -462,7 +581,61 @@
     };
   }
 
-  function renderTempChart(histF, dec, xMin, xMax) {
+  function getScenarioProbs(fc) {
+    const n = (fc.free_scenarios_c || []).length;
+    if (Array.isArray(fc.scenario_probs) && fc.scenario_probs.length === n) {
+      return fc.scenario_probs.map((v) => Number(v) || 0);
+    }
+    if (Array.isArray(fc.scenarios_summary) && fc.scenarios_summary.length === n) {
+      return fc.scenarios_summary.map((s) => Number(s.prob) || 0);
+    }
+    return Array.from({ length: n }, () => (n > 0 ? 1 / n : 0));
+  }
+
+  function renderScenBar(fc) {
+    const scenBar = $("scenBar");
+    if (!fc.scenarios_summary || !fc.scenarios_summary.length) {
+      scenBar.innerHTML = "";
+      return;
+    }
+    const probs = fc.scenarios_summary.map((s) => Number(s.prob) || 0);
+    let topIdx = 0;
+    for (let i = 1; i < probs.length; i++) if (probs[i] > probs[topIdx]) topIdx = i;
+    const hasSel = selectedScens.size > 0;
+
+    const pills = fc.scenarios_summary.map((s, idx) => {
+      const col = SCEN_COLORS[idx % SCEN_COLORS.length];
+      const p = Number(s.prob) || 0;
+      const isHigh = (p >= 0.25) || (idx === topIdx && p >= 0.20);
+      const isSel = selectedScens.has(idx);
+      const cls = [
+        "scen-pill",
+        isHigh ? "dominant" : "",
+        isSel ? "selected" : "",
+        (hasSel && !isSel) ? "dimmed" : "",
+      ].filter(Boolean).join(" ");
+      const borderStyle = isSel ? `border-color:${col};` : (isHigh ? `border-color:${col}88;` : "");
+      const pctStr = (p * 100).toFixed(1) + "%";
+      const pctHtml = (isHigh || isSel)
+        ? `<b style="color:${isSel ? '#ffffff' : col};">${pctStr}</b>`
+        : pctStr;
+      const badgeHtml = isHigh ? `<span class="scen-tag">高概率</span>` : "";
+      const checkHtml = isSel ? `<span style="color:${col};margin-right:3px;">✓</span>` : "";
+      const barW = Math.max(4, Math.min(100, Math.round(p * 100)));
+      return `<span class="${cls}" data-scen="${idx}" style="${borderStyle}" title="点击聚焦/对比 S${s.id}，悬停预览">`
+        + `${checkHtml}<span style="color:${col};font-weight:700;">● S${s.id}</span> `
+        + `概率 ${pctHtml}${badgeHtml} | 区间 ${s.min_c}~${s.max_c}℃`
+        + `<span class="scen-prob-bar" style="width:${barW}%;background:${col};"></span>`
+        + `</span>`;
+    }).join("");
+
+    const tail = hasSel
+      ? `<span class="scen-reset" data-reset="1" title="恢复全部 5 条按概率高亮展示">↺ 取消点选 (恢复按概率高亮)</span>`
+      : `<span class="scen-hint">提示：点击下方剧本或图中预测线可点选聚焦/对比</span>`;
+    scenBar.innerHTML = pills + tail;
+  }
+
+  function renderTempCanvas(histF, dec, xMin, xMax) {
     const canvas = $("tempCanvas");
     const { ctx, w, h } = setupCanvas(canvas);
     const pad = { left: 56, right: 20, top: 14, bottom: 26 };
@@ -490,29 +663,44 @@
     ctx.fillRect(xMap(0), pad.top, xMap(xMax) - xMap(0), plotH);
 
     // 安全走廊阴影
-    const yHi = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tHigh)));
-    const yLo = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tLow)));
-    ctx.fillStyle = "rgba(34, 197, 94, 0.11)";
-    ctx.fillRect(pad.left, yHi, plotW, Math.max(0, yLo - yHi));
+    if (seriesVis.zone) {
+      const yHi = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tHigh)));
+      const yLo = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tLow)));
+      ctx.fillStyle = "rgba(34, 197, 94, 0.11)";
+      ctx.fillRect(pad.left, yHi, plotW, Math.max(0, yLo - yHi));
+    }
 
     drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMin, yMax, "");
-    drawLine(ctx, [xMin, xMax], [tHigh, tHigh], xMap, yMap, "rgba(239,68,68,0.55)", 1, [4, 4]);
-    drawLine(ctx, [xMin, xMax], [tLow, tLow], xMap, yMap, "rgba(56,189,248,0.55)", 1, [4, 4]);
+    if (seriesVis.zone) {
+      drawLine(ctx, [xMin, xMax], [tHigh, tHigh], xMap, yMap, "rgba(239,68,68,0.55)", 1, [4, 4]);
+      drawLine(ctx, [xMin, xMax], [tLow, tLow], xMap, yMap, "rgba(56,189,248,0.55)", 1, [4, 4]);
+    }
 
     // 历史曲线
-    drawLine(ctx, histF.rel, histF.s.decompose_temp_sp || [], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
-    drawLine(ctx, [0, xMax], [spNow, spNow], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
-    drawLine(ctx, histF.rel, histF.s.decompose_temp || [], xMap, yMap, "#38bdf8", 2.2);
+    if (seriesVis.sp) {
+      drawLine(ctx, histF.rel, histF.s.decompose_temp_sp || [], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
+      drawLine(ctx, [0, xMax], [spNow, spNow], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
+    }
+    if (seriesVis.hist) {
+      drawLine(ctx, histF.rel, histF.s.decompose_temp || [], xMap, yMap, "#38bdf8", 2.2);
+    }
+
+    const probs = getScenarioProbs(fc);
+    let maxProb = 0.01, topIdx = 0;
+    for (let i = 0; i < probs.length; i++) {
+      if (probs[i] > maxProb) { maxProb = probs[i]; topIdx = i; }
+    }
+    const hasSel = selectedScens.size > 0;
 
     // 未来曲线 (锚定 t=0, curT)
     if (hSec.length && Number.isFinite(curT)) {
       const fx = [0, ...hSec];
       // P10-P90 置信风险带
-      if (fc.temp_q10_c && fc.temp_q90_c) {
+      if (seriesVis.band && fc.temp_q10_c && fc.temp_q90_c) {
         const q90 = [curT, ...fc.temp_q90_c];
         const q10 = [curT, ...fc.temp_q10_c];
         ctx.save();
-        ctx.fillStyle = "rgba(45, 212, 191, 0.18)";
+        ctx.fillStyle = hasSel ? "rgba(45, 212, 191, 0.09)" : "rgba(45, 212, 191, 0.17)";
         ctx.beginPath();
         for (let i = 0; i < fx.length; i++) {
           const px = xMap(fx[i]), py = yMap(q90[i]);
@@ -525,49 +713,206 @@
         ctx.fill();
         ctx.restore();
       }
-      // K=5 自由剧本虚线
-      const scenColors = ["#f472b6", "#fbbf24", "#a78bfa", "#60a5fa", "#fb7185"];
+
+      // K=5 自由剧本：按优先级（低概率 -> 高概率 -> 悬停/点选）分层绘制，确保高概率与选中曲线置顶高亮
+      const endTags = [];
       if (showScenarios && fc.free_scenarios_c) {
-        fc.free_scenarios_c.forEach((sc, idx) => {
-          drawLine(ctx, fx, [curT, ...sc], xMap, yMap, scenColors[idx % scenColors.length], 1.1, [3, 3]);
+        const order = fc.free_scenarios_c.map((_, idx) => idx).sort((a, b) => {
+          const pa = (selectedScens.has(a) ? 20 : 0) + (hoveredScen === a ? 10 : 0) + (probs[a] || 0);
+          const pb = (selectedScens.has(b) ? 20 : 0) + (hoveredScen === b ? 10 : 0) + (probs[b] || 0);
+          return pa - pb;
         });
+
+        for (const idx of order) {
+          const sc = fc.free_scenarios_c[idx];
+          const p = probs[idx] || 0;
+          const col = SCEN_COLORS[idx % SCEN_COLORS.length];
+          const isSel = selectedScens.has(idx);
+          const isHov = (hoveredScen === idx);
+          const isHigh = (p >= 0.25) || (idx === topIdx && p >= 0.20);
+
+          let lw, alpha, dash, glow, showTag;
+          if (isSel || isHov) {
+            lw = 3.2;
+            alpha = 1.0;
+            dash = [];
+            glow = true;
+            showTag = true;
+          } else if (hasSel) {
+            lw = 1.0;
+            alpha = 0.14;
+            dash = [2, 4];
+            glow = false;
+            showTag = false;
+          } else if (isHigh) {
+            lw = 2.1 + 1.3 * Math.min(1, p / 0.50);
+            alpha = 0.90 + 0.10 * Math.min(1, p / Math.max(maxProb, 0.35));
+            dash = (idx === topIdx) ? [9, 3] : [6, 3];
+            glow = true;
+            showTag = true;
+          } else if (p >= 0.12) {
+            lw = 1.45;
+            alpha = 0.52;
+            dash = [4, 4];
+            glow = false;
+            showTag = false;
+          } else {
+            lw = 1.05;
+            alpha = 0.26;
+            dash = [2, 4];
+            glow = false;
+            showTag = false;
+          }
+          drawLine(ctx, fx, [curT, ...sc], xMap, yMap, col, lw, dash, false, alpha, glow);
+          if (showTag && sc.length) {
+            endTags.push({
+              idx,
+              y: yMap(sc[sc.length - 1]),
+              color: col,
+              text: `S${idx} ${(p * 100).toFixed(0)}%`,
+            });
+          }
+        }
       }
+
       // 自由均值 (不调煤)
-      if (fc.temp_free_mean_c) {
-        drawLine(ctx, fx, [curT, ...fc.temp_free_mean_c], xMap, yMap, "#f59e0b", 2.0, [6, 4]);
+      if (seriesVis.freeMean && fc.temp_free_mean_c) {
+        drawLine(ctx, fx, [curT, ...fc.temp_free_mean_c], xMap, yMap, "#f59e0b", 2.0, [6, 4], false, hasSel ? 0.55 : 0.95);
       }
       // 施加决策后闭环预期
-      if (fc.temp_pred_c) {
-        drawLine(ctx, fx, [curT, ...fc.temp_pred_c], xMap, yMap, "#22c55e", 2.6);
+      if (seriesVis.closed && fc.temp_pred_c) {
+        drawLine(ctx, fx, [curT, ...fc.temp_pred_c], xMap, yMap, "#22c55e", 2.6, [], false, hasSel ? 0.65 : 1.0);
+      }
+
+      // 右端高亮剧本标签（自动竖向防重叠）
+      if (endTags.length) {
+        endTags.sort((a, b) => a.y - b.y);
+        const minGap = 17;
+        for (let i = 0; i < endTags.length; i++) {
+          endTags[i].y = Math.max(pad.top + 10, Math.min(pad.top + plotH - 9, endTags[i].y));
+          if (i > 0 && endTags[i].y - endTags[i - 1].y < minGap) {
+            endTags[i].y = Math.min(pad.top + plotH - 9, endTags[i - 1].y + minGap);
+          }
+        }
+        ctx.save();
+        ctx.font = "bold 10.5px monospace";
+        const rx = pad.left + plotW - 4;
+        for (const tg of endTags) {
+          const tw = ctx.measureText(tg.text).width + 8;
+          ctx.fillStyle = "rgba(11, 18, 32, 0.88)";
+          ctx.strokeStyle = tg.color;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") ctx.roundRect(rx - tw, tg.y - 8, tw, 15, 3);
+          else ctx.rect(rx - tw, tg.y - 8, tw, 15);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = tg.color;
+          ctx.textAlign = "right";
+          ctx.fillText(tg.text, rx - 4, tg.y + 3);
+        }
+        ctx.restore();
       }
     }
 
-    // K=5 剧本概率标签条
-    const scenBar = $("scenBar");
-    if (fc.scenarios_summary && fc.scenarios_summary.length) {
-      const scenColors = ["#f472b6", "#fbbf24", "#a78bfa", "#60a5fa", "#fb7185"];
-      scenBar.innerHTML = fc.scenarios_summary.map((s, idx) =>
-        `<span class="scen-pill"><span style="color:${scenColors[idx%5]};font-weight:700;">● S${s.id}</span> 概率 ${(s.prob*100).toFixed(1)}% | 区间 ${s.min_c}~${s.max_c}℃</span>`
-      ).join("");
-    } else {
-      scenBar.innerHTML = "";
-    }
+    // 交互命中检测与悬停提示（支持直接点击图中任意预测剧本曲线）
+    const findNearestScenarioAt = (mx, my) => {
+      if (!showScenarios || !fc.free_scenarios_c || !hSec.length) return null;
+      const sec = xMin + ((mx - pad.left) / plotW) * (xMax - xMin);
+      if (sec <= 0) return null;
+      const hi = nearestIdx(hSec, sec);
+      let bestIdx = null, bestDist = 18;
+      for (let k = 0; k < fc.free_scenarios_c.length; k++) {
+        const py = yMap(fc.free_scenarios_c[k][hi]);
+        const d = Math.abs(my - py);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = k;
+        }
+      }
+      return bestIdx;
+    };
 
-    bindHover(canvas, $("tempTooltip"), pad, plotW, xMin, xMax, (sec) => {
+    const tip = $("tempTooltip");
+    canvas.onmousemove = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      if (mx < pad.left || mx > pad.left + plotW || my < pad.top || my > pad.top + plotH) {
+        tip.style.display = "none";
+        canvas.style.cursor = "default";
+        if (hoveredScen !== null) { hoveredScen = null; redrawTempCanvasOnly(); }
+        return;
+      }
+      const sec = xMin + ((mx - pad.left) / plotW) * (xMax - xMin);
+      const hitScen = findNearestScenarioAt(mx, my);
+      canvas.style.cursor = (hitScen !== null) ? "pointer" : "default";
+      if (hitScen !== hoveredScen) {
+        hoveredScen = hitScen;
+        redrawTempCanvasOnly();
+      }
+      let html = null;
       if (sec <= 0 && histF.rel.length) {
         const i = nearestIdx(histF.rel, sec);
-        return `<div><b>历史 ${histF.ts[i]} (${(histF.rel[i]/60).toFixed(1)}m)</b></div>`
+        html = `<div><b>历史 ${histF.ts[i]} (${(histF.rel[i]/60).toFixed(1)}m)</b></div>`
           + `<div>实测温度: <b>${fmt(histF.s.decompose_temp[i], 1)} ℃</b></div>`
           + `<div>设定值 SP: ${fmt(histF.s.decompose_temp_sp[i], 1)} ℃</div>`;
       } else if (hSec.length) {
         const i = nearestIdx(hSec, sec);
-        return `<div><b>未来 +${(hSec[i]/60).toFixed(2)}m (${hSec[i]}s)</b></div>`
+        let scenRows = "";
+        if (showScenarios && fc.free_scenarios_c) {
+          const idxs = fc.free_scenarios_c.map((_, k) => k).sort((a, b) => (probs[b] || 0) - (probs[a] || 0));
+          scenRows = `<div style="margin-top:4px;padding-top:4px;border-top:1px solid #334155;">`
+            + idxs.map((k) => {
+              const col = SCEN_COLORS[k % SCEN_COLORS.length];
+              const isFocus = (k === hitScen || selectedScens.has(k));
+              const weight = isFocus ? "700" : "400";
+              const bg = (k === hitScen) ? "background:rgba(148,163,184,0.16);border-radius:3px;padding:0 3px;" : "";
+              return `<div style="font-weight:${weight};${bg}"><span style="color:${col};">● S${k}</span> (${((probs[k]||0)*100).toFixed(1)}%): ${fmt(fc.free_scenarios_c[k]?.[i], 1)} ℃</div>`;
+            }).join("")
+            + `</div>`;
+        }
+        html = `<div><b>未来 +${(hSec[i]/60).toFixed(2)}m (${hSec[i]}s)</b></div>`
           + `<div>决策后闭环预测: <b style="color:#22c55e">${fmt(fc.temp_pred_c?.[i], 1)} ℃</b></div>`
           + `<div>自由预测(不调煤): <b style="color:#f59e0b">${fmt(fc.temp_free_mean_c?.[i], 1)} ℃</b></div>`
-          + `<div>P10 ~ P90 带: ${fmt(fc.temp_q10_c?.[i], 1)} ~ ${fmt(fc.temp_q90_c?.[i], 1)} ℃</div>`;
+          + `<div>P10 ~ P90 带: ${fmt(fc.temp_q10_c?.[i], 1)} ~ ${fmt(fc.temp_q90_c?.[i], 1)} ℃</div>`
+          + scenRows;
       }
-      return null;
-    });
+      if (!html) { tip.style.display = "none"; return; }
+      tip.innerHTML = html;
+      tip.style.display = "block";
+      const left = (mx + 14 + tip.offsetWidth > rect.width) ? (mx - tip.offsetWidth - 14) : (mx + 14);
+      tip.style.left = Math.max(4, left) + "px";
+      tip.style.top = "10px";
+    };
+    canvas.onmouseleave = () => {
+      tip.style.display = "none";
+      canvas.style.cursor = "default";
+      if (hoveredScen !== null) {
+        hoveredScen = null;
+        redrawTempCanvasOnly();
+      }
+    };
+    canvas.onclick = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      if (mx < pad.left || mx > pad.left + plotW || my < pad.top || my > pad.top + plotH) return;
+      const hitScen = findNearestScenarioAt(mx, my);
+      if (hitScen !== null) {
+        toggleScenarioSelection(hitScen);
+      } else if (selectedScens.size > 0 && xMin + ((mx - pad.left) / plotW) * (xMax - xMin) > 0) {
+        selectedScens.clear();
+        redrawTempCanvasOnly();
+        renderScenBar(fc);
+      }
+    };
+  }
+
+  function renderTempChart(histF, dec, xMin, xMax) {
+    lastTempRenderArgs = { histF, dec, xMin, xMax };
+    renderTempCanvas(histF, dec, xMin, xMax);
+    renderScenBar(dec ? (dec.forecast || {}) : {});
   }
 
   function renderCoalChart(histF, dec, xMin, xMax) {
