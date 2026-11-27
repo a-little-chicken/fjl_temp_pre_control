@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timedelta
 import logging
+import math
 import os
 from pathlib import Path
 import threading
@@ -51,6 +52,17 @@ CORE_FIELDS: tuple[str, ...] = (
     *LADDER_FIELDS,
     "mv_low",
     "mv_high",
+)
+
+# 强监控核心测点：任一测点断更超阈值即在 /health 与 /v1/control 触发 stale_warning 与告警，
+# 彻底杜绝因 nodeCode 错配导致的“静默 Hold-Last 盲飞”
+CRITICAL_FIELDS: tuple[str, ...] = (
+    "decompose_temp",
+    "feed_actual",
+    "feed_set",
+    "alt_fuel",
+    "kiln_feed",
+    "sat_temp",
 )
 
 # 测点物理合理兜底默认值（仅在首次冷启动某协变量缺失时使用，避免 NaN 传播）
@@ -237,6 +249,7 @@ class CalcinerHistoryBuffer:
         poll_seconds: float = 5.0,
         step_seconds: float = 15.0,
         max_temp_jump_c: float = 10.0,
+        max_tag_age_s: float = 30.0,
     ):
         self.provider = provider
         self.history_steps = int(history_steps)
@@ -247,15 +260,21 @@ class CalcinerHistoryBuffer:
         self.ring_steps = self.history_steps * self.model_stride  # 默认 720 步 × 5s = 60 分钟
         self.required_ring_steps = (self.history_steps - 1) * self.model_stride + 1  # 718 步即可切出完整 240 步
         self.max_temp_jump_c = float(max_temp_jump_c)
+        self.max_tag_age_s = float(max_tag_age_s)
+        self.max_missing_polls = max(2, int(round(self.max_tag_age_s / max(self.poll_seconds, 0.5))))
 
         self._lock = threading.RLock()
         self._ring: deque[dict[str, float]] = deque(maxlen=self.ring_steps)
+        self._ring_ts: deque[float] = deque(maxlen=self.ring_steps)
         self._raw_temp_recent: deque[float] = deque(maxlen=3)
         self._last_valid: dict[str, float] = dict(FIELD_FALLBACK_DEFAULTS)
         self._last_update_ts: float = 0.0
+        self._last_tag_ts: dict[str, float] = {}
+        self._tag_missing_streak: dict[str, int] = {k: 0 for k in CORE_FIELDS}
         self._last_error: str | None = None
         self._poll_ok_count: int = 0
         self._poll_err_count: int = 0
+        self._poll_partial_err_count: int = 0
 
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -272,16 +291,33 @@ class CalcinerHistoryBuffer:
             return 0
 
         with self._lock:
-            for rec in records:
-                clean = self._sanitize_record(rec, check_jump=False)
+            now_ts = time.time()
+            n_rec = len(records)
+            for idx, rec in enumerate(records):
+                clean = self._sanitize_record(rec, check_jump=False, track_missing=False)
                 self._ring.append(clean)
+                # 按倒推 5s 网格估算历史记录时间戳，供前端 60min 曲线对齐
+                rec_ts = now_ts - (n_rec - 1 - idx) * self.poll_seconds
+                self._ring_ts.append(rec_ts)
                 self._raw_temp_recent.append(clean["decompose_temp"])
             if records:
-                self._last_update_ts = time.time()
+                self._last_update_ts = now_ts
+                last_rec = records[-1]
+                for k in CORE_FIELDS:
+                    if k in last_rec and np.isfinite(last_rec[k]):
+                        self._last_tag_ts[k] = now_ts
+                        self._tag_missing_streak[k] = 0
             return len(self._ring)
 
-    def _sanitize_record(self, raw: dict[str, float], check_jump: bool = True) -> dict[str, float]:
-        """补齐缺失字段、校验有限性，并对主温度执行 Hampel 条件中位 + 单步突变钳位保护。"""
+    def _sanitize_record(
+        self,
+        raw: dict[str, float],
+        check_jump: bool = True,
+        track_missing: bool = True,
+        now_ts: float | None = None,
+    ) -> dict[str, float]:
+        """补齐缺失字段、校验有限性、更新逐点新鲜度，并对主温度执行 Hampel 条件中位 + 单步突变钳位保护。"""
+        ts = time.time() if now_ts is None else float(now_ts)
         clean: dict[str, float] = {}
         for k in CORE_FIELDS:
             v = raw.get(k)
@@ -302,21 +338,50 @@ class CalcinerHistoryBuffer:
                                 fv = prev_t + float(np.clip(fv - prev_t, -self.max_temp_jump_c, self.max_temp_jump_c))
                 clean[k] = fv
                 self._last_valid[k] = fv
+                if track_missing:
+                    self._last_tag_ts[k] = ts
+                    self._tag_missing_streak[k] = 0
             else:
                 clean[k] = self._last_valid[k]
+                if track_missing:
+                    self._tag_missing_streak[k] = self._tag_missing_streak.get(k, 0) + 1
         return clean
 
     def ingest_sample(self, raw: dict[str, float], force_commit: bool = False) -> bool:
         """写入 1 拍原始实时采样 (5s)，经抗野值清洗后立即入队（零整步等待延迟）。"""
         _ = force_commit  # 保留参数签名向后兼容
         with self._lock:
-            self._last_update_ts = time.time()
-            clean = self._sanitize_record(raw, check_jump=True)
+            now_ts = time.time()
+            self._last_update_ts = now_ts
+            clean = self._sanitize_record(raw, check_jump=True, track_missing=True, now_ts=now_ts)
             self._ring.append(clean)
+            self._ring_ts.append(now_ts)
             return True
 
+    def _compute_critical_health_locked(self, now_ts: float) -> tuple[list[str], float, dict[str, float]]:
+        """在锁内计算核心测点缺失清单、最大核心数据年龄及各核心点年龄字典。"""
+        missing: list[str] = []
+        tag_ages: dict[str, float] = {}
+        max_core_age = (now_ts - self._last_update_ts) if self._last_update_ts > 0 else -1.0
+        for k in CRITICAL_FIELDS:
+            last_t = self._last_tag_ts.get(k)
+            streak = self._tag_missing_streak.get(k, 0)
+            if last_t is None:
+                # 若曾经历过实时轮询但该核心点从未到过，且已连续缺失达到阈值，判定缺失
+                age_k = -1.0
+                if streak >= self.max_missing_polls:
+                    missing.append(k)
+            else:
+                age_k = max(0.0, now_ts - last_t)
+                if age_k > max_core_age:
+                    max_core_age = age_k
+                if age_k > self.max_tag_age_s or streak >= self.max_missing_polls:
+                    missing.append(k)
+            tag_ages[k] = round(age_k, 2)
+        return missing, max_core_age, tag_ages
+
     def poll_once(self) -> bool:
-        """执行一次实时批量拉取并写入缓冲，返回是否拉取成功。"""
+        """执行一次实时批量拉取并写入缓冲，并对核心测点缺失做显式计数与节流告警。"""
         try:
             raw = self.provider.read_latest_batch()
             if not raw or "decompose_temp" not in raw:
@@ -325,6 +390,15 @@ class CalcinerHistoryBuffer:
             with self._lock:
                 self._poll_ok_count += 1
                 self._last_error = None
+                miss_now = [k for k in CRITICAL_FIELDS if k not in raw or not np.isfinite(raw[k])]
+                if miss_now:
+                    self._poll_partial_err_count += 1
+                    if self._poll_partial_err_count == 1 or self._poll_partial_err_count % 12 == 0:
+                        logger.warning(
+                            "IIoT 实时拉取缺少核心测点 %s（已累计部分缺失 %d 次，请检查 service_config.yaml 中 node 配置）",
+                            miss_now,
+                            self._poll_partial_err_count,
+                        )
             return True
         except Exception as exc:
             with self._lock:
@@ -356,11 +430,13 @@ class CalcinerHistoryBuffer:
             self._thread.join(timeout=2.0)
 
     def status(self) -> dict[str, Any]:
-        """返回缓冲蓄满进度、数据新鲜度与采集健康状态。"""
+        """返回缓冲蓄满进度、数据新鲜度与核心测点采集健康状态。"""
         with self._lock:
+            now_ts = time.time()
             n = len(self._ring)
-            age_s = (time.time() - self._last_update_ts) if self._last_update_ts > 0 else -1.0
+            age_s = (now_ts - self._last_update_ts) if self._last_update_ts > 0 else -1.0
             latest = dict(self._ring[-1]) if n > 0 else None
+            missing_crit, core_age_s, tag_ages = self._compute_critical_health_locked(now_ts)
             return {
                 "ready": n >= self.required_ring_steps,
                 "buffer_len": n,
@@ -368,8 +444,12 @@ class CalcinerHistoryBuffer:
                 "poll_seconds": self.poll_seconds,
                 "model_step_seconds": self.step_seconds,
                 "data_age_s": round(age_s, 2),
+                "core_data_age_s": round(core_age_s, 2),
+                "missing_critical_tags": missing_crit,
+                "critical_tag_ages_s": tag_ages,
                 "poll_ok_count": self._poll_ok_count,
                 "poll_err_count": self._poll_err_count,
+                "poll_partial_err_count": self._poll_partial_err_count,
                 "last_error": self._last_error,
                 "latest": latest,
             }
@@ -379,10 +459,57 @@ class CalcinerHistoryBuffer:
         with self._lock:
             if len(self._ring) < self.required_ring_steps:
                 return None
+            now_ts = time.time()
             all_rows = list(self._ring)
-            age_s = (time.time() - self._last_update_ts) if self._last_update_ts > 0 else 0.0
+            age_s = (now_ts - self._last_update_ts) if self._last_update_ts > 0 else 0.0
+            missing_crit, core_age_s, tag_ages = self._compute_critical_health_locked(now_ts)
 
         # 精确从末端倒推步长 stride 抽取 history_steps 步：保证 rows[-1] == all_rows[-1] (零延迟)
         rows = all_rows[-self.required_ring_steps :: self.model_stride]
         arrs = {k: np.array([r[k] for r in rows], dtype=np.float32) for k in CORE_FIELDS}
-        return {"arrays": arrs, "latest": all_rows[-1], "data_age_s": age_s}
+
+        # 计算过去 10 分钟（120 拍 × 5s）内 feed_set - feed_actual 的中位稳态偏置 b_u (t/h)
+        recent_10m = all_rows[-min(120, len(all_rows)) :]
+        gaps = [r["feed_set"] - r["feed_actual"] for r in recent_10m]
+        steady_bias = float(np.median(gaps)) if gaps else 0.0
+
+        return {
+            "arrays": arrs,
+            "latest": all_rows[-1],
+            "data_age_s": age_s,
+            "core_data_age_s": core_age_s,
+            "missing_critical_tags": missing_crit,
+            "critical_tag_ages_s": tag_ages,
+            "steady_bias_tph": steady_bias,
+        }
+
+    def get_recent_history_for_dashboard(self, max_points: int = 360) -> dict[str, Any]:
+        """导出过去 60 分钟细粒度历史序列（默认降采样至 <=360 点，即 10s/点，供监控看板流畅渲染）。"""
+        with self._lock:
+            rows = list(self._ring)
+            ts_list = list(self._ring_ts)
+
+        n = len(rows)
+        if n == 0:
+            return {"count": 0, "rel_seconds": [], "timestamps": [], "series": {}}
+
+        step = max(1, int(math.ceil(n / max(max_points, 1))))
+        # 锚定末尾保证最新一拍必定被包含
+        idxs = list(range(n - 1, -1, -step))[::-1]
+        t_last = ts_list[-1] if ts_list else time.time()
+        fields = (
+            "decompose_temp",
+            "decompose_temp_sp",
+            "feed_set",
+            "feed_actual",
+            "mv_low",
+            "mv_high",
+            "alt_fuel",
+            "kiln_feed",
+            "sat_temp",
+            "c5b_valve",
+        )
+        rel_s = [round(float(ts_list[i] - t_last), 1) for i in idxs]
+        iso_ts = [datetime.fromtimestamp(ts_list[i]).strftime("%H:%M:%S") for i in idxs]
+        series = {k: [round(float(rows[i][k]), 3) for i in idxs] for k in fields}
+        return {"count": len(idxs), "rel_seconds": rel_s, "timestamps": iso_ts, "series": series}

@@ -77,11 +77,14 @@ class MPCConfig:
     w_low: float = 12.0
     w_high: float = 8.0
     w_move: float = 220.0
-    w_accel: float = 100.0
+    w_accel: float = 35.0
     risk_beta: float = 0.015
     risk_weight: float = 0.35
     horizon_decay: float = 0.025
     pred_filter_alpha: float = 0.55
+    pred_filter_alpha_max: float = 0.70
+    imc_innov_low_c: float = 4.0
+    imc_innov_high_c: float = 15.0
     robust_gain_scales: tuple[float, ...] = (1.0, 1.28)
     robust_gain_weights: tuple[float, ...] = (0.65, 0.35)
     u_hard_penalty: float = 0.0  # 默认 0.0：全时域煤量上下限交由 SLSQP 线性不等式硬约束严格执行
@@ -306,10 +309,12 @@ class V9ScenarioMPCController:
         inv_p = 1.0 / float(p_len)
         inv_m = 1.0 / float(m_len)
         # 时间尺度不变性换算因子 r = model_dt_s / dt_s (15s->1.0, 5s->3.0)
-        # 公式: 同物理爬坡速率下 Δu_5s = Δu_15s / r => 乘 r^2 保持 L_move 与 L_track 相对比例严格不变
+        # 公式:
+        #   一阶爬坡速率 u' ≈ Δu / Δt  => Δu_5s = Δu_15s / r   => ||Δu||^2 缩 r^2 倍，乘 r^2 保持速度阻尼不变
+        #   二阶加速度   u'' ≈ d2u / Δt^2 => d2u_5s = d2u_15s / r^2 => ||d2u||^2 缩 r^4 倍，乘 r^4 保持加速度平滑不变
         rate_ratio = float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3)
         w_move_eff = float(cfg.w_move) * (rate_ratio ** 2)
-        w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 2)
+        w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 4)
 
         # 1. 温度线性叠加轨迹
         t_hat = t_free_abs + dyn_mat @ du_seq  # [P]
@@ -409,6 +414,8 @@ class V9ScenarioMPCController:
         scenario_probs: np.ndarray,
         u_min_tph: float,
         u_max_tph: float,
+        elapsed_s: float | None = None,
+        update_state: bool = True,
     ) -> tuple[float, dict]:
         """给定当前状态与 V9 预测输出，求解凸优化并下发第 1 步最优尾煤流量 u_next (t/h)。
 
@@ -469,34 +476,61 @@ class V9ScenarioMPCController:
         free_k = free_k_full[:, :p_len]          # [K, P]
         t_free_raw = float(cur_temp_c) + free_k  # [K, P]
 
-        # IMC 前馈一阶低通滤波（按连续时间常数 τ_f 不变原则换算 α_eff = 1 - (1 - α_ref)^(Δt/15)）：
-        # 15s 下 α=0.55；5s 下 α≈0.234（连续 3 拍累积衰减严格等价），消除高频逐拍微抖动且保持零稳态静差
+        # 创新门限自适应 IMC 前馈低通滤波（支持实际经过时间 elapsed_s 精确移位与无偏在途响应对齐）：
+        # 公式:
+        #   k_shift = clip(round(Δt_actual / Δt_c), 1, P-1)
+        #   Δs_rem[i] = s_prev[min(i + k_shift, P-1)] - s_prev[k_shift - 1]
+        #   imc_offset = T(t0) - (sum_m pi_m * T_prev^{(m)}[k_shift-1] + s_prev[k_shift-1] * Δu_exec)
+        #   α_base = 1 - (1 - α_ref)^(Δt_actual / model_dt_s)
+        #   α_eff  = α_base + (α_max - α_base) * clip((max(|imc_offset|, δ_innov) - δ_lo) / (δ_hi - δ_lo), 0, 1)
+        actual_dt_s = float(cfg.dt_s) if elapsed_s is None else max(float(elapsed_s), 0.5 * float(cfg.dt_s))
         alpha_ref = float(np.clip(cfg.pred_filter_alpha, 0.05, 1.0))
-        alpha_f = 1.0 if alpha_ref >= 0.999 else float(1.0 - (1.0 - alpha_ref) ** (1.0 / max(rate_ratio, 1e-3)))
+        alpha_max = float(np.clip(max(cfg.pred_filter_alpha_max, alpha_ref), alpha_ref, 1.0))
+        alpha_base = 1.0 if alpha_ref >= 0.999 else float(
+            1.0 - (1.0 - alpha_ref) ** (actual_dt_s / max(float(cfg.model_dt_s), 1e-3))
+        )
+        alpha_eff = alpha_base
+        imc_offset = 0.0
+        innov_rms = 0.0
         if (
-            alpha_f < 0.999
+            alpha_base < 0.999
             and self._prev_t_free_k is not None
             and self._prev_t_free_k.shape == t_free_raw.shape
             and self._prev_u_cmd is not None
             and self._prev_sr is not None
         ):
-            du_last_exec = float(cur_coal_tph) - self._prev_u_cmd  # 相对上一拍初值的实际动作差
-            # 上一拍预测的 k=1..P-1 步对应当前拍的 k=0..P-2 步，并叠加上一拍已执行煤量的物理响应
+            k_shift = min(max(int(round(actual_dt_s / max(float(cfg.dt_s), 1e-3))), 1), p_len - 1)
+            du_last_exec = float(cur_coal_tph) - self._prev_u_cmd  # 相对上一拍初值的实际指令动作差
             shifted = np.empty_like(self._prev_t_free_k)
-            shifted[:, :-1] = self._prev_t_free_k[:, 1:]
-            shifted[:, -1] = self._prev_t_free_k[:, -1]
-            # 锚定当前实测温度偏差做无静差 IMC 偏移校正（offset = cur_temp - prev_pred_step0）
-            prev_pred_now = float(np.dot(probs, self._prev_t_free_k[:, 0])) + float(self._prev_sr[0]) * du_last_exec
+            shifted[:, :-k_shift] = self._prev_t_free_k[:, k_shift:]
+            shifted[:, -k_shift:] = self._prev_t_free_k[:, -1:]
+            sr_at_now = float(self._prev_sr[k_shift - 1])
+            shift_idx = np.minimum(np.arange(p_len) + k_shift, p_len - 1)
+            sr_rem = self._prev_sr[shift_idx] - sr_at_now
+            # 锚定当前实测温度偏差做无静差 IMC 偏移校正
+            prev_pred_now = float(np.dot(probs, self._prev_t_free_k[:, k_shift - 1])) + sr_at_now * du_last_exec
             imc_offset = float(cur_temp_c) - prev_pred_now
-            t_free_prev_aligned = shifted + float(du_last_exec) * self._prev_sr[:p_len][None, :] + imc_offset
-            t_free_k = alpha_f * t_free_raw + (1.0 - alpha_f) * t_free_prev_aligned
+            t_free_prev_aligned = shifted + float(du_last_exec) * sr_rem[None, :] + imc_offset
+
+            # 计算前 5 分钟预测创新幅值，驱动自适应 α_eff：平稳期强滤波抗 5s 相移，大浪突袭期秒级放行
+            p_5m = min(p_len, max(1, int(round(300.0 / max(float(cfg.dt_s), 1e-3)))))
+            mean_raw = np.sum(probs[:, None] * t_free_raw[:, :p_5m], axis=0)
+            mean_prev = np.sum(probs[:, None] * t_free_prev_aligned[:, :p_5m], axis=0)
+            innov_rms = float(np.sqrt(np.mean((mean_raw - mean_prev) ** 2)))
+            innov_score = max(abs(imc_offset), innov_rms)
+            d_lo = float(cfg.imc_innov_low_c)
+            d_hi = max(float(cfg.imc_innov_high_c), d_lo + 1e-3)
+            gate = float(np.clip((innov_score - d_lo) / (d_hi - d_lo), 0.0, 1.0))
+            alpha_eff = alpha_base + (alpha_max - alpha_base) * gate
+            t_free_k = alpha_eff * t_free_raw + (1.0 - alpha_eff) * t_free_prev_aligned
         else:
             t_free_k = t_free_raw
 
-        # 缓存当前平滑后自由轨迹，供下一拍 IMC 对齐
-        self._prev_t_free_k = t_free_k.copy()
-        self._prev_u_cmd = float(cur_coal_tph)
-        self._prev_sr = sr_arr[:p_len].copy()
+        # 缓存当前平滑后自由轨迹，供下一拍 IMC 对齐（仅在 update_state=True 时推进内部状态）
+        if update_state:
+            self._prev_t_free_k = t_free_k.copy()
+            self._prev_u_cmd = float(cur_coal_tph)
+            self._prev_sr = sr_arr[:p_len].copy()
 
         # 按模式构造情景集合与优化变量维度（M3 共享窗口按物理时长 45s 自动换算步数）
         shared_steps = min(max(int(round(cfg.branch_step * rate_ratio)), 1), m_len)
@@ -658,15 +692,23 @@ class V9ScenarioMPCController:
 
             return total_obj, total_grad
 
-        # 严格硬约束序列二次规划（SLSQP）：全时域满足线性上下限与速率盒约束，零外点罚、零条件数病态
+        # 严格硬约束序列二次规划（SLSQP）：
+        # 工业数值稳定技巧：将目标函数与解析梯度同除以常数缩放因子 1e3（严格不改变最优解 x*），
+        # 使目标量级与煤量线性约束 O(1) 同阶，彻底消除大超温+强加速度权重下 SLSQP 的 Hessian 数值病态与微穿墙。
+        obj_scale = 1e-3
+
+        def scaled_obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+            val, grad = obj_and_grad(x)
+            return val * obj_scale, grad * obj_scale
+
         res = minimize(
-            obj_and_grad,
+            scaled_obj_and_grad,
             x0,
             method="SLSQP",
             jac=True,
             bounds=bounds,
             constraints=linear_constraints,
-            options={"maxiter": cfg.max_iter, "ftol": 1e-7},
+            options={"maxiter": cfg.max_iter, "ftol": 1e-9},
         )
 
         # 工业安全保护：校验解有限性与硬约束满足精度，异常时退回严格可行的 x0 或无扰保位
@@ -691,17 +733,40 @@ class V9ScenarioMPCController:
                     for m in range(k_use):
                         s0 = shared_steps + m * tail_len
                         warm[s0 : s0 + tail_len - 1] = x_opt[s0 + 1 : s0 + tail_len]
-            self._warm_x = warm
+            if update_state:
+                self._warm_x = warm
             opt_ok = True
+            if cfg.mode in ("expectation", "scenario") or tail_len == 0:
+                du_plan = x_opt[:m_len].copy()
+            else:
+                du_plan = np.empty(m_len, dtype=np.float64)
+                du_plan[:shared_steps] = x_opt[:shared_steps]
+                tail_mean = np.sum(
+                    [probs_use[m] * x_opt[shared_steps + m * tail_len : shared_steps + (m + 1) * tail_len] for m in range(k_use)],
+                    axis=0,
+                )
+                du_plan[shared_steps:] = tail_mean
+            du_plan[0] = du0_opt
         else:
             du0_opt = float(np.clip(x0[0], du0_lo, du0_hi))
-            self._warm_x = None
+            if update_state:
+                self._warm_x = None
             opt_ok = False
+            du_plan = x0[:m_len].copy()
+            du_plan[0] = du0_opt
 
         u_next = float(np.clip(float(cur_coal_tph) + du0_opt, float(eff_u_min[0]), float(eff_u_max[0])))
         du_actual = u_next - float(cur_coal_tph)
-        self.prev_du = du_actual
+        du_plan[0] = du_actual
+        if update_state:
+            self.prev_du = du_actual
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 导出未来控制时域计划轨迹与对应闭环温度预测（供线上监控看板呈现决策曲线）
+        u_plan = float(cur_coal_tph) + np.cumsum(du_plan)
+        u_plan_seconds = ((np.arange(m_len, dtype=np.float64) + 1.0) * float(cfg.dt_s)).tolist()
+        t_free_mean_p = np.sum(probs[:, None] * t_free_k, axis=0)
+        t_closed_plan_p = t_free_mean_p + dyn_mat @ du_plan
 
         # 计算可解释的预警诊断：5 条剧本中最高超温与最低欠温，以及全时域最大硬约束违背量
         max_free_c = float(np.max(t_free_k))
@@ -715,4 +780,13 @@ class V9ScenarioMPCController:
             "max_free_c": max_free_c,
             "min_free_c": min_free_c,
             "max_bound_viol": max_bound_viol,
+            "imc_offset_c": round(float(imc_offset), 3),
+            "innov_rms_c": round(float(innov_rms), 3),
+            "alpha_eff": round(float(alpha_eff), 4),
+            "du_plan": du_plan.tolist(),
+            "u_plan": u_plan.tolist(),
+            "u_plan_seconds": u_plan_seconds,
+            "t_free_mean_p": t_free_mean_p.tolist(),
+            "t_closed_plan_p": t_closed_plan_p.tolist(),
+            "pred_dt_s": float(cfg.dt_s),
         }

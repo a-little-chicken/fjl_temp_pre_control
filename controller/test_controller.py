@@ -282,3 +282,53 @@ def test_slsqp_strict_hard_bounds_zero_violation_and_recovery():
     u_rec, info_rec = c5.compute_action(900.0, 19.2, sp15, sr15, np.zeros((5, 60)), probs, u_min_tph=4.0, u_max_tph=18.0)
     assert info_rec["opt_ok"]
     assert abs(u_rec - (19.2 - 0.27)) < 1e-6, f"越界初态应以满速 du_max 拉回走廊, got u={u_rec:.4f}"
+
+
+def test_5s_w_accel_r4_scaling_adaptive_imc_and_readonly_preview():
+    """验证 5s 模式三项升级：w_accel 的 r^4 加速度量纲、自适应创新门限 IMC 与只读预览零副作用。"""
+    sr15 = _mock_step_response(60, dt=15.0)
+    sp15 = np.full(60, 900.0)
+    probs = np.array([0.2, 0.2, 0.2, 0.2, 0.2])
+
+    # 1. 验证 r^4 加速度量纲不变性：同样物理加速度 u'' 下，5s 的 L_accel 应严格等于 15s 的 L_accel
+    # 15s: du_15 = [0.09, 0.18, ...], d2u_15 = 0.09; 5s (r=3): d2u_5 = 0.09 / 9 = 0.01
+    c15 = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=15.0, w_track=0.0, w_move=0.0, w_accel=50.0, w_low=0.0, w_high=0.0))
+    c5 = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, w_track=0.0, w_move=0.0, w_accel=50.0, w_low=0.0, w_high=0.0))
+    du15 = np.arange(1, 7, dtype=np.float64) * 0.09
+    du5 = np.arange(1, 19, dtype=np.float64) * 0.01
+    a15 = np.zeros((40, 6))
+    a5 = np.zeros((120, 18))
+    b15, _, _, _ = c15._scenario_cost_and_grad(du15, np.full(40, 900.0), np.full(40, 900.0), a15, 10.0, 2.0, 24.0, prev_du=0.0)
+    b5, _, _, _ = c5._scenario_cost_and_grad(du5, np.full(120, 900.0), np.full(120, 900.0), a5, 10.0, 2.0, 24.0, prev_du=0.0)
+    assert abs(b5 - b15) < 1e-9, f"5s 与 15s 二阶加速度代价量纲失配: b5={b5:.6f}, b15={b15:.6f}"
+
+    # 2. 验证自适应创新门限 IMC：平稳期保持 alpha≈0.234，突袭大浪 (>15℃ 创新) 抬升至 0.70
+    ctrl = V9ScenarioMPCController(
+        MPCConfig(
+            mode="scenario",
+            dt_s=5.0,
+            pred_filter_alpha=0.55,
+            pred_filter_alpha_max=0.70,
+            imc_innov_low_c=4.0,
+            imc_innov_high_c=15.0,
+            du_max=0.30,
+        )
+    )
+    free_calm = np.zeros((5, 60))
+    u1, info1 = ctrl.compute_action(900.0, 10.0, sp15, sr15, free_calm, probs, 2.0, 24.0)
+    assert len(info1["u_plan"]) == 18 and len(info1["u_plan_seconds"]) == 18
+    assert abs(info1["u_plan"][0] - u1) < 1e-9
+
+    # 平稳下一拍 (创新 < 4℃) -> alpha_eff 保持基准 ~0.234
+    _, info_calm = ctrl.compute_action(900.5, u1, sp15, sr15, free_calm, probs, 2.0, 24.0)
+    assert 0.22 <= info_calm["alpha_eff"] <= 0.25, f"平稳工况应保持强滤波, got alpha={info_calm['alpha_eff']}"
+
+    # 3. 验证 update_state=False 只读预览绝不修改控制器内部状态
+    prev_free_snap = ctrl._prev_t_free_k.copy()
+    prev_u_snap = ctrl._prev_u_cmd
+    prev_du_snap = ctrl.prev_du
+    free_shock = np.full((5, 60), 30.0)
+    _, info_preview = ctrl.compute_action(902.0, u1, sp15, sr15, free_shock, probs, 2.0, 24.0, update_state=False)
+    assert info_preview["alpha_eff"] >= 0.69, f"大热浪突袭创新应抬升至 alpha_max, got {info_preview['alpha_eff']}"
+    assert np.allclose(ctrl._prev_t_free_k, prev_free_snap)
+    assert ctrl._prev_u_cmd == prev_u_snap and ctrl.prev_du == prev_du_snap

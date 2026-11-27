@@ -47,7 +47,8 @@ $$\hat{y}(t+h) - T(t) = \underbrace{\Delta \hat{T}_{\text{free}}(t+h)}_{\text{�
 | [controller/mpc_controller.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/mpc_controller.py) | V9 多情景鲁棒 MPC（默认 `M2_Robust_IMC_V2`：双模型增益包络 + IMC 滤波 + 非对称防欠温区 + 动态限幅/`dmv` 上限） |
 | [controller/iot_buffer.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/iot_buffer.py) | 按 `iiot-platform` 协议自动批量读取实时测点、InfluxDB 60min 冷启动回填与 5s→15s 抗野值环形历史队列 |
 | [controller/service_config.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml) | 子服务测点映射表、IIoT/InfluxDB 连接地址、模型标定常量与默认 MPC 权重配置 |
-| [controller/service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service.py) | 对接现有 APC 平台的极简 HTTP 预测+控制子服务（`GET /health`、`GET /v1/buffer/latest`、`POST /v1/control`） |
+| [controller/service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service.py) | 对接现有 APC 平台的极简 HTTP 预测+控制子服务（`GET /` 实时看板、`GET /health`、`GET /v1/buffer/latest`、`GET /v1/dashboard/snapshot`、`POST /v1/control`） |
+| [controller/dashboard.html](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/dashboard.html) | 零外部 CDN 依赖的实时可视化监控看板（呈现 60min 输入曲线、未来 15min 多情景预测与 90s 完整 MPC 决策曲线） |
 | [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py) | 纯 Python 标准库（零依赖，兼容 Python 3.7+）APC 平台调用客户端、安全降级与 5s 影子运行 CLI |
 | [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) | iAPC 平台尾煤控制建议校验节点脚本（校验响应一致性/限幅并输出 `mv_target` 与 `mpc_valid`） |
 | [controller/test_apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_apc_client.py) | APC 调用客户端离线单元测试（校验超时降级、手自动无扰切入与响应边界校验） |
@@ -137,6 +138,7 @@ python3 controller/service.py --config controller/service_config.yaml --port 809
 ### 2. APC 平台接入与调用示例（每 5s 调用一次）
 
 - **线上地址**：`http://192.168.172.224:8091`（Supervisor 配置 `/etc/supervisor/conf.d/fjl_pre_controller.ini`，部署目录 `/opt/fjl_pre_controller/`）
+- **实时可视化监控看板**：浏览器直接打开 `http://192.168.172.224:8091/`（或 `/dashboard`，只读不干扰控制状态），实时同屏查看输入曲线、未来 15min 多情景预测与未来 90s 决策曲线。
 - **Python 调用脚本**：直接部署 [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py)（零第三方依赖）或使用 [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) 作为 iAPC 节点校验：
 
 ```bash

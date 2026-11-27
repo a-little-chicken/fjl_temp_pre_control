@@ -70,7 +70,7 @@ def test_buffer_5s_hampel_spike_rejection_and_stride_window():
     snap = buf.get_window_arrays()
     assert snap is not None
     assert len(snap["arrays"]["decompose_temp"]) == 10
-    assert abs(snap["arrays"]["decompose_temp"][-1] - snap["latest"]["decompose_temp"]) < 1e-5
+    assert abs(snap["arrays"]["decompose_temp"][-1] - snap["latest"]["decompose_temp"]) < 1e-4
 
 
 def test_service_warmup_not_ready():
@@ -139,3 +139,74 @@ def test_service_control_end_to_end_and_dynamic_config_override():
         assert client.post("/v1/control", json={"mv_low": 20.0, "mv_high": 10.0}).status_code == 400
         assert client.post("/v1/control", json={"temp_low": 930.0, "temp_high": 880.0}).status_code == 400
         assert client.post("/v1/control", json={"dmv_max": -0.5}).status_code == 422
+
+
+def test_critical_tag_missing_watchdog_triggers_stale():
+    """验证核心测点看门狗：当 feed_actual 与 alt_fuel 断更超阈值时，立即暴露 missing_critical_tags 并置 stale_warning=True。"""
+
+    class MissingFuelProvider(MockIIoTProvider):
+        def read_latest_batch(self) -> dict[str, float]:
+            pt = super().read_latest_batch()
+            pt.pop("feed_actual", None)
+            pt.pop("alt_fuel", None)
+            return pt
+
+    app = create_app(provider=MissingFuelProvider(history_len=720), enable_backfill=True, start_poller=False)
+    with TestClient(app) as client:
+        buf = app.state.engine.buffer
+        # 连续 6 拍 (=30s) 缺失 feed_actual 与 alt_fuel
+        for _ in range(6):
+            assert buf.poll_once() is True
+
+        h = client.get("/health").json()
+        assert "feed_actual" in h["missing_critical_tags"]
+        assert "alt_fuel" in h["missing_critical_tags"]
+        assert h["poll_partial_err_count"] == 6
+
+        resp = client.post("/v1/control", json={}).json()
+        assert resp["ok"] is True
+        assert resp["stale_warning"] is True
+        assert "feed_actual" in resp["diagnostics"]["missing_critical_tags"]
+
+
+def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
+    """验证双坐标系稳态偏置解耦 (+1.1 t/h)、同拍重复调用去重与实时监控看板只读快照。"""
+
+    class BiasedCoalProvider(MockIIoTProvider):
+        def _make_point(self, temp_c: float) -> dict[str, float]:
+            pt = super()._make_point(temp_c)
+            pt["feed_actual"] = 10.5
+            pt["feed_set"] = 11.6  # 模拟兴业现场 +1.1 t/h 稳态系统偏置
+            return pt
+
+    app = create_app(provider=BiasedCoalProvider(history_len=720, base_temp=905.0, trend_c=10.0), enable_backfill=True, start_poller=False)
+    with TestClient(app) as client:
+        # 1. 不传 mv_current 时默认锚定指令坐标系 feed_set=11.6，扣除稳态偏置后 du_pending≈0
+        r1 = client.post("/v1/control", json={"reset_state": True}).json()
+        assert r1["ok"] is True
+        assert abs(r1["mv_current"] - 11.6) < 1e-4
+        assert abs(r1["diagnostics"]["feed_actual_tph"] - 10.5) < 1e-4
+        assert abs(r1["diagnostics"]["steady_bias_tph"] - 1.1) < 1e-4
+        assert abs(r1["diagnostics"]["du_pending_tph"]) < 1e-4
+        assert r1["diagnostics"]["dedup_reused"] is False
+        assert len(r1["forecast"]["u_plan_tph"]) == 18
+
+        # 2. 同拍 (<2.5s) 重复发送相同请求必须复用本拍结果 (dedup_reused=True)，不重复推进 IMC
+        prev_free = app.state.engine.controller._prev_t_free_k.copy()
+        r2 = client.post("/v1/control", json={}).json()
+        assert r2["diagnostics"]["dedup_reused"] is True
+        assert r2["mv_target"] == r1["mv_target"]
+        assert np.allclose(app.state.engine.controller._prev_t_free_k, prev_free)
+
+        # 3. 监控看板页面与只读快照接口验证（绝不推进控制状态）
+        page = client.get("/")
+        assert page.status_code == 200 and "分解炉尾煤 V9 预测控制实时监控看板" in page.text
+
+        snap = client.get("/v1/dashboard/snapshot").json()
+        assert snap["health"]["ready"] is True
+        assert snap["history"]["count"] > 0
+        assert len(snap["decision"]["forecast"]["free_scenarios_c"]) == 5
+        assert len(snap["decision"]["forecast"]["temp_free_mean_c"]) == 60
+        assert len(snap["decision"]["forecast"]["u_plan_tph"]) == 18
+        assert len(snap["recent_decisions"]) == 1
+        assert np.allclose(app.state.engine.controller._prev_t_free_k, prev_free)

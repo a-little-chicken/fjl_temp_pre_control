@@ -13,9 +13,13 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import asynccontextmanager
+import copy
+from datetime import datetime
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import threading
 import time
@@ -26,7 +30,7 @@ import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 import torch
 import uvicorn
@@ -95,7 +99,10 @@ class V9ControlEngine:
         svc = cfg_dict.get("service", {})
         meta = cfg_dict.get("model_meta", {})
         self.def_mpc = cfg_dict.get("default_mpc", {})
-        self.max_data_age_s = float(svc.get("max_data_age_seconds", 60.0))
+        self.max_data_age_s = float(svc.get("max_data_age_seconds", 30.0))
+        self.control_step_s = float(svc.get("control_step_seconds", svc.get("poll_seconds", 5.0)))
+        self.min_control_interval_s = float(svc.get("min_control_interval_seconds", 0.5 * self.control_step_s))
+        self.enable_actuator_pending_comp = bool(svc.get("enable_actuator_pending_comp", True))
 
         # 1. 构造与锁模权重严格一致的 ForecastConfig（零 CSV 依赖）
         self.fcfg = ForecastConfig(
@@ -124,20 +131,45 @@ class V9ControlEngine:
         self.model.load_state_dict(ckpt["state_dict"], strict=True)
         self.model.eval()
 
-        # 3. 初始化多情景鲁棒 MPC 控制器（支持每次请求热覆盖配置项）
+        # 3. 初始化多情景鲁棒 MPC 控制器（支持每次请求热覆盖配置项）与同拍防重入缓存
         self._ctrl_lock = threading.Lock()
         self.controller = V9ScenarioMPCController(self._build_mpc_config(None))
+        self._last_ctrl_mono: float | None = None
+        self._last_ctrl_wall_ts: float = 0.0
+        self._last_ctrl_key: tuple | None = None
+        self._last_ctrl_result: dict[str, Any] | None = None
+        self._last_dashboard_decision: dict[str, Any] | None = None
+        self._recent_decisions: deque[dict[str, Any]] = deque(maxlen=60)
 
-        # 4. 初始化后台 IIoT 5s 滑动采集与 60min 环形缓冲
+        # 4. 决策轨迹轮转日志（仅生产运行 provider=None 且配置非空时落盘，避免污染单测）
+        self._trace_logger: logging.Logger | None = None
+        trace_path_str = str(svc.get("trace_log_path", "") or "").strip()
+        if provider is None and trace_path_str:
+            tp = Path(trace_path_str)
+            if not tp.is_absolute():
+                tp = ROOT_DIR / tp
+            try:
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tlog = logging.getLogger(f"fjl_control_trace_{id(self)}")
+                tlog.setLevel(logging.INFO)
+                tlog.propagate = False
+                handler = RotatingFileHandler(str(tp), maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8")
+                handler.setFormatter(logging.Formatter("%(message)s"))
+                tlog.addHandler(handler)
+                self._trace_logger = tlog
+            except Exception as exc:
+                logger.warning("初始化决策轨迹日志失败 (%s): %s", tp, exc)
+
+        # 5. 初始化后台 IIoT 5s 滑动采集与 60min 环形缓冲（含逐点新鲜度看门狗）
         self.provider: LiveDataProvider = provider if provider is not None else IIoTDataClient(cfg_dict)
         model_step_s = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
-        self.control_step_s = float(svc.get("control_step_seconds", svc.get("poll_seconds", 5.0)))
         self.buffer = CalcinerHistoryBuffer(
             provider=self.provider,
             history_steps=self.fcfg.history_steps,
             poll_seconds=float(svc.get("poll_seconds", 5.0)),
             step_seconds=model_step_s,
             max_temp_jump_c=float(svc.get("max_temp_jump_c", 10.0)),
+            max_tag_age_s=self.max_data_age_s,
         )
 
     def _build_mpc_config(self, req: ControlRequest | None) -> MPCConfig:
@@ -161,9 +193,12 @@ class V9ControlEngine:
             w_low=float(req.w_low if (req and req.w_low is not None) else d.get("w_low", 12.0)),
             w_high=float(req.w_high if (req and req.w_high is not None) else d.get("w_high", 8.0)),
             w_move=float(req.w_move if (req and req.w_move is not None) else d.get("w_move", 220.0)),
-            w_accel=float(d.get("w_accel", 100.0)),
+            w_accel=float(d.get("w_accel", 35.0)),
             risk_weight=float(d.get("risk_weight", 0.35)),
             pred_filter_alpha=float(d.get("pred_filter_alpha", 0.55)),
+            pred_filter_alpha_max=float(d.get("pred_filter_alpha_max", 0.70)),
+            imc_innov_low_c=float(d.get("imc_innov_low_c", 4.0)),
+            imc_innov_high_c=float(d.get("imc_innov_high_c", 15.0)),
             robust_gain_scales=tuple(float(x) for x in d.get("robust_gain_scales", [1.0, 1.28])),
             robust_gain_weights=tuple(float(x) for x in d.get("robust_gain_weights", [0.65, 0.35])),
         )
@@ -182,8 +217,16 @@ class V9ControlEngine:
         self.buffer.stop_background_polling()
 
     @torch.no_grad()
-    def predict_and_control(self, req: ControlRequest) -> dict[str, Any]:
-        """从后台环形队列读取 60min 历史，执行一次 V9 推理 + 多情景鲁棒 MPC 求解。"""
+    def predict_and_control(self, req: ControlRequest, preview_only: bool = False) -> dict[str, Any]:
+        """从后台环形队列读取 60min 历史，执行双坐标系解耦 V9 推理 + 5s 多情景鲁棒 MPC 求解。
+
+        核心设计：
+        1. 双坐标系解耦：V9 始终在 feed_actual 坐标系推理 (cur_coal_v9 = u_hist[-1])，
+           MPC 决策与限幅严格锚定指令坐标系 (优先 req.mv_current，默认 latest["feed_set"])；
+           扣除过去 10min 稳态偏置 steady_bias 后，仅将瞬态在途增量 du_pending 叠加至自由轨迹。
+        2. 防重入幂等守卫：同一 5s 拍内 (< min_control_interval_s) 的同参重发直接复用本拍结果，
+           绝不重复推进 IMC 状态；参数变更重算或看板预览以 update_state=False 只读执行。
+        """
         t_start = time.perf_counter()
         snap = self.buffer.get_window_arrays()
         if snap is None:
@@ -198,9 +241,66 @@ class V9ControlEngine:
         arrs = snap["arrays"]
         latest = snap["latest"]
         data_age_s = float(snap["data_age_s"])
+        core_data_age_s = float(snap.get("core_data_age_s", data_age_s))
+        missing_crit: list[str] = list(snap.get("missing_critical_tags", []))
+        steady_bias = float(snap.get("steady_bias_tph", 0.0))
 
-        # 1. 抗断偶阶梯炉 7 支高温热电偶聚合 -> 构造 exog_raw [240, 9]
-        # 注意返回顺序与 train_control_forecast.py 严格一致: (ladder_med, ladder_hot, healthy_count)
+        # 1. 参数解析与双坐标系分离
+        t_hist = arrs["decompose_temp"]
+        u_hist = arrs["feed_actual"]
+        sp_hist = arrs["decompose_temp_sp"]
+        cur_temp = float(t_hist[-1])
+        cur_coal_v9 = float(u_hist[-1])  # V9 热力学反馈坐标系 (feed_actual)
+        feed_set_now = float(latest["feed_set"])
+        cur_sp = float(req.sp if req.sp is not None else latest.get("decompose_temp_sp", self.def_mpc.get("sp", 900.0)))
+        # MPC 指令坐标系起点：优先 APC 传入基准，未传时默认取指令通道 feed_set（避免 feed_set/feed_actual 静态偏置撕裂）
+        cur_mv = float(req.mv_current if req.mv_current is not None else feed_set_now)
+
+        mv_low = float(req.mv_low if req.mv_low is not None else latest.get("mv_low", self.def_mpc.get("mv_low", 2.0)))
+        mv_high = float(req.mv_high if req.mv_high is not None else latest.get("mv_high", self.def_mpc.get("mv_high", 24.0)))
+        if mv_low > mv_high:
+            raise ValueError(f"非法尾煤限幅: mv_low({mv_low}) > mv_high({mv_high})")
+
+        mpc_cfg = self._build_mpc_config(req)
+        if mpc_cfg.temp_low_c >= mpc_cfg.temp_high_c:
+            raise ValueError(f"非法温度安全边际: temp_low({mpc_cfg.temp_low_c}) >= temp_high({mpc_cfg.temp_high_c})")
+
+        req_key = (
+            round(cur_mv, 4),
+            round(cur_sp, 2),
+            round(mv_low, 4),
+            round(mv_high, 4),
+            round(mpc_cfg.du_max, 4),
+            round(mpc_cfg.temp_low_c, 2),
+            round(mpc_cfg.temp_high_c, 2),
+            round(mpc_cfg.w_low, 3),
+            round(mpc_cfg.w_high, 3),
+            round(mpc_cfg.w_move, 3),
+            round(mpc_cfg.du_deadband, 4),
+            round(mpc_cfg.pred_start_s, 2),
+        )
+
+        # 同拍幂等快速复用检查（在锁内判定是否距上次真实推进不足 min_control_interval_s）
+        now_mono = time.monotonic()
+        with self._ctrl_lock:
+            if (
+                not preview_only
+                and not req.reset_state
+                and self._last_ctrl_mono is not None
+                and self._last_ctrl_result is not None
+                and (now_mono - self._last_ctrl_mono) < self.min_control_interval_s
+                and req_key == self._last_ctrl_key
+            ):
+                cached = copy.deepcopy(self._last_ctrl_result)
+                stale_now = (data_age_s > self.max_data_age_s) or (core_data_age_s > self.max_data_age_s) or bool(missing_crit)
+                cached["stale_warning"] = stale_now
+                cached["diagnostics"]["data_age_s"] = round(data_age_s, 2)
+                cached["diagnostics"]["core_data_age_s"] = round(core_data_age_s, 2)
+                cached["diagnostics"]["missing_critical_tags"] = missing_crit
+                cached["diagnostics"]["dedup_reused"] = True
+                return cached
+
+        # 2. 抗断偶阶梯炉 7 支高温热电偶聚合 -> 构造 exog_raw [240, 9]
         ladder_mat = np.stack([arrs[c] for c in LADDER_FIELDS], axis=-1)  # [240, 7]
         ladder_med, ladder_hot, healthy_cnt = aggregate_healthy_ladder_temps(ladder_mat)
         healthy_now = int(healthy_cnt[-1])
@@ -220,19 +320,7 @@ class V9ControlEngine:
             axis=-1,
         )  # [240, 9]
 
-        t_hist = arrs["decompose_temp"]
-        u_hist = arrs["feed_actual"]
-        sp_hist = arrs["decompose_temp_sp"]
-        cur_temp = float(t_hist[-1])
-        cur_sp = float(req.sp if req.sp is not None else latest.get("decompose_temp_sp", self.def_mpc.get("sp", 900.0)))
-        cur_mv = float(req.mv_current if req.mv_current is not None else latest["feed_actual"])
-
-        mv_low = float(req.mv_low if req.mv_low is not None else latest.get("mv_low", self.def_mpc.get("mv_low", 2.0)))
-        mv_high = float(req.mv_high if req.mv_high is not None else latest.get("mv_high", self.def_mpc.get("mv_high", 24.0)))
-        if mv_low > mv_high:
-            raise ValueError(f"非法尾煤限幅: mv_low({mv_low}) > mv_high({mv_high})")
-
-        # 2. V9 因果特征构造与单步推理
+        # 3. V9 因果特征构造与单步推理（严格锁定 feed_actual 坐标系，零坐标系偏差）
         t_inf0 = time.perf_counter()
         th = build_temp_features_v8(t_hist, sp_hist, self.fcfg)
         uh = build_coal_features(u_hist, self.fcfg)
@@ -242,8 +330,8 @@ class V9ControlEngine:
         out = self.model(
             torch.from_numpy(th).unsqueeze(0).to(self.device),
             torch.from_numpy(uh).unsqueeze(0).to(self.device),
-            torch.tensor([cur_mv], dtype=torch.float32, device=self.device),
-            torch.full((1, self.fcfg.horizon_steps), cur_mv, dtype=torch.float32, device=self.device),
+            torch.tensor([cur_coal_v9], dtype=torch.float32, device=self.device),
+            torch.full((1, self.fcfg.horizon_steps), cur_coal_v9, dtype=torch.float32, device=self.device),
             torch.tensor([c_mean], dtype=torch.float32, device=self.device),
             torch.tensor([c_std], dtype=torch.float32, device=self.device),
             exog_hist=torch.from_numpy(ex_h).unsqueeze(0).to(self.device),
@@ -261,15 +349,43 @@ class V9ControlEngine:
         lo_sp = out["lower_spread_c"][0].cpu().numpy().astype(np.float64)         # [60]
         hi_sp = out["upper_spread_c"][0].cpu().numpy().astype(np.float64)         # [60]
 
-        # 3. 实时应用本次配置项执行多情景鲁棒 MPC 求解（线程安全）
-        mpc_cfg = self._build_mpc_config(req)
-        if mpc_cfg.temp_low_c >= mpc_cfg.temp_high_c:
-            raise ValueError(f"非法温度安全边际: temp_low({mpc_cfg.temp_low_c}) >= temp_high({mpc_cfg.temp_high_c})")
+        # 5s 执行器在途瞬态增量补偿：
+        # 公式: Δu_pending = clip((u_cmd - u_act) - median_10m(u_set - u_act), -1.0, +1.0)
+        # 扣除长期静态偏置 b_u 后，仅将尚未到位炉内的瞬态指令爬坡叠加进自由预测，防 5s 滞后过冲
+        if self.enable_actuator_pending_comp:
+            du_pending = float(np.clip((cur_mv - cur_coal_v9) - steady_bias, -1.0, 1.0))
+        else:
+            du_pending = 0.0
+        if abs(du_pending) > 1e-6:
+            pending_delta_t = sr_full * du_pending
+            free_sc = free_sc + pending_delta_t[None, :]
+            free_mean = free_mean + pending_delta_t
 
+        # 4. 实时应用本次配置项执行多情景鲁棒 MPC 求解（线程安全 + 防重入时间步控制）
+        dedup_reused = False
         with self._ctrl_lock:
+            solve_mono = time.monotonic()
+            elapsed_s: float | None = None
+            should_update_state = not preview_only
+            if should_update_state and self._last_ctrl_mono is not None:
+                raw_elapsed = solve_mono - self._last_ctrl_mono
+                if not req.reset_state and raw_elapsed < self.min_control_interval_s:
+                    # 同拍内参数变化重算：实时返回新参数解，但绝不额外推进 IMC 时间轴
+                    should_update_state = False
+                    dedup_reused = True
+                else:
+                    elapsed_s = raw_elapsed
+
             self.controller.cfg = mpc_cfg
-            if req.reset_state:
+            auto_gap_reset = (
+                should_update_state
+                and elapsed_s is not None
+                and elapsed_s > max(30.0, 6.0 * self.control_step_s)
+            )
+            if should_update_state and (req.reset_state or auto_gap_reset):
                 self.controller.reset(prev_du=0.0)
+                elapsed_s = None
+
             u_target, info = self.controller.compute_action(
                 cur_temp_c=cur_temp,
                 cur_coal_tph=cur_mv,
@@ -279,11 +395,26 @@ class V9ControlEngine:
                 scenario_probs=probs,
                 u_min_tph=mv_low,
                 u_max_tph=mv_high,
+                elapsed_s=elapsed_s,
+                update_state=should_update_state,
             )
 
         dmv = float(u_target - cur_mv)
-        # 叠加本拍首步动作后的预期 15min 温度轨迹（绝对温度 ℃）
-        temp_pred_abs = cur_temp + free_mean + sr_full * dmv
+        # 计算施加完整优化计划序列后的预期 15min 闭环温度轨迹（基于 15s 网格叠加，确保 0~900s 完整呈现）
+        du_plan_arr = np.asarray(info["du_plan"], dtype=np.float64)
+        # 将 5s 控制增量折算至 15s 网格做 60 步完整闭环推演（每 3 拍累加为 1 个 15s 等效阶跃）
+        stride_c = max(1, int(round(self.fcfg.dt_seconds / max(mpc_cfg.dt_s, 1e-3))))
+        n_15_ctrl = int(np.ceil(len(du_plan_arr) / stride_c))
+        du_15 = np.zeros(n_15_ctrl, dtype=np.float64)
+        for k15 in range(n_15_ctrl):
+            du_15[k15] = float(np.sum(du_plan_arr[k15 * stride_c : (k15 + 1) * stride_c]))
+        forced_plan_15 = np.zeros(self.fcfg.horizon_steps, dtype=np.float64)
+        for j, du_j in enumerate(du_15):
+            if j < self.fcfg.horizon_steps:
+                forced_plan_15[j:] += du_j * sr_full[: self.fcfg.horizon_steps - j]
+
+        temp_free_abs = cur_temp + free_mean
+        temp_pred_abs = temp_free_abs + forced_plan_15
         temp_q10_abs = temp_pred_abs - lo_sp
         temp_q90_abs = temp_pred_abs + hi_sp
 
@@ -291,17 +422,24 @@ class V9ControlEngine:
             {
                 "id": int(m),
                 "prob": round(float(probs[m]), 4),
-                "max_c": round(float(np.max(cur_temp + free_sc[m] + sr_full * dmv)), 2),
-                "min_c": round(float(np.min(cur_temp + free_sc[m] + sr_full * dmv)), 2),
+                "max_c": round(float(np.max(cur_temp + free_sc[m] + forced_plan_15)), 2),
+                "min_c": round(float(np.min(cur_temp + free_sc[m] + forced_plan_15)), 2),
             }
             for m in range(free_sc.shape[0])
         ]
 
+        stale_warning = (
+            (data_age_s > self.max_data_age_s)
+            or (core_data_age_s > self.max_data_age_s)
+            or bool(missing_crit)
+        )
         total_ms = (time.perf_counter() - t_start) * 1000.0
-        return {
+        wall_ts = time.time()
+
+        result = {
             "ok": True,
             "ready": True,
-            "stale_warning": data_age_s > self.max_data_age_s,
+            "stale_warning": stale_warning,
             "mv_current": round(cur_mv, 4),
             "mv_target": round(float(u_target), 4),
             "dmv": round(dmv, 4),
@@ -317,23 +455,137 @@ class V9ControlEngine:
             },
             "forecast": {
                 "horizon_seconds": [int((i + 1) * 15) for i in range(self.fcfg.horizon_steps)],
+                "temp_free_mean_c": [round(float(x), 2) for x in temp_free_abs],
                 "temp_pred_c": [round(float(x), 2) for x in temp_pred_abs],
                 "temp_q10_c": [round(float(x), 2) for x in temp_q10_abs],
                 "temp_q90_c": [round(float(x), 2) for x in temp_q90_abs],
+                "u_plan_seconds": [round(float(x), 1) for x in info["u_plan_seconds"]],
+                "u_plan_tph": [round(float(x), 4) for x in info["u_plan"]],
                 "scenarios_summary": scenarios_summary,
             },
             "diagnostics": {
                 "current_temp_c": round(cur_temp, 2),
                 "sp_c": round(cur_sp, 2),
+                "feed_actual_tph": round(cur_coal_v9, 4),
+                "feed_set_tph": round(feed_set_now, 4),
+                "steady_bias_tph": round(steady_bias, 4),
+                "du_pending_tph": round(du_pending, 4),
                 "max_free_risk_c": round(float(info["max_free_c"]), 2),
                 "min_free_risk_c": round(float(info["min_free_c"]), 2),
+                "imc_offset_c": info["imc_offset_c"],
+                "innov_rms_c": info["innov_rms_c"],
+                "alpha_eff": info["alpha_eff"],
                 "healthy_ladder_count": healthy_now,
                 "buffer_len": self.fcfg.history_steps,
                 "data_age_s": round(data_age_s, 2),
+                "core_data_age_s": round(core_data_age_s, 2),
+                "missing_critical_tags": missing_crit,
+                "dedup_reused": dedup_reused,
                 "infer_ms": round(infer_ms, 2),
                 "qp_ms": round(float(info["solve_ms"]), 2),
                 "total_ms": round(total_ms, 2),
             },
+        }
+
+        # 构造面向可视化看板的完整扩展快照（含 5 条自由剧本绝对温度曲线）
+        dash_decision = copy.deepcopy(result)
+        dash_decision["preview_only"] = preview_only
+        dash_decision["timestamp"] = datetime.fromtimestamp(wall_ts).strftime("%Y-%m-%d %H:%M:%S")
+        dash_decision["forecast"]["free_scenarios_c"] = [
+            [round(float(cur_temp + v), 2) for v in free_sc[m]] for m in range(free_sc.shape[0])
+        ]
+        dash_decision["forecast"]["scenario_probs"] = [round(float(p), 4) for p in probs]
+
+        if not preview_only:
+            with self._ctrl_lock:
+                if should_update_state:
+                    self._last_ctrl_mono = time.monotonic()
+                    self._last_ctrl_wall_ts = wall_ts
+                    self._last_ctrl_key = req_key
+                    self._last_ctrl_result = copy.deepcopy(result)
+                self._last_dashboard_decision = dash_decision
+                self._recent_decisions.append(
+                    {
+                        "time": datetime.fromtimestamp(wall_ts).strftime("%H:%M:%S"),
+                        "temp_c": round(cur_temp, 1),
+                        "sp_c": round(cur_sp, 1),
+                        "feed_set": round(feed_set_now, 2),
+                        "feed_actual": round(cur_coal_v9, 2),
+                        "mv_current": round(cur_mv, 3),
+                        "mv_target": round(float(u_target), 3),
+                        "dmv": round(dmv, 3),
+                        "mv_low": round(mv_low, 2),
+                        "mv_high": round(mv_high, 2),
+                        "min_free_c": round(float(info["min_free_c"]), 1),
+                        "max_free_c": round(float(info["max_free_c"]), 1),
+                        "alpha_eff": info["alpha_eff"],
+                        "dedup": dedup_reused,
+                        "total_ms": round(total_ms, 1),
+                    }
+                )
+            if self._trace_logger is not None:
+                trace_row = {
+                    "ts": datetime.fromtimestamp(wall_ts).isoformat(timespec="seconds"),
+                    "req_mv_cur": req.mv_current,
+                    "feed_set": round(feed_set_now, 4),
+                    "feed_act": round(cur_coal_v9, 4),
+                    "bias": round(steady_bias, 4),
+                    "du_pend": round(du_pending, 4),
+                    "T": round(cur_temp, 2),
+                    "SP": round(cur_sp, 2),
+                    "mv_lo": round(mv_low, 3),
+                    "mv_hi": round(mv_high, 3),
+                    "dmv_max": round(mpc_cfg.du_max, 3),
+                    "u_cur": round(cur_mv, 4),
+                    "u_tgt": round(float(u_target), 4),
+                    "dmv": round(dmv, 4),
+                    "free_min": round(float(info["min_free_c"]), 2),
+                    "free_max": round(float(info["max_free_c"]), 2),
+                    "imc_off": info["imc_offset_c"],
+                    "alpha": info["alpha_eff"],
+                    "dedup": dedup_reused,
+                    "stale": stale_warning,
+                    "miss": missing_crit,
+                    "ms": round(total_ms, 2),
+                }
+                self._trace_logger.info(json.dumps(trace_row, ensure_ascii=False))
+
+        return result if not preview_only else dash_decision
+
+    def get_dashboard_snapshot(self) -> dict[str, Any]:
+        """构造实时监控看板只读快照：包含 60min 输入曲线、未来 15min 预测与未来决策曲线。
+
+        严格只读：若最近 15s 内有真实 APC 调用则直接复用最新决策快照；否则以 preview_only=True
+        执行一次零副作用预览求解，绝不推进控制器内部 IMC 状态。
+        """
+        st = self.buffer.status()
+        history = self.buffer.get_recent_history_for_dashboard(max_points=360)
+
+        with self._ctrl_lock:
+            cached_dash = copy.deepcopy(self._last_dashboard_decision)
+            last_wall = self._last_ctrl_wall_ts
+            recent_list = list(self._recent_decisions)[::-1]
+
+        decision = cached_dash
+        if st["ready"] and (decision is None or (time.time() - last_wall) > 15.0):
+            try:
+                decision = self.predict_and_control(ControlRequest(), preview_only=True)
+            except Exception as exc:
+                logger.warning("看板只读预览推理异常: %s", exc)
+
+        return {
+            "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "health": {
+                "status": "ok",
+                "model_version": "V9_smooth_M2_Robust_IMC_V3_5s",
+                "control_step_s": self.control_step_s,
+                "device": str(self.device),
+                **{k: v for k, v in st.items() if k != "latest"},
+            },
+            "latest": st.get("latest"),
+            "history": history,
+            "decision": decision,
+            "recent_decisions": recent_list[:30],
         }
 
 
@@ -371,8 +623,11 @@ def create_app(
                 "buffer_len": st["buffer_len"],
                 "required_len": st["required_len"],
                 "data_age_s": st["data_age_s"],
+                "core_data_age_s": st["core_data_age_s"],
+                "missing_critical_tags": st["missing_critical_tags"],
                 "poll_ok_count": st["poll_ok_count"],
                 "poll_err_count": st["poll_err_count"],
+                "poll_partial_err_count": st["poll_partial_err_count"],
                 "last_error": st["last_error"],
             }
         )
@@ -380,6 +635,17 @@ def create_app(
     async def buffer_latest(_request: Request) -> JSONResponse:
         """查看后台队列最新一拍已清洗的实时测点值，方便现场联调核对点位。"""
         return JSONResponse(engine.buffer.status())
+
+    async def dashboard_page(_request: Request) -> HTMLResponse:
+        """返回零外部 CDN 依赖的实时输入/预测/决策可视化监控页面。"""
+        html_path = Path(__file__).resolve().parent / "dashboard.html"
+        if not html_path.exists():
+            return HTMLResponse("<h3>dashboard.html 未找到</h3>", status_code=404)
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+    async def dashboard_snapshot(_request: Request) -> JSONResponse:
+        """返回监控页面所需的只读历史输入、未来 15min 预测与未来决策计划快照。"""
+        return JSONResponse(engine.get_dashboard_snapshot())
 
     async def control(request: Request) -> JSONResponse:
         """执行一次预测 + 前瞻控制求解；请求体可为空或仅传需要覆盖的配置项。"""
@@ -411,8 +677,11 @@ def create_app(
 
     app = Starlette(
         routes=[
+            Route("/", dashboard_page, methods=["GET"]),
+            Route("/dashboard", dashboard_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
             Route("/v1/buffer/latest", buffer_latest, methods=["GET"]),
+            Route("/v1/dashboard/snapshot", dashboard_snapshot, methods=["GET"]),
             Route("/v1/control", control, methods=["POST"]),
         ],
         lifespan=lifespan,

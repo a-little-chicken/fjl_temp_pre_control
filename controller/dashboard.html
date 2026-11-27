@@ -1,0 +1,805 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>分解炉尾煤 V9 预测控制实时监控看板 (5s)</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --blue: #38bdf8;
+    --purple: #c084fc;
+    --cyan: #2dd4bf;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px 18px 28px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    margin-bottom: 12px;
+  }
+  .title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title-wrap h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.3px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--blue);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .badge.ok { background: rgba(34, 197, 94, 0.14); color: var(--green); border-color: rgba(34, 197, 94, 0.4); }
+  .badge.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.45); }
+  .badge.err { background: rgba(239, 68, 68, 0.16); color: var(--red); border-color: rgba(239, 68, 68, 0.45); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, select {
+    background: #0f172a;
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--blue); }
+  button.active { background: rgba(56, 189, 248, 0.2); border-color: var(--blue); color: #fff; }
+  .alert-bar {
+    display: none;
+    padding: 9px 14px;
+    margin-bottom: 12px;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    color: #fecaca;
+    font-weight: 500;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .kpi-card {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 9px;
+    padding: 10px 13px;
+  }
+  .kpi-label { color: var(--muted); font-size: 11.5px; margin-bottom: 5px; display: flex; justify-content: space-between; }
+  .kpi-val { font-size: 20px; font-weight: 700; line-height: 1.25; }
+  .kpi-sub { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+  .chart-panel {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 10px 14px 12px;
+    margin-bottom: 12px;
+  }
+  .chart-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .chart-title { font-weight: 600; font-size: 13.5px; color: #f8fafc; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); align-items: center; }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 16px; height: 3px; display: inline-block; border-radius: 2px; }
+  .swatch.dashed { background: transparent; border-top: 2px dashed; height: 0; }
+  .swatch.band { height: 10px; opacity: 0.45; }
+  .canvas-wrap { position: relative; width: 100%; }
+  canvas { width: 100%; display: block; border-radius: 6px; background: #0b1220; }
+  .tooltip {
+    position: absolute;
+    pointer-events: none;
+    display: none;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: #f1f5f9;
+    white-space: nowrap;
+    z-index: 10;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+  }
+  .table-panel {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    overflow-x: auto;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 6px 8px; text-align: right; border-bottom: 1px solid #293548; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; background: rgba(15, 23, 42, 0.5); }
+  th:first-child, td:first-child { text-align: left; }
+  tr:hover td { background: rgba(56, 189, 248, 0.06); }
+  .pos { color: #fb923c; font-weight: 600; }
+  .neg { color: #38bdf8; font-weight: 600; }
+  .zero { color: var(--muted); }
+  .scen-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
+  .scen-pill { background: #0f172a; border: 1px solid #334155; border-radius: 5px; padding: 2px 7px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-wrap">
+      <h1>分解炉尾煤 V9 预测控制实时监控看板</h1>
+      <span id="statusBadge" class="badge"><span class="dot"></span><span>加载中...</span></span>
+      <span id="modeBadge" class="badge">5s 多速率</span>
+      <span id="clockText" style="color:var(--muted);font-size:12px;">--</span>
+    </div>
+    <div class="controls">
+      <label style="color:var(--muted);">历史窗口:</label>
+      <select id="histWindow">
+        <option value="20" selected>近 20 分钟 + 未来 15 分钟 (推荐看决策)</option>
+        <option value="60">完整 60 分钟 + 未来 15 分钟</option>
+        <option value="10">近 10 分钟 + 未来 15 分钟 (局部放大)</option>
+      </select>
+      <button id="toggleScenBtn" class="active">显示 K=5 剧本</button>
+      <button id="pauseBtn">暂停刷新 (5s)</button>
+      <button id="refreshBtn">立即刷新</button>
+    </div>
+  </div>
+
+  <div id="alertBar" class="alert-bar"></div>
+
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label"><span>分解炉出口温度 / SP</span><span id="kpiTempState">--</span></div>
+      <div class="kpi-val" id="kpiTemp">-- ℃</div>
+      <div class="kpi-sub" id="kpiTempSub">安全走廊: 880 ~ 930 ℃</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>本拍控制决策 (5s)</span><span id="kpiMvMode">--</span></div>
+      <div class="kpi-val" id="kpiMv">-- t/h</div>
+      <div class="kpi-sub" id="kpiMvSub">限幅: --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>双坐标系与在途补偿</span><span>feed_set / feed_actual</span></div>
+      <div class="kpi-val" id="kpiDual">--</div>
+      <div class="kpi-sub" id="kpiDualSub">静态偏置: -- | 瞬态在途: --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>未来 15m 自由风险 (假设不调煤)</span><span>K=5 情景包络</span></div>
+      <div class="kpi-val" id="kpiRisk">-- ℃</div>
+      <div class="kpi-sub" id="kpiRiskSub">闭环 5m / 15m 预期: --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>自适应 IMC 与阶梯炉健康</span><span>抗抖动 + 快响应</span></div>
+      <div class="kpi-val" id="kpiImc">--</div>
+      <div class="kpi-sub" id="kpiImcSub">健康热偶: -- 支</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>服务性能与采集健康</span><span id="kpiAge">--</span></div>
+      <div class="kpi-val" id="kpiLatency">-- ms</div>
+      <div class="kpi-sub" id="kpiHealthSub">队列: -- | 缺失点: 0</div>
+    </div>
+  </div>
+
+  <!-- 图 1: 分解炉温度输入 + 未来 15m 预测曲线 -->
+  <div class="chart-panel">
+    <div class="chart-header">
+      <div class="chart-title">① 分解炉出口温度：历史输入曲线 &rarr; 未来 15 分钟多情景自由预测 vs 决策后闭环预期 (℃)</div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch band" style="background:#22c55e;"></span>安全走廊 [880~930℃]</span>
+        <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史实测温度</span>
+        <span class="legend-item"><span class="swatch dashed" style="border-color:#94a3b8;"></span>设定值 SP</span>
+        <span class="legend-item"><span class="swatch dashed" style="border-color:#f59e0b;"></span>自由均值(不调煤)</span>
+        <span class="legend-item"><span class="swatch" style="background:#22c55e;height:3px;"></span>决策后闭环预测</span>
+        <span class="legend-item"><span class="swatch band" style="background:#2dd4bf;"></span>P10–P90 风险带</span>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="tempCanvas" height="270"></canvas>
+      <div id="tempTooltip" class="tooltip"></div>
+    </div>
+    <div id="scenBar" class="scen-bar"></div>
+  </div>
+
+  <!-- 图 2: 尾煤输入 + 未来决策曲线 -->
+  <div class="chart-panel">
+    <div class="chart-header">
+      <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来 90s 完整 MPC 优化决策曲线 (t/h)</div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史给定 feed_set</span>
+        <span class="legend-item"><span class="swatch dashed" style="border-color:#2dd4bf;"></span>历史反馈 feed_actual</span>
+        <span class="legend-item"><span class="swatch dashed" style="border-color:#ef4444;"></span>APC 上下限 [MVL/MVH]</span>
+        <span class="legend-item"><span class="swatch" style="background:#c084fc;height:3px;"></span>未来 18 步×5s 决策曲线</span>
+        <span class="legend-item"><span class="dot" style="background:#facc15;width:9px;height:9px;"></span>本拍下发目标 mv_target</span>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="coalCanvas" height="225"></canvas>
+      <div id="coalTooltip" class="tooltip"></div>
+    </div>
+  </div>
+
+  <!-- 图 3: 关键外生扰动输入曲线 -->
+  <div class="chart-panel">
+    <div class="chart-header">
+      <div class="chart-title">③ 关键外生工况输入：替代燃料 `alt_fuel` (左轴 t/h) / 入窑投料 `kiln_feed` &amp; 二次风温 `sat_temp` (右轴)</div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:#fb923c;"></span>替代燃料 alt_fuel (左轴 t/h)</span>
+        <span class="legend-item"><span class="swatch" style="background:#a78bfa;"></span>二次风温 sat_temp (右轴 ℃)</span>
+        <span class="legend-item"><span class="swatch dashed" style="border-color:#34d399;"></span>入窑投料 kiln_feed (右轴 t/h)</span>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="exogCanvas" height="175"></canvas>
+      <div id="exogTooltip" class="tooltip"></div>
+    </div>
+  </div>
+
+  <!-- 近期决策滚动记录表 -->
+  <div class="table-panel">
+    <div class="chart-header" style="margin-bottom:8px;">
+      <div class="chart-title">④ 近期 APC 控制决策记录（最新 30 拍，按时间倒序）</div>
+      <span style="color:var(--muted);font-size:11.5px;">本页面调用 `/v1/dashboard/snapshot` 严格只读，绝不干扰或推进线上控制状态</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>当前温度 (℃)</th>
+          <th>SP (℃)</th>
+          <th>feed_set</th>
+          <th>feed_act</th>
+          <th>决策起点</th>
+          <th>目标煤量</th>
+          <th>本拍 dmv</th>
+          <th>限幅 [L, H]</th>
+          <th>自由风险区间 (℃)</th>
+          <th>IMC α</th>
+          <th>去重</th>
+          <th>耗时 (ms)</th>
+        </tr>
+      </thead>
+      <tbody id="recentBody">
+        <tr><td colspan="13" style="text-align:center;color:var(--muted);">暂无 APC 控制调用记录（当前顶部曲线展示只读预览）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+<script>
+(() => {
+  let paused = false;
+  let showScenarios = true;
+  let lastData = null;
+  let timerId = null;
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(Number(v))) ? "--" : Number(v).toFixed(d);
+
+  $("pauseBtn").addEventListener("click", () => {
+    paused = !paused;
+    $("pauseBtn").textContent = paused ? "继续刷新 (已暂停)" : "暂停刷新 (5s)";
+    $("pauseBtn").classList.toggle("active", paused);
+  });
+  $("refreshBtn").addEventListener("click", () => fetchSnapshot());
+  $("histWindow").addEventListener("change", () => { if (lastData) renderAll(lastData); });
+  $("toggleScenBtn").addEventListener("click", () => {
+    showScenarios = !showScenarios;
+    $("toggleScenBtn").classList.toggle("active", showScenarios);
+    if (lastData) renderAll(lastData);
+  });
+  window.addEventListener("resize", () => { if (lastData) renderAll(lastData); });
+
+  function setupCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = parseInt(canvas.getAttribute("height"), 10) || 220;
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
+
+  function niceRange(vals, padRatio = 0.08, minSpan = 1.0) {
+    const valid = vals.filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (!valid.length) return [0, 1];
+    let mn = Math.min(...valid), mx = Math.max(...valid);
+    let span = mx - mn;
+    if (span < minSpan) {
+      const mid = 0.5 * (mn + mx);
+      mn = mid - 0.5 * minSpan;
+      mx = mid + 0.5 * minSpan;
+      span = minSpan;
+    }
+    return [mn - span * padRatio, mx + span * padRatio];
+  }
+
+  function drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMin, yMax, yUnit = "", rightRange = null) {
+    ctx.strokeStyle = "#1e293b";
+    ctx.lineWidth = 1;
+    ctx.font = "11px monospace";
+    // 横向网格与左 Y 轴
+    const nY = 5;
+    for (let i = 0; i <= nY; i++) {
+      const ratio = i / nY;
+      const y = pad.top + plotH * (1 - ratio);
+      const val = yMin + (yMax - yMin) * ratio;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.textAlign = "right";
+      ctx.fillText(val.toFixed(Math.abs(yMax - yMin) < 15 ? 1 : 0) + yUnit, pad.left - 6, y + 4);
+      if (rightRange) {
+        const rVal = rightRange[0] + (rightRange[1] - rightRange[0]) * ratio;
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#a78bfa";
+        ctx.fillText(rVal.toFixed(0), pad.left + plotW + 6, y + 4);
+      }
+    }
+    // 纵向网格与 X 轴（分钟）
+    const totalMin = (xMax - xMin) / 60;
+    const stepMin = totalMin <= 30 ? 5 : 10;
+    const firstTick = Math.ceil((xMin / 60) / stepMin) * stepMin;
+    for (let m = firstTick; m <= xMax / 60 + 0.01; m += stepMin) {
+      const x = pad.left + ((m * 60 - xMin) / (xMax - xMin)) * plotW;
+      ctx.strokeStyle = m === 0 ? "#facc15" : "#1e293b";
+      ctx.lineWidth = m === 0 ? 1.5 : 1;
+      ctx.setLineDash(m === 0 ? [5, 4] : []);
+      ctx.beginPath();
+      ctx.moveTo(x, pad.top);
+      ctx.lineTo(x, pad.top + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = m === 0 ? "#facc15" : "#94a3b8";
+      ctx.textAlign = "center";
+      const lbl = m === 0 ? "现在(t=0)" : (m > 0 ? `+${m}m` : `${m}m`);
+      ctx.fillText(lbl, x, pad.top + plotH + 16);
+    }
+  }
+
+  function drawLine(ctx, xs, ys, xMap, yMap, color, width = 1.8, dash = [], stepMode = false) {
+    if (!xs.length) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let started = false;
+    let prevY = null;
+    for (let i = 0; i < xs.length; i++) {
+      const xv = xs[i], yv = ys[i];
+      if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+      const px = xMap(xv), py = yMap(yv);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        if (stepMode && prevY !== null) ctx.lineTo(px, prevY);
+        ctx.lineTo(px, py);
+      }
+      prevY = py;
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function filterHistByWindow(hist, histMin) {
+    if (!hist || !hist.rel_seconds || !hist.rel_seconds.length) return { rel: [], ts: [], s: {} };
+    const cut = -histMin * 60;
+    const idxs = [];
+    for (let i = 0; i < hist.rel_seconds.length; i++) {
+      if (hist.rel_seconds[i] >= cut) idxs.push(i);
+    }
+    const s = {};
+    for (const k of Object.keys(hist.series || {})) {
+      s[k] = idxs.map((i) => hist.series[k][i]);
+    }
+    return {
+      rel: idxs.map((i) => hist.rel_seconds[i]),
+      ts: idxs.map((i) => hist.timestamps[i]),
+      s,
+    };
+  }
+
+  function renderTempChart(histF, dec, xMin, xMax) {
+    const canvas = $("tempCanvas");
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pad = { left: 56, right: 20, top: 14, bottom: 26 };
+    const plotW = w - pad.left - pad.right;
+    const plotH = h - pad.top - pad.bottom;
+
+    const app = dec ? (dec.applied_config || {}) : {};
+    const tLow = app.temp_low ?? 880;
+    const tHigh = app.temp_high ?? 930;
+    const spNow = app.sp ?? (histF.s.decompose_temp_sp?.slice(-1)[0] ?? 900);
+    const fc = dec ? (dec.forecast || {}) : {};
+    const hSec = fc.horizon_seconds || [];
+    const curT = dec?.diagnostics?.current_temp_c ?? histF.s.decompose_temp?.slice(-1)[0];
+
+    const allY = [tLow - 10, tHigh + 10, ...(histF.s.decompose_temp || []), ...(fc.temp_pred_c || []), ...(fc.temp_free_mean_c || []), ...(fc.temp_q10_c || []), ...(fc.temp_q90_c || [])];
+    if (showScenarios && fc.free_scenarios_c) {
+      for (const sc of fc.free_scenarios_c) allY.push(...sc);
+    }
+    const [yMin, yMax] = niceRange(allY, 0.06, 60);
+    const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
+    const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
+
+    // 未来区背景微高亮
+    ctx.fillStyle = "rgba(56, 189, 248, 0.04)";
+    ctx.fillRect(xMap(0), pad.top, xMap(xMax) - xMap(0), plotH);
+
+    // 安全走廊阴影
+    const yHi = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tHigh)));
+    const yLo = Math.max(pad.top, Math.min(pad.top + plotH, yMap(tLow)));
+    ctx.fillStyle = "rgba(34, 197, 94, 0.11)";
+    ctx.fillRect(pad.left, yHi, plotW, Math.max(0, yLo - yHi));
+
+    drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMin, yMax, "");
+    drawLine(ctx, [xMin, xMax], [tHigh, tHigh], xMap, yMap, "rgba(239,68,68,0.55)", 1, [4, 4]);
+    drawLine(ctx, [xMin, xMax], [tLow, tLow], xMap, yMap, "rgba(56,189,248,0.55)", 1, [4, 4]);
+
+    // 历史曲线
+    drawLine(ctx, histF.rel, histF.s.decompose_temp_sp || [], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
+    drawLine(ctx, [0, xMax], [spNow, spNow], xMap, yMap, "#94a3b8", 1.2, [4, 3]);
+    drawLine(ctx, histF.rel, histF.s.decompose_temp || [], xMap, yMap, "#38bdf8", 2.2);
+
+    // 未来曲线 (锚定 t=0, curT)
+    if (hSec.length && Number.isFinite(curT)) {
+      const fx = [0, ...hSec];
+      // P10-P90 置信风险带
+      if (fc.temp_q10_c && fc.temp_q90_c) {
+        const q90 = [curT, ...fc.temp_q90_c];
+        const q10 = [curT, ...fc.temp_q10_c];
+        ctx.save();
+        ctx.fillStyle = "rgba(45, 212, 191, 0.18)";
+        ctx.beginPath();
+        for (let i = 0; i < fx.length; i++) {
+          const px = xMap(fx[i]), py = yMap(q90[i]);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        for (let i = fx.length - 1; i >= 0; i--) {
+          ctx.lineTo(xMap(fx[i]), yMap(q10[i]));
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+      // K=5 自由剧本虚线
+      const scenColors = ["#f472b6", "#fbbf24", "#a78bfa", "#60a5fa", "#fb7185"];
+      if (showScenarios && fc.free_scenarios_c) {
+        fc.free_scenarios_c.forEach((sc, idx) => {
+          drawLine(ctx, fx, [curT, ...sc], xMap, yMap, scenColors[idx % scenColors.length], 1.1, [3, 3]);
+        });
+      }
+      // 自由均值 (不调煤)
+      if (fc.temp_free_mean_c) {
+        drawLine(ctx, fx, [curT, ...fc.temp_free_mean_c], xMap, yMap, "#f59e0b", 2.0, [6, 4]);
+      }
+      // 施加决策后闭环预期
+      if (fc.temp_pred_c) {
+        drawLine(ctx, fx, [curT, ...fc.temp_pred_c], xMap, yMap, "#22c55e", 2.6);
+      }
+    }
+
+    // K=5 剧本概率标签条
+    const scenBar = $("scenBar");
+    if (fc.scenarios_summary && fc.scenarios_summary.length) {
+      const scenColors = ["#f472b6", "#fbbf24", "#a78bfa", "#60a5fa", "#fb7185"];
+      scenBar.innerHTML = fc.scenarios_summary.map((s, idx) =>
+        `<span class="scen-pill"><span style="color:${scenColors[idx%5]};font-weight:700;">● S${s.id}</span> 概率 ${(s.prob*100).toFixed(1)}% | 区间 ${s.min_c}~${s.max_c}℃</span>`
+      ).join("");
+    } else {
+      scenBar.innerHTML = "";
+    }
+
+    bindHover(canvas, $("tempTooltip"), pad, plotW, xMin, xMax, (sec) => {
+      if (sec <= 0 && histF.rel.length) {
+        const i = nearestIdx(histF.rel, sec);
+        return `<div><b>历史 ${histF.ts[i]} (${(histF.rel[i]/60).toFixed(1)}m)</b></div>`
+          + `<div>实测温度: <b>${fmt(histF.s.decompose_temp[i], 1)} ℃</b></div>`
+          + `<div>设定值 SP: ${fmt(histF.s.decompose_temp_sp[i], 1)} ℃</div>`;
+      } else if (hSec.length) {
+        const i = nearestIdx(hSec, sec);
+        return `<div><b>未来 +${(hSec[i]/60).toFixed(2)}m (${hSec[i]}s)</b></div>`
+          + `<div>决策后闭环预测: <b style="color:#22c55e">${fmt(fc.temp_pred_c?.[i], 1)} ℃</b></div>`
+          + `<div>自由预测(不调煤): <b style="color:#f59e0b">${fmt(fc.temp_free_mean_c?.[i], 1)} ℃</b></div>`
+          + `<div>P10 ~ P90 带: ${fmt(fc.temp_q10_c?.[i], 1)} ~ ${fmt(fc.temp_q90_c?.[i], 1)} ℃</div>`;
+      }
+      return null;
+    });
+  }
+
+  function renderCoalChart(histF, dec, xMin, xMax) {
+    const canvas = $("coalCanvas");
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pad = { left: 56, right: 20, top: 14, bottom: 26 };
+    const plotW = w - pad.left - pad.right;
+    const plotH = h - pad.top - pad.bottom;
+
+    const app = dec ? (dec.applied_config || {}) : {};
+    const mvLo = app.mv_low ?? histF.s.mv_low?.slice(-1)[0] ?? 2;
+    const mvHi = app.mv_high ?? histF.s.mv_high?.slice(-1)[0] ?? 24;
+    const fc = dec ? (dec.forecast || {}) : {};
+    const uSec = fc.u_plan_seconds || [];
+    const uPlan = fc.u_plan_tph || [];
+    const curMv = dec?.mv_current ?? histF.s.feed_set?.slice(-1)[0];
+
+    const allY = [mvLo, mvHi, ...(histF.s.feed_set || []), ...(histF.s.feed_actual || []), ...uPlan];
+    const [yMin, yMax] = niceRange(allY, 0.12, 2.0);
+    const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
+    const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
+
+    // 未来区 & 90s 控制时域高亮
+    ctx.fillStyle = "rgba(192, 132, 252, 0.05)";
+    ctx.fillRect(xMap(0), pad.top, xMap(Math.min(xMax, 90)) - xMap(0), plotH);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.03)";
+    ctx.fillRect(xMap(Math.min(xMax, 90)), pad.top, xMap(xMax) - xMap(Math.min(xMax, 90)), plotH);
+
+    drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMin, yMax, "");
+    // 历史动态限幅 & 未来当前限幅
+    drawLine(ctx, histF.rel, histF.s.mv_high || [], xMap, yMap, "rgba(239,68,68,0.65)", 1.1, [4, 4], true);
+    drawLine(ctx, histF.rel, histF.s.mv_low || [], xMap, yMap, "rgba(239,68,68,0.65)", 1.1, [4, 4], true);
+    drawLine(ctx, [0, xMax], [mvHi, mvHi], xMap, yMap, "rgba(239,68,68,0.75)", 1.2, [4, 4]);
+    drawLine(ctx, [0, xMax], [mvLo, mvLo], xMap, yMap, "rgba(239,68,68,0.75)", 1.2, [4, 4]);
+
+    // 历史煤量曲线
+    drawLine(ctx, histF.rel, histF.s.feed_actual || [], xMap, yMap, "#2dd4bf", 1.5, [4, 3]);
+    drawLine(ctx, histF.rel, histF.s.feed_set || [], xMap, yMap, "#38bdf8", 2.2);
+
+    // 未来完整决策曲线 (0 -> 90s 18步×5s 阶梯计划 + 后续保持虚线)
+    if (uSec.length && uPlan.length && Number.isFinite(curMv)) {
+      const px = [0, ...uSec];
+      const py = [curMv, ...uPlan];
+      drawLine(ctx, px, py, xMap, yMap, "#c084fc", 2.6, [], true);
+      // 延伸至 +15m 保持段
+      const lastU = uPlan[uPlan.length - 1];
+      drawLine(ctx, [uSec[uSec.length - 1], xMax], [lastU, lastU], xMap, yMap, "rgba(192,132,252,0.55)", 1.5, [5, 4]);
+
+      // 高亮标出本拍实际下发的第 1 步目标 mv_target
+      const tx = xMap(uSec[0]), ty = yMap(dec.mv_target);
+      ctx.save();
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = "#facc15";
+      ctx.font = "bold 11.5px monospace";
+      ctx.textAlign = "left";
+      const dmvStr = (dec.dmv >= 0 ? "+" : "") + fmt(dec.dmv, 3);
+      ctx.fillText(`本拍目标 ${fmt(dec.mv_target, 2)} (${dmvStr})`, tx + 8, Math.max(pad.top + 14, ty - 6));
+      ctx.restore();
+    }
+
+    bindHover(canvas, $("coalTooltip"), pad, plotW, xMin, xMax, (sec) => {
+      if (sec <= 0 && histF.rel.length) {
+        const i = nearestIdx(histF.rel, sec);
+        return `<div><b>历史 ${histF.ts[i]} (${(histF.rel[i]/60).toFixed(1)}m)</b></div>`
+          + `<div>给定 feed_set: <b style="color:#38bdf8">${fmt(histF.s.feed_set[i], 3)} t/h</b></div>`
+          + `<div>实际 feed_actual: <b style="color:#2dd4bf">${fmt(histF.s.feed_actual[i], 3)} t/h</b></div>`
+          + `<div>APC 限幅: [${fmt(histF.s.mv_low[i], 1)}, ${fmt(histF.s.mv_high[i], 1)}]</div>`;
+      } else if (uSec.length) {
+        const i = nearestIdx(uSec, sec);
+        const isHold = sec > uSec[uSec.length - 1];
+        return `<div><b>${isHold ? "控制时域外保持段" : `未来决策步 +${uSec[i]}s`}</b></div>`
+          + `<div>计划煤量: <b style="color:#c084fc">${fmt(uPlan[i], 3)} t/h</b></div>`
+          + `<div>本拍下发目标: <b style="color:#facc15">${fmt(dec.mv_target, 3)} t/h</b> (dmv=${fmt(dec.dmv, 3)})</div>`
+          + `<div>生效限幅: [${fmt(mvLo, 1)}, ${fmt(mvHi, 1)}]</div>`;
+      }
+      return null;
+    });
+  }
+
+  function renderExogChart(histF, xMin, xMax) {
+    const canvas = $("exogCanvas");
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pad = { left: 56, right: 48, top: 14, bottom: 26 };
+    const plotW = w - pad.left - pad.right;
+    const plotH = h - pad.top - pad.bottom;
+
+    const af = histF.s.alt_fuel || [];
+    const sat = histF.s.sat_temp || [];
+    const kf = histF.s.kiln_feed || [];
+    const [yMinL, yMaxL] = niceRange(af, 0.12, 4.0);
+    const [yMinR, yMaxR] = niceRange([...sat, ...kf], 0.08, 100.0);
+
+    const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
+    const yMapL = (y) => pad.top + (1 - (y - yMinL) / (yMaxL - yMinL)) * plotH;
+    const yMapR = (y) => pad.top + (1 - (y - yMinR) / (yMaxR - yMinR)) * plotH;
+
+    drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMinL, yMaxL, "", [yMinR, yMaxR]);
+    drawLine(ctx, histF.rel, af, xMap, yMapL, "#fb923c", 2.0);
+    drawLine(ctx, histF.rel, sat, xMap, yMapR, "#a78bfa", 1.7);
+    drawLine(ctx, histF.rel, kf, xMap, yMapR, "#34d399", 1.5, [5, 3]);
+
+    bindHover(canvas, $("exogTooltip"), pad, plotW, xMin, xMax, (sec) => {
+      if (sec <= 0 && histF.rel.length) {
+        const i = nearestIdx(histF.rel, sec);
+        return `<div><b>历史 ${histF.ts[i]}</b></div>`
+          + `<div>替代燃料 alt_fuel: <b style="color:#fb923c">${fmt(af[i], 2)} t/h</b></div>`
+          + `<div>二次风温 sat_temp: <b style="color:#a78bfa">${fmt(sat[i], 1)} ℃</b></div>`
+          + `<div>入窑投料 kiln_feed: <b style="color:#34d399">${fmt(kf[i], 1)} t/h</b></div>`;
+      }
+      return null;
+    });
+  }
+
+  function nearestIdx(arr, target) {
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < arr.length; i++) {
+      const d = Math.abs(arr[i] - target);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  function bindHover(canvas, tip, pad, plotW, xMin, xMax, htmlFn) {
+    canvas.onmousemove = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      if (mx < pad.left || mx > pad.left + plotW) { tip.style.display = "none"; return; }
+      const sec = xMin + ((mx - pad.left) / plotW) * (xMax - xMin);
+      const html = htmlFn(sec);
+      if (!html) { tip.style.display = "none"; return; }
+      tip.innerHTML = html;
+      tip.style.display = "block";
+      const left = (mx + 14 + tip.offsetWidth > rect.width) ? (mx - tip.offsetWidth - 14) : (mx + 14);
+      tip.style.left = Math.max(4, left) + "px";
+      tip.style.top = "10px";
+    };
+    canvas.onmouseleave = () => { tip.style.display = "none"; };
+  }
+
+  function renderAll(data) {
+    lastData = data;
+    const h = data.health || {};
+    const dec = data.decision || null;
+    const diag = dec?.diagnostics || {};
+    const app = dec?.applied_config || {};
+    const fc = dec?.forecast || {};
+    const miss = h.missing_critical_tags || [];
+
+    $("clockText").textContent = `更新时间: ${data.server_time || "--"}`;
+    const badge = $("statusBadge");
+    if (!h.ready) {
+      badge.className = "badge warn";
+      badge.innerHTML = `<span class="dot"></span><span>队列预热中 (${h.buffer_len}/${h.required_len})</span>`;
+    } else if (miss.length > 0 || dec?.stale_warning) {
+      badge.className = "badge err";
+      badge.innerHTML = `<span class="dot"></span><span>数据陈旧/测点缺失告警</span>`;
+    } else {
+      badge.className = "badge ok";
+      badge.innerHTML = `<span class="dot"></span><span>在线正常运行</span>`;
+    }
+
+    const alertBar = $("alertBar");
+    if (miss.length > 0) {
+      alertBar.style.display = "block";
+      alertBar.textContent = `⚠ 核心测点断更告警：${miss.join(", ")} 超过阈值未刷新，请立即检查 IIoT nodeCode 或现场通讯！`;
+    } else if (dec?.stale_warning) {
+      alertBar.style.display = "block";
+      alertBar.textContent = `⚠ 数据陈旧告警：core_data_age_s = ${h.core_data_age_s}s，APC 端应触发安全降级保护。`;
+    } else {
+      alertBar.style.display = "none";
+    }
+
+    // KPI 填充
+    const curT = diag.current_temp_c ?? data.latest?.decompose_temp;
+    const sp = diag.sp_c ?? data.latest?.decompose_temp_sp;
+    $("kpiTemp").textContent = `${fmt(curT, 1)} / ${fmt(sp, 1)} ℃`;
+    const tLow = app.temp_low ?? 880, tHigh = app.temp_high ?? 930;
+    if (curT < tLow) { $("kpiTempState").textContent = "欠温预警"; $("kpiTempState").style.color = "#38bdf8"; }
+    else if (curT > tHigh) { $("kpiTempState").textContent = "超温预警"; $("kpiTempState").style.color = "#ef4444"; }
+    else { $("kpiTempState").textContent = "走廊内"; $("kpiTempState").style.color = "#22c55e"; }
+    $("kpiTempSub").textContent = `安全走廊: ${fmt(tLow, 0)} ~ ${fmt(tHigh, 0)} ℃ | 偏差: ${fmt(curT - sp, 1)} ℃`;
+
+    if (dec && dec.ok) {
+      const dmvStr = (dec.dmv >= 0 ? "+" : "") + fmt(dec.dmv, 3);
+      $("kpiMv").innerHTML = `${fmt(dec.mv_current, 2)} &rarr; <span style="color:#facc15">${fmt(dec.mv_target, 2)}</span> <span style="font-size:14px;color:${dec.dmv>0?'#fb923c':dec.dmv<0?'#38bdf8':'#94a3b8'}">(${dmvStr})</span>`;
+      $("kpiMvMode").textContent = dec.preview_only ? "只读预览" : (diag.dedup_reused ? "同拍去重" : "APC 实控");
+      $("kpiMvSub").textContent = `限幅: [${fmt(app.mv_low, 1)}, ${fmt(app.mv_high, 1)}] t/h | |dmv|≤${fmt(app.dmv_max, 2)}`;
+
+      $("kpiDual").textContent = `${fmt(diag.feed_set_tph, 2)} / ${fmt(diag.feed_actual_tph, 2)} t/h`;
+      $("kpiDualSub").textContent = `10m偏置: ${fmt(diag.steady_bias_tph, 2)} | 瞬态在途: ${fmt(diag.du_pending_tph, 2)} t/h`;
+
+      $("kpiRisk").textContent = `${fmt(diag.min_free_risk_c, 1)} ~ ${fmt(diag.max_free_risk_c, 1)} ℃`;
+      const p5 = fc.temp_pred_c?.[19], p15 = fc.temp_pred_c?.[59];
+      $("kpiRiskSub").textContent = `决策后闭环 5m / 15m 预期: ${fmt(p5, 1)} / ${fmt(p15, 1)} ℃`;
+
+      $("kpiImc").textContent = `α=${fmt(diag.alpha_eff, 3)} | 偏=${fmt(diag.imc_offset_c, 1)}℃`;
+      $("kpiImcSub").textContent = `5m创新RMS: ${fmt(diag.innov_rms_c, 1)}℃ | 健康热偶: ${diag.healthy_ladder_count}/7 支`;
+
+      $("kpiLatency").textContent = `${fmt(diag.total_ms, 1)} ms`;
+      $("kpiAge").textContent = `数据新鲜度 ${fmt(h.data_age_s, 1)}s`;
+      $("kpiHealthSub").textContent = `推理 ${fmt(diag.infer_ms, 1)}ms + QP ${fmt(diag.qp_ms, 1)}ms | 缺失核心点: ${miss.length}`;
+    }
+
+    // 绘图
+    const histMin = parseInt($("histWindow").value, 10) || 20;
+    const xMin = -histMin * 60;
+    const xMax = 15 * 60;
+    const histF = filterHistByWindow(data.history, histMin);
+    renderTempChart(histF, dec, xMin, xMax);
+    renderCoalChart(histF, dec, xMin, xMax);
+    renderExogChart(histF, xMin, xMax);
+
+    // 近期控制表
+    const rows = data.recent_decisions || [];
+    const tbody = $("recentBody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="13" style="text-align:center;color:var(--muted);">暂无 APC 控制调用记录（当前顶部曲线展示只读预览）</td></tr>`;
+    } else {
+      tbody.innerHTML = rows.map((r) => {
+        const cls = r.dmv > 0.001 ? "pos" : (r.dmv < -0.001 ? "neg" : "zero");
+        const dStr = (r.dmv >= 0 ? "+" : "") + fmt(r.dmv, 3);
+        return `<tr>
+          <td>${r.time}</td>
+          <td>${fmt(r.temp_c, 1)}</td>
+          <td>${fmt(r.sp_c, 1)}</td>
+          <td>${fmt(r.feed_set, 2)}</td>
+          <td>${fmt(r.feed_actual, 2)}</td>
+          <td>${fmt(r.mv_current, 3)}</td>
+          <td><b>${fmt(r.mv_target, 3)}</b></td>
+          <td class="${cls}">${dStr}</td>
+          <td>[${fmt(r.mv_low, 1)}, ${fmt(r.mv_high, 1)}]</td>
+          <td>${fmt(r.min_free_c, 1)} ~ ${fmt(r.max_free_c, 1)}</td>
+          <td>${fmt(r.alpha_eff, 3)}</td>
+          <td>${r.dedup ? "是" : "否"}</td>
+          <td>${fmt(r.total_ms, 1)}</td>
+        </tr>`;
+      }).join("");
+    }
+  }
+
+  async function fetchSnapshot() {
+    try {
+      const resp = await fetch("/v1/dashboard/snapshot", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      renderAll(data);
+    } catch (err) {
+      $("statusBadge").className = "badge err";
+      $("statusBadge").innerHTML = `<span class="dot"></span><span>拉取失败: ${err.message}</span>`;
+    }
+  }
+
+  fetchSnapshot();
+  timerId = setInterval(() => { if (!paused) fetchSnapshot(); }, 5000);
+})();
+</script>
+</body>
+</html>
