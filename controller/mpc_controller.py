@@ -73,14 +73,16 @@ class MPCConfig:
     du_deadband: float = 0.03
     temp_low_c: float = 880.0
     temp_high_c: float = 930.0
-    w_track: float = 1.2
-    w_low: float = 12.0
+    w_track: float = 2.5
+    w_low: float = 14.0
     w_high: float = 8.0
     w_move: float = 220.0
-    w_accel: float = 35.0
-    risk_beta: float = 0.015
-    risk_weight: float = 0.35
-    horizon_decay: float = 0.025
+    w_accel: float = 12.0
+    over_huber_delta_c: float = 20.0    # 超温越界 Huber 线性化阈值 (℃)：防止 5% 极小概率 1000℃ 幻觉峰平方爆炸劫持主流控温
+    risk_beta: float = 0.002            # 温和 Entropic/CVaR 温度系数，防止退化为 100% 单情景赢者通吃
+    risk_weight: float = 0.15
+    mean_zone_weight: float = 1.5       # 期望闭环轨迹（绿线）走廊护栏权重：禁止为防小概率超温把主流绿线砸穿 880℃
+    horizon_decay: float = 0.06         # 聚焦 1~6min 高置信控温窗，降低 8~10min 远期发散剧本干扰
     pred_filter_alpha: float = 0.55
     pred_filter_alpha_max: float = 0.70
     imc_innov_low_c: float = 4.0
@@ -324,11 +326,19 @@ class V9ScenarioMPCController:
         l_track = inv_p * cfg.w_track * float(np.dot(q, err * err))
         g_t_track = (2.0 * inv_p * cfg.w_track) * (q * err)  # [P]
 
-        # 3. 非对称工艺安全走廊（<880℃ 欠温重罚，>930℃ 超温次之）
+        # 3. 非对称工艺安全走廊（<880℃ 欠温完整二次重罚防灭火；>930℃ 超温采用平滑 Huber 截断防极小概率 1000℃ 尖峰平方爆炸）
+        # 公式: φ_δ(e) = e^2 (e <= δ), 2δe - δ^2 (e > δ); φ_δ'(e) = 2*min(e, δ)  (C^1 光滑严格凸)
         over = np.maximum(0.0, t_hat - cfg.temp_high_c)
         under = np.maximum(0.0, cfg.temp_low_c - t_hat)
-        l_zone = inv_p * float(np.dot(q, cfg.w_high * (over * over) + cfg.w_low * (under * under)))
-        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over - cfg.w_low * under)  # [P]
+        d_hi = float(cfg.over_huber_delta_c)
+        if d_hi > 0.0:
+            over_cost = np.where(over <= d_hi, over * over, 2.0 * d_hi * over - d_hi * d_hi)
+            over_grad = np.minimum(over, d_hi)
+        else:
+            over_cost = over * over
+            over_grad = over
+        l_zone = inv_p * float(np.dot(q, cfg.w_high * over_cost + cfg.w_low * (under * under)))
+        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over_grad - cfg.w_low * under)  # [P]
 
         # 4. 煤量阻尼与二阶加速度平滑项（耦合上一拍 prev_du，防止相邻采样周期高频翻转）
         l_move = inv_m * w_move_eff * float(np.dot(du_seq, du_seq))
@@ -669,6 +679,18 @@ class V9ScenarioMPCController:
                     tot, c_grads = self._combine_scenarios_risk(probs_use, base_costs, zone_costs, base_grads, zone_grads)
                     total_obj += gw * tot
                     total_grad += gw * np.sum(c_grads, axis=0)
+                    # 期望闭环轨迹（绿线）安全走廊护栏：禁止为了对冲极小概率尾部超温，把主流预期绿线主动压出 [temp_low, temp_high]
+                    if cfg.mean_zone_weight > 0.0 and k_use > 1:
+                        t_mean_free = np.sum(probs_use[:, None] * t_free_use, axis=0)
+                        t_mean_hat = t_mean_free + dm @ x[:m_len]
+                        q_m = self._get_q_weights(len(t_mean_hat))
+                        inv_pm = 1.0 / float(len(t_mean_hat))
+                        m_over = np.maximum(0.0, t_mean_hat - cfg.temp_high_c)
+                        m_under = np.maximum(0.0, cfg.temp_low_c - t_mean_hat)
+                        l_mz = inv_pm * float(np.dot(q_m, cfg.w_high * (m_over * m_over) + cfg.w_low * (m_under * m_under)))
+                        g_mz = dm.T @ ((2.0 * inv_pm) * q_m * (cfg.w_high * m_over - cfg.w_low * m_under))
+                        total_obj += gw * float(cfg.mean_zone_weight) * l_mz
+                        total_grad += gw * float(cfg.mean_zone_weight) * g_mz
                 else:
                     du_shared = x[:shared_steps]
                     for m in range(k_use):

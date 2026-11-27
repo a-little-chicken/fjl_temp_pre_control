@@ -332,3 +332,25 @@ def test_5s_w_accel_r4_scaling_adaptive_imc_and_readonly_preview():
     assert info_preview["alpha_eff"] >= 0.69, f"大热浪突袭创新应抬升至 alpha_max, got {info_preview['alpha_eff']}"
     assert np.allclose(ctrl._prev_t_free_k, prev_free_snap)
     assert ctrl._prev_u_cmd == prev_u_snap and ctrl.prev_du == prev_du_snap
+
+
+def test_rare_extreme_spike_scenario_cannot_hijack_mainstream_control():
+    """验证 Huber 超温截断 + 温和 CVaR + 期望绿线护栏：极小概率 (17%) 冲顶 995℃ 剧本不得劫持 83% 平稳偏冷工况狂降煤量。"""
+    sr15 = _mock_step_response(60, dt=15.0)
+    sp15 = np.full(60, 892.0)
+    t = np.linspace(0.0, 1.0, 60)
+    probs = np.array([0.219, 0.051, 0.070, 0.611, 0.049])
+    free = np.vstack([
+        -35.0 * t,
+        115.0 * np.exp(-((t - 0.72) / 0.20) ** 2),
+        100.0 * np.exp(-((t - 0.52) / 0.18) ** 2),
+        -5.0 * t,
+        110.0 * np.exp(-((t - 0.92) / 0.18) ** 2),
+    ])
+
+    ctrl = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=0.30))
+    u1, info = ctrl.compute_action(882.0, 12.43, sp15, sr15, free, probs, 10.0, 13.0)
+    assert info["opt_ok"]
+    assert u1 >= 12.43, f"83% 偏冷工况下不得因 5% 远期冲顶幻觉峰反向减煤, got u1={u1:.4f}"
+    assert info["u_plan"][-1] >= 12.43, f"90s 计划终值不得反向砸煤, got end={info['u_plan'][-1]:.4f}"
+    assert info["t_closed_plan_p"][-1] >= 885.0, f"闭环预期绿线不应偏离 SP 砸穿欠温线, got {info['t_closed_plan_p'][-1]:.2f}℃"

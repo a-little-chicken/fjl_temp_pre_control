@@ -83,12 +83,16 @@ default_mpc:
   mv_low: 2.0
   mv_high: 24.0
   sp: 900.0
-  w_track: 1.2
-  w_low: 12.0   # 欠温防生料分解不足/灭火优先
+  w_track: 2.5
+  w_low: 14.0                  # 欠温防生料分解不足/灭火优先（完整二次重罚）
   w_high: 8.0
+  over_huber_delta_c: 20.0     # 超温 Huber 截断阈值：防止 5% 极小概率 1000℃ 远期尖峰平方爆炸劫持主流控温
   w_move: 220.0
-  w_accel: 35.0          # 修正 5s 加速度量纲 (r^4) 后标定推荐值，兼顾 5s 平滑与响应敏捷度
-  risk_weight: 0.35
+  w_accel: 12.0                # 5s 下乘 r^4=81 等效 972，兼顾 5s 平滑与拐点敏捷度（杜绝拐点反向惯性滑行）
+  risk_beta: 0.002             # 温和 CVaR 温度系数，防止退化为单剧本 100% 赢者通吃
+  risk_weight: 0.15
+  mean_zone_weight: 1.5        # 期望闭环绿线走廊护栏：禁止为防小概率超温将主流预期砸穿 880℃
+  horizon_decay: 0.06          # 聚焦 1~6min 高置信控温窗，降低 8~10min 远期发散剧本权重
   pred_filter_alpha: 0.55
   pred_filter_alpha_max: 0.70  # 自适应创新门限 IMC 上限：大热浪突袭时平滑抬升以防滞后
   imc_innov_low_c: 4.0         # 创新差 <= 4℃ 时保持强滤波抑制 5s 相移抖动
