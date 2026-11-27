@@ -448,3 +448,19 @@ def test_dual_sided_huber_truncation_and_smooth_cvar():
     assert info_rec["opt_ok"]
     assert abs(u_rec - 1.5) < 1e-6, f"限外初态仍需服从硬边界契约按 du_max 拉回, got u={u_rec:.4f}"
     assert info_rec["max_bound_viol"] < 1e-5
+
+    # 4. 验证双边优化窗 [N1=45s, N2=600s]：10~15m 远期纯尾巴尖峰不污染眼前决策，同时完整导出 15m 轨迹
+    q_win = build_horizon_weights(p_len=180, dt_s=5.0, pred_start_s=45.0, horizon_decay_per_ref_step=0.03, pred_end_s=600.0)
+    assert np.all(q_win[:9] == 0.0) and np.all(q_win[120:] == 0.0) and q_win[9] > 0.0 and q_win[119] > 0.0
+    free_late_only = np.zeros((5, 60))
+    free_late_only[:, 40:] = 90.0  # 仅 +10m~+15m 出现尖峰，前 10m 完全平稳
+    c_win = V9ScenarioMPCController(
+        MPCConfig(
+            mode="scenario", dt_s=5.0, pred_horizon=60, pred_start_s=45.0, pred_end_s=600.0,
+            move_block_seconds=(5.0, 15.0, 40.0, 60.0, 60.0), du_deadband=0.0,
+        )
+    )
+    u_win, info_win = c_win.compute_action(900.0, 10.0, np.full(60, 900.0), sr15, free_late_only, probs, 2.0, 24.0)
+    assert abs(u_win - 10.0) < 1e-6, f"超过 N2=10m 的远期尖峰不应触发眼前误动作, got du={u_win - 10.0:.4f}"
+    assert len(info_win["u_plan"]) == 36 and abs(info_win["u_plan_seconds"][-1] - 180.0) < 1e-6
+    assert len(info_win["t_closed_plan_p"]) == 180

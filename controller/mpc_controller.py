@@ -67,9 +67,10 @@ class MPCConfig:
     model_dt_s: float = 15.0
     pred_horizon: int = 60
     pred_start_s: float = 45.0
+    pred_end_s: float = 0.0  # 可选优化有效预测终点 N_2 (s)，如 600.0=10分钟（<=0 表示覆盖全 pred_horizon；超过 N_2 仅作看板展示不污染决策）
     ctrl_horizon: int = 3
     branch_step: int = 2
-    move_block_seconds: tuple[float, ...] = ()  # 可选多尺度控制块秒数（如 (5,10,30,75,120,150,150)=9min），空则均匀步长
+    move_block_seconds: tuple[float, ...] = ()  # 可选多尺度控制块秒数（如 (5,15,40,60,60)=3min），空则均匀步长
     du_max: float = 0.80
     du_deadband: float = 0.03
     temp_low_c: float = 880.0
@@ -137,20 +138,24 @@ def build_horizon_weights(
     pred_start_s: float,
     horizon_decay_per_ref_step: float,
     model_dt_s: float = 15.0,
+    pred_end_s: float = 0.0,
 ) -> np.ndarray:
-    """构造含 DMC 最小预测时域死区屏蔽 N_1 与连续时间温和衰减的视野权重 q [P]。
+    """构造含双边优化预测窗 [N_1, N_2] 与连续时间温和衰减的视野权重 q [P]。
 
     公式:
         t_i = (i + 1) · Δt_c
         λ_s = horizon_decay / model_dt_s                          # 连续时间衰减率 (s^-1)
-        q_raw[i] = 0                                              (t_i <= pred_start_s，不可控纯滞后死区)
-                 = exp(-λ_s · (t_i - pred_start_s))               (t_i >  pred_start_s，可控响应窗)
+        q_raw[i] = 0                                              (t_i <= pred_start_s 死区, 或 pred_end_s > 0 且 t_i > pred_end_s 远期观察区)
+                 = exp(-λ_s · (t_i - pred_start_s))               (pred_start_s < t_i <= pred_end_s 可控优化窗)
         q[i] = q_raw[i] / mean(q_raw)                             # 均值归一化为 1.0，保持损失绝对量级不变
     """
     t_sec = (np.arange(int(p_len), dtype=np.float64) + 1.0) * float(dt_s)
     lam_s = float(horizon_decay_per_ref_step) / max(float(model_dt_s), 1e-6)
     start_s = max(0.0, float(pred_start_s))
+    end_s = float(pred_end_s)
     active = t_sec > (start_s + 1e-6)
+    if end_s > start_s + 1e-6:
+        active = active & (t_sec <= end_s + 1e-6)
     if not np.any(active):
         return np.ones(int(p_len), dtype=np.float64)
     q_raw = np.where(active, np.exp(-lam_s * np.maximum(0.0, t_sec - start_s)), 0.0)
@@ -283,9 +288,16 @@ class V9ScenarioMPCController:
         self.reset()
 
     def _get_q_weights(self, p_len: int) -> np.ndarray:
-        """按当前配置动态获取并缓存视野权重（支持在线热更新 pred_start_s / dt_s）。"""
+        """按当前配置动态获取并缓存视野权重（支持在线热更新 pred_start_s / pred_end_s / dt_s）。"""
         cfg = self.cfg
-        key = (int(p_len), float(cfg.dt_s), float(cfg.pred_start_s), float(cfg.horizon_decay), float(cfg.model_dt_s))
+        key = (
+            int(p_len),
+            float(cfg.dt_s),
+            float(cfg.pred_start_s),
+            float(cfg.pred_end_s),
+            float(cfg.horizon_decay),
+            float(cfg.model_dt_s),
+        )
         if self._q_cache_key != key:
             self.q_weights = build_horizon_weights(
                 p_len=p_len,
@@ -293,6 +305,7 @@ class V9ScenarioMPCController:
                 pred_start_s=cfg.pred_start_s,
                 horizon_decay_per_ref_step=cfg.horizon_decay,
                 model_dt_s=cfg.model_dt_s,
+                pred_end_s=cfg.pred_end_s,
             )
             self._q_cache_key = key
         return self.q_weights
