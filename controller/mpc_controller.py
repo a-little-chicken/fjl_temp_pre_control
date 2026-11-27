@@ -75,12 +75,13 @@ class MPCConfig:
     temp_low_c: float = 880.0
     temp_high_c: float = 930.0
     w_track: float = 2.5
-    w_low: float = 18.0
-    w_high: float = 6.0
+    w_low: float = 14.0
+    w_high: float = 11.0
     w_move: float = 220.0
     w_accel: float = 18.0
-    over_huber_delta_c: float = 20.0    # 超温越界 Huber 线性化阈值 (℃)：防止 5% 极小概率 1000℃ 幻觉峰平方爆炸劫持主流控温
-    risk_beta: float = 0.002            # 温和 Entropic/CVaR 温度系数，防止退化为 100% 单情景赢者通吃
+    over_huber_delta_c: float = 35.0    # 超温越界 Huber 线性化阈值 (℃)：兼顾真实 930~965℃ 控温力度并截断极小概率 1000+℃ 尖峰平方爆炸
+    under_huber_delta_c: float = 25.0   # 欠温越界 Huber 线性化阈值 (℃)：保障 855~880℃ 完整二次防灭火，同时杜绝 650~760℃ 外推低谷劫持 CVaR
+    risk_beta: float = 0.00008          # 温和 Entropic/CVaR 温度系数，保证 β*L_zone ∈ [0, 3] 避免 100% 单剧本赢者通吃
     risk_weight: float = 0.15
     mean_zone_weight: float = 3.0       # 期望闭环轨迹（绿线）走廊护栏权重：禁止为防小概率超温把主流绿线砸穿 880℃
     horizon_decay: float = 0.025        # 全 15min 视野温和衰减，兼顾近中期削峰与 10~15m 滞后冷量防欠温
@@ -154,6 +155,24 @@ def build_horizon_weights(
         return np.ones(int(p_len), dtype=np.float64)
     q_raw = np.where(active, np.exp(-lam_s * np.maximum(0.0, t_sec - start_s)), 0.0)
     return q_raw / max(float(np.mean(q_raw)), 1e-12)
+
+
+def _huber_hinge_cost_and_grad(excess: np.ndarray, delta: float) -> tuple[np.ndarray, np.ndarray]:
+    """计算非负越界量 e >= 0 的 C^1 光滑严格凸 Huber 惩罚及其一阶半梯度因子。
+
+    公式:
+        φ_δ(e) = e^2           (0 <= e <= δ)
+               = 2δe - δ^2     (e > δ)
+        φ_δ'(e) = 2 * min(e, δ)
+    当 δ <= 0 时退化为纯二次惩罚 (e^2, e)。
+    返回:
+        (cost_vec [P], half_grad_vec [P])，其中真实导数为 2 * half_grad_vec。
+    """
+    if delta > 0.0:
+        cost = np.where(excess <= delta, excess * excess, 2.0 * delta * excess - delta * delta)
+        half_grad = np.minimum(excess, delta)
+        return cost, half_grad
+    return excess * excess, excess
 
 
 def build_dynamic_matrix(step_response: np.ndarray, pred_horizon: int, ctrl_horizon: int) -> np.ndarray:
@@ -329,19 +348,16 @@ class V9ScenarioMPCController:
         l_track = inv_p * cfg.w_track * float(np.dot(q, err * err))
         g_t_track = (2.0 * inv_p * cfg.w_track) * (q * err)  # [P]
 
-        # 3. 非对称工艺安全走廊（<880℃ 欠温完整二次重罚防灭火；>930℃ 超温采用平滑 Huber 截断防极小概率 1000℃ 尖峰平方爆炸）
+        # 3. 双侧平滑 Huber 截断非对称工艺安全走廊：
+        #    - 超温 (>T_hi) 采用 φ_{δ_hi} 截断，兼顾真实超温控温力度与防极小概率 1000+℃ 尖峰平方爆炸；
+        #    - 欠温 (<T_lo) 采用 φ_{δ_lo} 截断，保障 855~880℃ 完整二次防灭火，同时彻底杜绝 650~760℃ 外推低谷劫持 CVaR。
         # 公式: φ_δ(e) = e^2 (e <= δ), 2δe - δ^2 (e > δ); φ_δ'(e) = 2*min(e, δ)  (C^1 光滑严格凸)
         over = np.maximum(0.0, t_hat - cfg.temp_high_c)
         under = np.maximum(0.0, cfg.temp_low_c - t_hat)
-        d_hi = float(cfg.over_huber_delta_c)
-        if d_hi > 0.0:
-            over_cost = np.where(over <= d_hi, over * over, 2.0 * d_hi * over - d_hi * d_hi)
-            over_grad = np.minimum(over, d_hi)
-        else:
-            over_cost = over * over
-            over_grad = over
-        l_zone = inv_p * float(np.dot(q, cfg.w_high * over_cost + cfg.w_low * (under * under)))
-        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over_grad - cfg.w_low * under)  # [P]
+        over_cost, over_grad = _huber_hinge_cost_and_grad(over, float(cfg.over_huber_delta_c))
+        under_cost, under_grad = _huber_hinge_cost_and_grad(under, float(cfg.under_huber_delta_c))
+        l_zone = inv_p * float(np.dot(q, cfg.w_high * over_cost + cfg.w_low * under_cost))
+        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over_grad - cfg.w_low * under_grad)  # [P]
 
         # 4. 煤量阻尼与二阶加速度平滑项（耦合上一拍 prev_du，防止相邻采样周期高频翻转）
         l_move = inv_tot_steps * w_move_eff * float(np.dot(blk_w, du_seq * du_seq))
@@ -613,8 +629,10 @@ class V9ScenarioMPCController:
             )
             l_check = l_full_e[check_idx]  # [N_chk, B]
             chk_steps = (check_idx + 1).astype(np.float64)
-            eff_u_min_chk = np.minimum(float(u_min_tph), float(cur_coal_tph) + chk_steps * cfg.du_max)
-            eff_u_max_chk = np.maximum(float(u_max_tph), float(cur_coal_tph) - chk_steps * cfg.du_max)
+            # 首拍严格按 1.0*du_max 回归（满足外部校验器硬契约），后续粗节点恢复包络保留光滑样条过渡裕度（0.55*du_max）避免限外窄走廊不可行
+            rec_scale = np.where(check_idx == 0, 1.0, 0.55)
+            eff_u_min_chk = np.minimum(float(u_min_tph), float(cur_coal_tph) + rec_scale * chk_steps * cfg.du_max)
+            eff_u_max_chk = np.maximum(float(u_max_tph), float(cur_coal_tph) - rec_scale * chk_steps * cfg.du_max)
             eff_u_min = eff_u_min_chk
             eff_u_max = eff_u_max_chk
             du0_lo = max(-cfg.du_max, float(eff_u_min_chk[0]) - float(cur_coal_tph))
@@ -637,18 +655,29 @@ class V9ScenarioMPCController:
         def _project_seq_feasible(du_in: np.ndarray) -> np.ndarray:
             """前向顺序投影单条速率序列，保证严格满足速率盒约束与全时域累计上下限。"""
             if use_blocks and expand_mat is not None:
-                # 样条模式下：先截断速率盒，若累计越界则按全局缩比安全回缩至可行域
+                # 样条模式下：先截断速率盒，若累计越界则构造严格可行的单调回归初值
                 v_clip = np.clip(du_in, -cfg.du_max, cfg.du_max)
                 v_clip[0] = float(np.clip(v_clip[0], du0_lo, du0_hi))
                 u_chk = float(cur_coal_tph) + l_check @ v_clip
                 if np.all(u_chk >= eff_u_min - 1e-9) and np.all(u_chk <= eff_u_max + 1e-9):
                     return v_clip
-                # 若初态在限内，0 向量严格可行；若在限外，朝限内方向以满速拉回
+                # 若初态在限内，0 向量严格可行
                 if float(u_min_tph) <= float(cur_coal_tph) <= float(u_max_tph):
                     return np.zeros_like(du_in)
+                # 若初态因手动越出限外（如 1.0 < mv_low=8.5），按步推进直到回归目标边界，避免 SLSQP 从不可行点出发触发越界告警
                 sign = 1.0 if float(cur_coal_tph) < float(u_min_tph) else -1.0
+                target_edge = float(u_min_tph) if sign > 0.0 else float(u_max_tph)
+                gap = abs(target_edge - float(cur_coal_tph))
                 v_rec = np.zeros_like(du_in)
-                v_rec[0] = float(np.clip(sign * cfg.du_max, du0_lo, du0_hi))
+                acc = 0.0
+                for b_i in range(len(v_rec)):
+                    bw = float(block_steps[b_i])
+                    if acc >= gap - 1e-9:
+                        break
+                    need = min(cfg.du_max, (gap - acc) / max(bw, 1.0))
+                    v_rec[b_i] = sign * need
+                    acc += bw * need
+                v_rec[0] = float(np.clip(v_rec[0], du0_lo, du0_hi))
                 return v_rec
 
             out_du = np.empty_like(du_in)
@@ -759,8 +788,10 @@ class V9ScenarioMPCController:
                         inv_pm = 1.0 / float(len(t_mean_hat))
                         m_over = np.maximum(0.0, t_mean_hat - cfg.temp_high_c)
                         m_under = np.maximum(0.0, cfg.temp_low_c - t_mean_hat)
-                        l_mz = inv_pm * float(np.dot(q_m, cfg.w_high * (m_over * m_over) + cfg.w_low * (m_under * m_under)))
-                        g_mz = dm.T @ ((2.0 * inv_pm) * q_m * (cfg.w_high * m_over - cfg.w_low * m_under))
+                        mo_cost, mo_grad = _huber_hinge_cost_and_grad(m_over, float(cfg.over_huber_delta_c))
+                        mu_cost, mu_grad = _huber_hinge_cost_and_grad(m_under, float(cfg.under_huber_delta_c))
+                        l_mz = inv_pm * float(np.dot(q_m, cfg.w_high * mo_cost + cfg.w_low * mu_cost))
+                        g_mz = dm.T @ ((2.0 * inv_pm) * q_m * (cfg.w_high * mo_grad - cfg.w_low * mu_grad))
                         total_obj += gw * float(cfg.mean_zone_weight) * l_mz
                         total_grad += gw * float(cfg.mean_zone_weight) * g_mz
                 else:

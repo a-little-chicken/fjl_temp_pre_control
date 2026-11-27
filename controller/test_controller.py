@@ -384,3 +384,67 @@ def test_move_blocking_9min_hard_bounds_and_full_cycle_plan():
     assert np.max(np.abs(du_plan)) <= 0.30 + 1e-6
     assert min(info["t_closed_plan_p"]) >= 880.0 and max(info["t_closed_plan_p"]) <= 910.0
     assert info["solve_ms"] < 40.0
+
+
+def test_dual_sided_huber_truncation_and_smooth_cvar():
+    """验证双侧 Huber 截断解析梯度精度、消除极端低温剧本 CVaR 100% 劫持及手动超界平滑恢复。"""
+    sr15 = _mock_step_response(60, dt=15.0)
+    sp15 = np.full(60, 892.0)
+    t = np.linspace(0.0, 1.0, 60)
+    blocks = (5.0, 10.0, 30.0, 75.0, 120.0, 150.0, 150.0)
+
+    # 1. 解析梯度与数值中心差分在双侧 Huber 截断外 (over>35℃, under>25℃) 严格一致
+    cfg_g = MPCConfig(
+        mode="scenario", pred_horizon=30, ctrl_horizon=5,
+        over_huber_delta_c=35.0, under_huber_delta_c=25.0, w_low=14.0, w_high=11.0,
+    )
+    ctrl_g = V9ScenarioMPCController(cfg_g)
+    dyn_g = build_dynamic_matrix(sr15, 30, 5)
+    t_free_g = np.concatenate([np.full(15, 810.0), np.full(15, 995.0)])  # 欠温 70℃(>25) + 超温 65℃(>35)
+    x_g = np.array([0.1, -0.2, 0.15, -0.1, 0.05], dtype=np.float64)
+    _, _, _, zg = ctrl_g._scenario_cost_and_grad(x_g, t_free_g, np.full(30, 892.0), dyn_g, 10.0, 2.0, 24.0, 0.0)
+    eps = 1e-6
+    num_zg = np.zeros_like(x_g)
+    for j in range(len(x_g)):
+        xp, xm = x_g.copy(), x_g.copy()
+        xp[j] += eps
+        xm[j] -= eps
+        _, zp, _, _ = ctrl_g._scenario_cost_and_grad(xp, t_free_g, np.full(30, 892.0), dyn_g, 10.0, 2.0, 24.0, 0.0)
+        _, zm, _, _ = ctrl_g._scenario_cost_and_grad(xm, t_free_g, np.full(30, 892.0), dyn_g, 10.0, 2.0, 24.0, 0.0)
+        num_zg[j] = (zp - zm) / (2.0 * eps)
+    assert np.max(np.abs(zg - num_zg)) < 1e-4
+
+    # 2. 对比截断前 (under_huber=0, w_low=18, w_high=6, risk_beta=0.002) vs 截断后 (双侧 Huber + 温和 CVaR)：
+    #    当实测高温 (978℃) 且含跌至 750℃ 的极端低谷剧本时，截断后不再被无界二次项与 100% CVaR 劫持狂加煤
+    probs = np.array([0.40, 0.10, 0.20, 0.20, 0.10], dtype=np.float64)
+    plunge = np.clip(t / 0.35, 0.0, 1.0)
+    free_mixed = np.vstack([
+        -228.0 * plunge,                     # 极端外推跌至 750℃
+        -75.0 * plunge,                      # 温和回落至 903℃
+        -155.0 * plunge,                     # 跌至 823℃
+        -165.0 * plunge,                     # 跌至 813℃
+        -55.0 * plunge,                      # 维持 923℃
+    ])
+    c_old = V9ScenarioMPCController(
+        MPCConfig(
+            mode="scenario", dt_s=5.0, pred_horizon=60, move_block_seconds=blocks, du_max=0.50,
+            w_low=18.0, w_high=6.0, over_huber_delta_c=20.0, under_huber_delta_c=0.0, risk_beta=0.002,
+        )
+    )
+    c_new = V9ScenarioMPCController(
+        MPCConfig(mode="scenario", dt_s=5.0, pred_horizon=60, move_block_seconds=blocks, du_max=0.50)
+    )
+    u_old, _ = c_old.compute_action(978.0, 9.60, sp15, sr15, free_mixed, probs, u_min_tph=9.5, u_max_tph=12.5)
+    u_new, info_new = c_new.compute_action(978.0, 9.60, sp15, sr15, free_mixed, probs, u_min_tph=9.5, u_max_tph=12.5)
+    assert info_new["opt_ok"]
+    assert (u_old - 9.60) > 0.20, f"对照组无欠温截断应被 750℃ 剧本劫持狂加煤, got du={u_old - 9.60:.4f}"
+    assert (u_new - 9.60) < (u_old - 9.60) - 0.15, f"双侧 Huber 截断应显著压制高温误加煤, old={u_old:.4f}, new={u_new:.4f}"
+
+    # 3. 手动超界初态 (1.0 < mv_low=8.5, 窄走廊 [8.5, 11.5]) 在 9m 样条模式下必须严格可行、零穿墙按 du_max 拉回
+    c_new.reset()
+    u_rec, info_rec = c_new.compute_action(
+        1022.0, 1.0, sp15, sr15, np.zeros((5, 60)), probs, u_min_tph=8.5, u_max_tph=11.5
+    )
+    assert info_rec["opt_ok"]
+    assert abs(u_rec - 1.5) < 1e-6, f"限外初态仍需服从硬边界契约按 du_max 拉回, got u={u_rec:.4f}"
+    assert info_rec["max_bound_viol"] < 1e-5
