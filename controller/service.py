@@ -657,11 +657,14 @@ def create_app(
         return JSONResponse(engine.buffer.status())
 
     async def dashboard_page(_request: Request) -> HTMLResponse:
-        """返回零外部 CDN 依赖的实时输入/预测/决策可视化监控页面。"""
+        """返回零外部 CDN 依赖的实时输入/预测/决策可视化监控页面（禁用浏览器缓存，热更新立即可见）。"""
         html_path = Path(__file__).resolve().parent / "dashboard.html"
         if not html_path.exists():
             return HTMLResponse("<h3>dashboard.html 未找到</h3>", status_code=404)
-        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            html_path.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     async def dashboard_snapshot(_request: Request) -> JSONResponse:
         """返回监控页面所需的只读历史输入、未来 15min 预测与未来决策计划快照。"""

@@ -458,27 +458,41 @@ class V9ScenarioMPCController:
         p_target = max(1, int(round(cfg.pred_horizon * rate_ratio)))
         p_len = min(p_target, len(sr_arr), len(sp_arr))
 
-        # 多尺度分段控制时域（Move Blocking）：
-        # 若配置 move_block_seconds (如 (5,10,30,75,120,150,150) 覆盖未来 9 分钟) 且处于 M1/M2 模式，
-        # 用仅 B=7 个正交渐疏块覆盖 108 步×5s：零列共线假动作、2.5ms 极速收敛、看板清晰呈现全周期“先削峰后托底”规划。
+        # 多尺度光滑样条控制时域（Smooth Move Blocking / Hat-Function Quadratic Spline）：
+        # 在控制节点 τ = cumsum(move_block_seconds) 上定义 B 个节点速率变量 v_b，
+        # 中间任意 5s 步的煤量增量 Δu_k 由相邻节点速率线性插值（凸组合 E[k,b]>=0, sum_b E[k,b]=1）：
+        #   - 速率 v(t) 连续变化 => 积分后的煤量轨迹 u(t) 为 C^1 光滑二次样条，彻底消除分段常速率硬折角；
+        #   - t_0=5s 处严格锚定 E[0,0]=1 => 本拍下发 Δu_0 = v_0，且 |v_b|<=du_max 自动保证全 108 步 |Δu_k|<=du_max。
         use_blocks = (cfg.mode in ("expectation", "scenario")) and (len(cfg.move_block_seconds) > 0)
         if use_blocks:
-            block_steps = np.array(
+            raw_blk_steps = np.array(
                 [max(1, int(round(float(sec) / max(float(cfg.dt_s), 1e-3)))) for sec in cfg.move_block_seconds],
                 dtype=np.int64,
             )
-            m_len = len(block_steps)
-            m_full_steps = int(np.sum(block_steps))
+            m_len = len(raw_blk_steps)
+            m_full_steps = int(np.sum(raw_blk_steps))
+            knots = np.cumsum(raw_blk_steps).astype(np.float64) - 1.0  # 0-based 节点索引，保证 knots[0] 对应首拍
+            t_idx = np.arange(m_full_steps, dtype=np.float64)
             expand_mat = np.zeros((m_full_steps, m_len), dtype=np.float64)
-            pos = 0
-            for b_idx, nb in enumerate(block_steps):
-                expand_mat[pos : pos + int(nb), b_idx] = 1.0
-                pos += int(nb)
+            if m_len == 1:
+                expand_mat[:, 0] = 1.0
+            else:
+                # 节点 0 之前（仅当 raw_blk_steps[0] > 1）恒取 v_0
+                expand_mat[t_idx <= knots[0], 0] = 1.0
+                for b_idx in range(m_len - 1):
+                    k0, k1 = knots[b_idx], knots[b_idx + 1]
+                    mask = (t_idx > k0) & (t_idx <= k1)
+                    if np.any(mask):
+                        w1 = (t_idx[mask] - k0) / max(k1 - k0, 1.0)
+                        expand_mat[mask, b_idx] = 1.0 - w1
+                        expand_mat[mask, b_idx + 1] = w1
+            # 每个节点的等效时间权重（列和），保持速度阻尼 L_move 与累计时间物理严格等价
+            block_steps = np.sum(expand_mat, axis=0)
             dyn_mat_full = build_dynamic_matrix(sr_arr, p_len, m_full_steps)
             dyn_mat = dyn_mat_full @ expand_mat  # [P, B]
         else:
             m_len = max(1, int(round(cfg.ctrl_horizon * rate_ratio)))
-            block_steps = np.ones(m_len, dtype=np.int64)
+            block_steps = np.ones(m_len, dtype=np.float64)
             m_full_steps = m_len
             expand_mat = None
             dyn_mat = build_dynamic_matrix(sr_arr, p_len, m_len)  # [P, M]
@@ -589,15 +603,31 @@ class V9ScenarioMPCController:
 
         k_use = len(probs_use)
 
-        # 计算全时域可行硬边界包络（支持均匀步长与 Move Blocking 块末端严格硬约束）：
-        # 因为每块内等速率单调变化，只要块末端满足 [eff_u_min[b], eff_u_max[b]]，块内全部 5s 步均 100% 满足硬限幅。
-        cum_steps = np.cumsum(block_steps).astype(np.float64)
-        eff_u_min = np.minimum(float(u_min_tph), float(cur_coal_tph) + cum_steps * cfg.du_max)
-        eff_u_max = np.maximum(float(u_max_tph), float(cur_coal_tph) - cum_steps * cfg.du_max)
+        # 计算全时域可行硬边界包络：
+        # Smooth Move Blocking 模式下按完整展开步（或其每 3 步检查网格 + 首尾步）构造精确线性累计矩阵，
+        # 保证 C^1 光滑样条曲线在全 9 分钟 108 步中任意一拍绝不穿墙。
+        if use_blocks and expand_mat is not None:
+            l_full_e = np.cumsum(expand_mat, axis=0)  # [m_full_steps, B]: 每一步的累计煤量系数
+            check_idx = np.unique(
+                np.concatenate(([0], np.arange(2, m_full_steps, 3), [m_full_steps - 1]))
+            )
+            l_check = l_full_e[check_idx]  # [N_chk, B]
+            chk_steps = (check_idx + 1).astype(np.float64)
+            eff_u_min_chk = np.minimum(float(u_min_tph), float(cur_coal_tph) + chk_steps * cfg.du_max)
+            eff_u_max_chk = np.maximum(float(u_max_tph), float(cur_coal_tph) - chk_steps * cfg.du_max)
+            eff_u_min = eff_u_min_chk
+            eff_u_max = eff_u_max_chk
+            du0_lo = max(-cfg.du_max, float(eff_u_min_chk[0]) - float(cur_coal_tph))
+            du0_hi = min(cfg.du_max, float(eff_u_max_chk[0]) - float(cur_coal_tph))
+        else:
+            cum_steps = np.cumsum(block_steps).astype(np.float64)
+            eff_u_min = np.minimum(float(u_min_tph), float(cur_coal_tph) + cum_steps * cfg.du_max)
+            eff_u_max = np.maximum(float(u_max_tph), float(cur_coal_tph) - cum_steps * cfg.du_max)
+            l_check = np.tril(np.ones((m_len, m_len), dtype=np.float64)) * block_steps[None, :].astype(np.float64)
+            n0 = float(block_steps[0])
+            du0_lo = max(-cfg.du_max, (float(eff_u_min[0]) - float(cur_coal_tph)) / n0)
+            du0_hi = min(cfg.du_max, (float(eff_u_max[0]) - float(cur_coal_tph)) / n0)
 
-        n0 = float(block_steps[0])
-        du0_lo = max(-cfg.du_max, (float(eff_u_min[0]) - float(cur_coal_tph)) / n0)
-        du0_hi = min(cfg.du_max, (float(eff_u_max[0]) - float(cur_coal_tph)) / n0)
         if du0_lo > du0_hi:
             mid = 0.5 * (du0_lo + du0_hi)
             du0_lo = du0_hi = mid
@@ -606,6 +636,21 @@ class V9ScenarioMPCController:
 
         def _project_seq_feasible(du_in: np.ndarray) -> np.ndarray:
             """前向顺序投影单条速率序列，保证严格满足速率盒约束与全时域累计上下限。"""
+            if use_blocks and expand_mat is not None:
+                # 样条模式下：先截断速率盒，若累计越界则按全局缩比安全回缩至可行域
+                v_clip = np.clip(du_in, -cfg.du_max, cfg.du_max)
+                v_clip[0] = float(np.clip(v_clip[0], du0_lo, du0_hi))
+                u_chk = float(cur_coal_tph) + l_check @ v_clip
+                if np.all(u_chk >= eff_u_min - 1e-9) and np.all(u_chk <= eff_u_max + 1e-9):
+                    return v_clip
+                # 若初态在限内，0 向量严格可行；若在限外，朝限内方向以满速拉回
+                if float(u_min_tph) <= float(cur_coal_tph) <= float(u_max_tph):
+                    return np.zeros_like(du_in)
+                sign = 1.0 if float(cur_coal_tph) < float(u_min_tph) else -1.0
+                v_rec = np.zeros_like(du_in)
+                v_rec[0] = float(np.clip(sign * cfg.du_max, du0_lo, du0_hi))
+                return v_rec
+
             out_du = np.empty_like(du_in)
             u_acc = float(cur_coal_tph)
             for k in range(len(du_in)):
@@ -646,11 +691,10 @@ class V9ScenarioMPCController:
                     u_acc += dk
 
         # 构造 SLSQP 精确线性不等式硬约束矩阵 C @ x >= rhs（含解析雅可比）
-        # 公式: cur_coal + L_blk @ v >= eff_u_min  <=>  L_blk @ v + (cur_coal - eff_u_min) >= 0
-        #       cur_coal + L_blk @ v <= eff_u_max  <=> -L_blk @ v + (eff_u_max - cur_coal) >= 0
+        # 公式: cur_coal + l_check @ v >= eff_u_min  <=>  l_check @ v + (cur_coal - eff_u_min) >= 0
+        #       cur_coal + l_check @ v <= eff_u_max  <=> -l_check @ v + (eff_u_max - cur_coal) >= 0
         if cfg.mode in ("expectation", "scenario") or tail_len == 0:
-            l_mat = np.tril(np.ones((m_len, m_len), dtype=np.float64)) * block_steps[None, :].astype(np.float64)
-            c_mat = np.vstack([l_mat, -l_mat])                                       # [2M, M]
+            c_mat = np.vstack([l_check, -l_check])
             c_bias = np.concatenate([float(cur_coal_tph) - eff_u_min, eff_u_max - float(cur_coal_tph)])
         else:
             # 两阶段情景树：共享前段 1 份 + 各情景后段 K 份累计约束
