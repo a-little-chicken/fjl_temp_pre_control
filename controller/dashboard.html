@@ -572,11 +572,12 @@
     const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
     const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
 
-    // 未来区 & 90s 控制时域高亮
-    ctx.fillStyle = "rgba(192, 132, 252, 0.05)";
-    ctx.fillRect(xMap(0), pad.top, xMap(Math.min(xMax, 90)) - xMap(0), plotH);
+    // 未来区 & 动态控制时域高亮（如 9 分钟 540s）
+    const ctrlEndS = uSec.length ? Math.min(xMax, uSec[uSec.length - 1]) : Math.min(xMax, 90);
+    ctx.fillStyle = "rgba(192, 132, 252, 0.06)";
+    ctx.fillRect(xMap(0), pad.top, xMap(ctrlEndS) - xMap(0), plotH);
     ctx.fillStyle = "rgba(56, 189, 248, 0.03)";
-    ctx.fillRect(xMap(Math.min(xMax, 90)), pad.top, xMap(xMax) - xMap(Math.min(xMax, 90)), plotH);
+    ctx.fillRect(xMap(ctrlEndS), pad.top, xMap(xMax) - xMap(ctrlEndS), plotH);
 
     drawGrid(ctx, pad, plotW, plotH, xMin, xMax, yMin, yMax, "");
     // 历史动态限幅 & 未来当前限幅
@@ -646,10 +647,11 @@
     const uPlan = dec?.forecast?.u_plan_tph || [];
     const curMv = dec?.mv_current;
     const planHorS = uSec.length ? Math.round(uSec[uSec.length - 1]) : 45;
+    const horLabel = planHorS >= 120 ? `${(planHorS / 60).toFixed(1).replace(/\.0$/, "")} 分钟` : `${planHorS}s`;
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "600 11.5px sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText(`未来 ${planHorS}s (${uSec.length} 步×5s) 决策曲线放大`, pad.left, 14);
+    ctx.fillText(`未来 ${horLabel} (${uSec.length} 步×5s) 决策计划放大`, pad.left, 14);
 
     if (!dec || !dec.forecast || !uPlan.length) {
       ctx.fillStyle = "#64748b";
@@ -665,7 +667,7 @@
     const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
     const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
 
-    // 网格与秒级 X 轴 (0, 15, 30, 45, 60, 75, 90s)
+    // 网格与自适应 X 轴（短时域按秒、长时域按分钟）
     ctx.strokeStyle = "#1e293b";
     ctx.lineWidth = 1;
     ctx.font = "11px monospace";
@@ -677,12 +679,14 @@
       ctx.fillStyle = "#94a3b8"; ctx.textAlign = "right";
       ctx.fillText(val.toFixed(1), pad.left - 5, y + 4);
     }
-    for (let s = 0; s <= xMax; s += 15) {
+    const xTickStep = xMax >= 360 ? 120 : (xMax >= 120 ? 60 : 15);
+    for (let s = 0; s <= xMax + 0.1; s += xTickStep) {
       const x = xMap(s);
       ctx.strokeStyle = s === 0 ? "#facc15" : "#1e293b";
       ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
       ctx.fillStyle = s === 0 ? "#facc15" : "#94a3b8"; ctx.textAlign = "center";
-      ctx.fillText(s === 0 ? "0s" : `+${s}s`, x, pad.top + plotH + 16);
+      const lbl = s === 0 ? "0" : (xTickStep >= 60 ? `+${Math.round(s / 60)}m` : `+${s}s`);
+      ctx.fillText(lbl, x, pad.top + plotH + 16);
     }
 
     drawLine(ctx, [xMin, xMax], [mvHi, mvHi], xMap, yMap, "rgba(239,68,68,0.75)", 1.2, [4, 4]);
@@ -690,22 +694,26 @@
 
     const px = [0, ...uSec];
     const py = [curMv, ...uPlan];
-    drawLine(ctx, px, py, xMap, yMap, "#c084fc", 2.4, [], true);
-    // 绘出每个 5s 决策节点圆点
+    drawLine(ctx, px, py, xMap, yMap, "#c084fc", 2.4, [], uSec.length <= 24);
+    // 绘出关键节点（点少时全画，长周期仅画首拍黄点与末尾/每分钟抽样点）
+    const dotStep = uSec.length <= 24 ? 1 : Math.max(1, Math.round(uSec.length / 9));
     for (let i = 0; i < uSec.length; i++) {
-      ctx.fillStyle = i === 0 ? "#facc15" : "#c084fc";
-      ctx.beginPath();
-      ctx.arc(xMap(uSec[i]), yMap(uPlan[i]), i === 0 ? 5.0 : 2.8, 0, Math.PI * 2);
-      ctx.fill();
+      if (i === 0 || i === uSec.length - 1 || i % dotStep === 0) {
+        ctx.fillStyle = i === 0 ? "#facc15" : "#c084fc";
+        ctx.beginPath();
+        ctx.arc(xMap(uSec[i]), yMap(uPlan[i]), i === 0 ? 5.0 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     bindHover(canvas, $("planZoomTooltip"), pad, plotW, xMin, xMax, (sec) => {
       const i = nearestIdx(uSec, sec);
       const prevU = i === 0 ? curMv : uPlan[i - 1];
       const stepDu = uPlan[i] - prevU;
-      return `<div><b>未来决策第 ${i + 1} 拍 (+${uSec[i]}s)</b></div>`
+      const tStr = uSec[i] >= 60 ? `+${(uSec[i]/60).toFixed(2)}m (${uSec[i]}s)` : `+${uSec[i]}s`;
+      return `<div><b>未来决策第 ${i + 1} 拍 (${tStr})</b></div>`
         + `<div>计划煤量: <b style="color:#c084fc">${fmt(uPlan[i], 3)} t/h</b></div>`
-        + `<div>本步增量: ${(stepDu >= 0 ? "+" : "") + fmt(stepDu, 3)} t/h</div>`
+        + `<div>本拍 5s 增量: ${(stepDu >= 0 ? "+" : "") + fmt(stepDu, 3)} t/h</div>`
         + `<div>相对起点累计: ${((uPlan[i] - curMv) >= 0 ? "+" : "") + fmt(uPlan[i] - curMv, 3)} t/h</div>`;
     });
   }

@@ -185,6 +185,7 @@ class V9ControlEngine:
             pred_horizon=int(d.get("pred_horizon", 60)),
             pred_start_s=float(req.pred_start_s if (req and req.pred_start_s is not None) else d.get("pred_start_s", 45.0)),
             ctrl_horizon=int(d.get("ctrl_horizon", 3)),
+            move_block_seconds=tuple(float(x) for x in d.get("move_block_seconds", [])),
             du_max=float(req.dmv_max if (req and req.dmv_max is not None) else d.get("dmv_max", 0.30)),
             du_deadband=float(req.dmv_deadband if (req and req.dmv_deadband is not None) else d.get("dmv_deadband", 0.01)),
             temp_low_c=float(req.temp_low if (req and req.temp_low is not None) else d.get("temp_low", 880.0)),

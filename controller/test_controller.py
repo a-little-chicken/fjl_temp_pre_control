@@ -354,3 +354,33 @@ def test_rare_extreme_spike_scenario_cannot_hijack_mainstream_control():
     assert u1 >= 12.43, f"83% 偏冷工况下不得因 5% 远期冲顶幻觉峰反向减煤, got u1={u1:.4f}"
     assert info["u_plan"][-1] >= 12.43, f"计划终值不得反向砸煤, got end={info['u_plan'][-1]:.4f}"
     assert min(info["t_closed_plan_p"]) >= 880.0, f"全 15m 闭环预期绿线不应砸穿 880℃ 欠温线, got min={min(info['t_closed_plan_p']):.2f}℃"
+
+
+def test_move_blocking_9min_hard_bounds_and_full_cycle_plan():
+    """验证多尺度 Move Blocking（7 块覆盖未来 9 分钟=108 步×5s）：全时域硬约束零穿墙且可完整规划周期波。"""
+    sr15 = _mock_step_response(60, dt=15.0)
+    sp15 = np.full(60, 892.0)
+    t = np.linspace(0.0, 1.0, 60)
+    probs = np.array([0.204, 0.060, 0.091, 0.601, 0.044])
+    free = np.vstack([
+        51.0 * np.exp(-((t - 0.38) / 0.22) ** 2) - 33.0 * np.maximum(0.0, (t - 0.55) / 0.45),
+        93.0 * np.exp(-((t - 0.72) / 0.20) ** 2),
+        94.0 * np.exp(-((t - 0.50) / 0.20) ** 2),
+        6.0 * np.sin(np.pi * t),
+        93.0 * np.exp(-((t - 0.95) / 0.20) ** 2),
+    ])
+    blocks = (5.0, 10.0, 30.0, 75.0, 120.0, 150.0, 150.0)
+    ctrl = V9ScenarioMPCController(
+        MPCConfig(mode="scenario", dt_s=5.0, pred_horizon=60, move_block_seconds=blocks, du_max=0.30, temp_low_c=880.0, temp_high_c=910.0)
+    )
+    u1, info = ctrl.compute_action(882.0, 12.40, sp15, sr15, free, probs, 10.0, 13.0)
+    u_plan = np.asarray(info["u_plan"], dtype=np.float64)
+    du_plan = np.asarray(info["du_plan"], dtype=np.float64)
+
+    assert info["opt_ok"]
+    assert len(u_plan) == 108 and abs(info["u_plan_seconds"][-1] - 540.0) < 1e-6
+    assert abs(u_plan[0] - u1) < 1e-9
+    assert np.min(u_plan) >= 10.0 - 1e-6 and np.max(u_plan) <= 13.0 + 1e-6
+    assert np.max(np.abs(du_plan)) <= 0.30 + 1e-6
+    assert min(info["t_closed_plan_p"]) >= 880.0 and max(info["t_closed_plan_p"]) <= 910.0
+    assert info["solve_ms"] < 40.0
