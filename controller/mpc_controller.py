@@ -65,24 +65,24 @@ class MPCConfig:
     mode: str = "scenario"
     dt_s: float = 15.0
     model_dt_s: float = 15.0
-    pred_horizon: int = 40
+    pred_horizon: int = 60
     pred_start_s: float = 45.0
-    ctrl_horizon: int = 6
-    branch_step: int = 3
+    ctrl_horizon: int = 3
+    branch_step: int = 2
     du_max: float = 0.80
     du_deadband: float = 0.03
     temp_low_c: float = 880.0
     temp_high_c: float = 930.0
     w_track: float = 2.5
-    w_low: float = 14.0
-    w_high: float = 8.0
+    w_low: float = 18.0
+    w_high: float = 6.0
     w_move: float = 220.0
-    w_accel: float = 12.0
+    w_accel: float = 18.0
     over_huber_delta_c: float = 20.0    # 超温越界 Huber 线性化阈值 (℃)：防止 5% 极小概率 1000℃ 幻觉峰平方爆炸劫持主流控温
     risk_beta: float = 0.002            # 温和 Entropic/CVaR 温度系数，防止退化为 100% 单情景赢者通吃
     risk_weight: float = 0.15
-    mean_zone_weight: float = 1.5       # 期望闭环轨迹（绿线）走廊护栏权重：禁止为防小概率超温把主流绿线砸穿 880℃
-    horizon_decay: float = 0.06         # 聚焦 1~6min 高置信控温窗，降低 8~10min 远期发散剧本干扰
+    mean_zone_weight: float = 3.0       # 期望闭环轨迹（绿线）走廊护栏权重：禁止为防小概率超温把主流绿线砸穿 880℃
+    horizon_decay: float = 0.025        # 全 15min 视野温和衰减，兼顾近中期削峰与 10~15m 滞后冷量防欠温
     pred_filter_alpha: float = 0.55
     pred_filter_alpha_max: float = 0.70
     imc_innov_low_c: float = 4.0
@@ -808,6 +808,7 @@ class V9ScenarioMPCController:
             "du_plan": du_plan.tolist(),
             "u_plan": u_plan.tolist(),
             "u_plan_seconds": u_plan_seconds,
+            "t_free_k_p": t_free_k.tolist(),
             "t_free_mean_p": t_free_mean_p.tolist(),
             "t_closed_plan_p": t_closed_plan_p.tolist(),
             "pred_dt_s": float(cfg.dt_s),

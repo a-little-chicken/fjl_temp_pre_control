@@ -316,7 +316,7 @@ def test_5s_w_accel_r4_scaling_adaptive_imc_and_readonly_preview():
     )
     free_calm = np.zeros((5, 60))
     u1, info1 = ctrl.compute_action(900.0, 10.0, sp15, sr15, free_calm, probs, 2.0, 24.0)
-    assert len(info1["u_plan"]) == 18 and len(info1["u_plan_seconds"]) == 18
+    assert len(info1["u_plan"]) == 9 and len(info1["u_plan_seconds"]) == 9
     assert abs(info1["u_plan"][0] - u1) < 1e-9
 
     # 平稳下一拍 (创新 < 4℃) -> alpha_eff 保持基准 ~0.234
@@ -352,5 +352,5 @@ def test_rare_extreme_spike_scenario_cannot_hijack_mainstream_control():
     u1, info = ctrl.compute_action(882.0, 12.43, sp15, sr15, free, probs, 10.0, 13.0)
     assert info["opt_ok"]
     assert u1 >= 12.43, f"83% 偏冷工况下不得因 5% 远期冲顶幻觉峰反向减煤, got u1={u1:.4f}"
-    assert info["u_plan"][-1] >= 12.43, f"90s 计划终值不得反向砸煤, got end={info['u_plan'][-1]:.4f}"
-    assert info["t_closed_plan_p"][-1] >= 885.0, f"闭环预期绿线不应偏离 SP 砸穿欠温线, got {info['t_closed_plan_p'][-1]:.2f}℃"
+    assert info["u_plan"][-1] >= 12.43, f"计划终值不得反向砸煤, got end={info['u_plan'][-1]:.4f}"
+    assert min(info["t_closed_plan_p"]) >= 880.0, f"全 15m 闭环预期绿线不应砸穿 880℃ 欠温线, got min={min(info['t_closed_plan_p']):.2f}℃"

@@ -182,23 +182,23 @@ class V9ControlEngine:
             mode=str(d.get("mode", "scenario")),
             dt_s=ctrl_dt,
             model_dt_s=model_dt,
-            pred_horizon=int(d.get("pred_horizon", 40)),
+            pred_horizon=int(d.get("pred_horizon", 60)),
             pred_start_s=float(req.pred_start_s if (req and req.pred_start_s is not None) else d.get("pred_start_s", 45.0)),
-            ctrl_horizon=int(d.get("ctrl_horizon", 6)),
+            ctrl_horizon=int(d.get("ctrl_horizon", 3)),
             du_max=float(req.dmv_max if (req and req.dmv_max is not None) else d.get("dmv_max", 0.30)),
             du_deadband=float(req.dmv_deadband if (req and req.dmv_deadband is not None) else d.get("dmv_deadband", 0.01)),
             temp_low_c=float(req.temp_low if (req and req.temp_low is not None) else d.get("temp_low", 880.0)),
             temp_high_c=float(req.temp_high if (req and req.temp_high is not None) else d.get("temp_high", 930.0)),
             w_track=float(d.get("w_track", 2.5)),
-            w_low=float(req.w_low if (req and req.w_low is not None) else d.get("w_low", 14.0)),
-            w_high=float(req.w_high if (req and req.w_high is not None) else d.get("w_high", 8.0)),
+            w_low=float(req.w_low if (req and req.w_low is not None) else d.get("w_low", 18.0)),
+            w_high=float(req.w_high if (req and req.w_high is not None) else d.get("w_high", 6.0)),
             w_move=float(req.w_move if (req and req.w_move is not None) else d.get("w_move", 220.0)),
-            w_accel=float(d.get("w_accel", 12.0)),
+            w_accel=float(d.get("w_accel", 18.0)),
             over_huber_delta_c=float(d.get("over_huber_delta_c", 20.0)),
             risk_beta=float(d.get("risk_beta", 0.002)),
             risk_weight=float(d.get("risk_weight", 0.15)),
-            mean_zone_weight=float(d.get("mean_zone_weight", 1.5)),
-            horizon_decay=float(d.get("horizon_decay", 0.06)),
+            mean_zone_weight=float(d.get("mean_zone_weight", 3.0)),
+            horizon_decay=float(d.get("horizon_decay", 0.025)),
             pred_filter_alpha=float(d.get("pred_filter_alpha", 0.55)),
             pred_filter_alpha_max=float(d.get("pred_filter_alpha_max", 0.70)),
             imc_innov_low_c=float(d.get("imc_innov_low_c", 4.0)),
@@ -404,21 +404,36 @@ class V9ControlEngine:
             )
 
         dmv = float(u_target - cur_mv)
-        # 计算施加完整优化计划序列后的预期 15min 闭环温度轨迹（基于 15s 网格叠加，确保 0~900s 完整呈现）
-        du_plan_arr = np.asarray(info["du_plan"], dtype=np.float64)
-        # 将 5s 控制增量折算至 15s 网格做 60 步完整闭环推演（每 3 拍累加为 1 个 15s 等效阶跃）
+        # 严格同源导出（所见即所控）：优先直接取 MPC 内部经 IMC 滤波与精确 5s 卷积算出的全 15min 自由与闭环轨迹，
+        # 确保看板上的 5 条剧本、橙虚线、绿实线与紫色决策曲线逐点严格满足 绿线 == 橙虚线 + A @ 决策序列
         stride_c = max(1, int(round(self.fcfg.dt_seconds / max(mpc_cfg.dt_s, 1e-3))))
-        n_15_ctrl = int(np.ceil(len(du_plan_arr) / stride_c))
-        du_15 = np.zeros(n_15_ctrl, dtype=np.float64)
-        for k15 in range(n_15_ctrl):
-            du_15[k15] = float(np.sum(du_plan_arr[k15 * stride_c : (k15 + 1) * stride_c]))
-        forced_plan_15 = np.zeros(self.fcfg.horizon_steps, dtype=np.float64)
-        for j, du_j in enumerate(du_15):
-            if j < self.fcfg.horizon_steps:
-                forced_plan_15[j:] += du_j * sr_full[: self.fcfg.horizon_steps - j]
+        t_free_p_arr = np.asarray(info["t_free_mean_p"], dtype=np.float64)
+        t_closed_p_arr = np.asarray(info["t_closed_plan_p"], dtype=np.float64)
+        t_free_k_p_arr = np.asarray(info["t_free_k_p"], dtype=np.float64)
+        expected_p_len = self.fcfg.horizon_steps * stride_c
 
-        temp_free_abs = cur_temp + free_mean
-        temp_pred_abs = temp_free_abs + forced_plan_15
+        if len(t_free_p_arr) >= expected_p_len:
+            # 每 stride_c 拍精确对应 15s, 30s, ..., 900s（共 60 步）
+            idx_15 = np.arange(stride_c - 1, expected_p_len, stride_c)
+            temp_free_abs = t_free_p_arr[idx_15]
+            temp_pred_abs = t_closed_p_arr[idx_15]
+            free_sc_abs_15 = t_free_k_p_arr[:, idx_15]
+            forced_plan_15 = temp_pred_abs - temp_free_abs
+        else:
+            # 若用户通过配置缩短了 pred_horizon (<60)，前段取精确 MPC 轨迹，后段线性外延补齐 60 步
+            du_plan_arr = np.asarray(info["du_plan"], dtype=np.float64)
+            n_15_ctrl = int(np.ceil(len(du_plan_arr) / stride_c))
+            du_15 = np.zeros(n_15_ctrl, dtype=np.float64)
+            for k15 in range(n_15_ctrl):
+                du_15[k15] = float(np.sum(du_plan_arr[k15 * stride_c : (k15 + 1) * stride_c]))
+            forced_plan_15 = np.zeros(self.fcfg.horizon_steps, dtype=np.float64)
+            for j, du_j in enumerate(du_15):
+                if j < self.fcfg.horizon_steps:
+                    forced_plan_15[j:] += du_j * sr_full[: self.fcfg.horizon_steps - j]
+            temp_free_abs = cur_temp + free_mean
+            temp_pred_abs = temp_free_abs + forced_plan_15
+            free_sc_abs_15 = cur_temp + free_sc
+
         temp_q10_abs = temp_pred_abs - lo_sp
         temp_q90_abs = temp_pred_abs + hi_sp
 
@@ -426,10 +441,10 @@ class V9ControlEngine:
             {
                 "id": int(m),
                 "prob": round(float(probs[m]), 4),
-                "max_c": round(float(np.max(cur_temp + free_sc[m] + forced_plan_15)), 2),
-                "min_c": round(float(np.min(cur_temp + free_sc[m] + forced_plan_15)), 2),
+                "max_c": round(float(np.max(free_sc_abs_15[m] + forced_plan_15)), 2),
+                "min_c": round(float(np.min(free_sc_abs_15[m] + forced_plan_15)), 2),
             }
-            for m in range(free_sc.shape[0])
+            for m in range(free_sc_abs_15.shape[0])
         ]
 
         stale_warning = (
@@ -496,7 +511,7 @@ class V9ControlEngine:
         dash_decision["preview_only"] = preview_only
         dash_decision["timestamp"] = datetime.fromtimestamp(wall_ts).strftime("%Y-%m-%d %H:%M:%S")
         dash_decision["forecast"]["free_scenarios_c"] = [
-            [round(float(cur_temp + v), 2) for v in free_sc[m]] for m in range(free_sc.shape[0])
+            [round(float(v), 2) for v in free_sc_abs_15[m]] for m in range(free_sc_abs_15.shape[0])
         ]
         dash_decision["forecast"]["scenario_probs"] = [round(float(p), 4) for p in probs]
 

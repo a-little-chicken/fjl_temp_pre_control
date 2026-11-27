@@ -189,7 +189,7 @@ def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
         assert abs(r1["diagnostics"]["steady_bias_tph"] - 1.1) < 1e-4
         assert abs(r1["diagnostics"]["du_pending_tph"]) < 1e-4
         assert r1["diagnostics"]["dedup_reused"] is False
-        assert len(r1["forecast"]["u_plan_tph"]) == 18
+        assert len(r1["forecast"]["u_plan_tph"]) == 9
 
         # 2. 同拍 (<2.5s) 重复发送相同请求必须复用本拍结果 (dedup_reused=True)，不重复推进 IMC
         prev_free = app.state.engine.controller._prev_t_free_k.copy()
@@ -207,6 +207,6 @@ def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
         assert snap["history"]["count"] > 0
         assert len(snap["decision"]["forecast"]["free_scenarios_c"]) == 5
         assert len(snap["decision"]["forecast"]["temp_free_mean_c"]) == 60
-        assert len(snap["decision"]["forecast"]["u_plan_tph"]) == 18
+        assert len(snap["decision"]["forecast"]["u_plan_tph"]) == 9
         assert len(snap["recent_decisions"]) == 1
         assert np.allclose(app.state.engine.controller._prev_t_free_k, prev_free)

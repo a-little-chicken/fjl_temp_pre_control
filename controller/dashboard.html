@@ -232,12 +232,12 @@
   <!-- 图 2: 尾煤输入 + 未来决策曲线（左：全局联动，右：未来 90s 18 步精细放大） -->
   <div class="chart-panel">
     <div class="chart-header">
-      <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来 90s 完整 MPC 优化决策曲线 (t/h)</div>
+      <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来控制时域 MPC 优化决策曲线 (t/h)</div>
       <div class="legend">
         <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史给定 feed_set</span>
         <span class="legend-item"><span class="swatch dashed" style="border-color:#2dd4bf;"></span>历史反馈 feed_actual</span>
         <span class="legend-item"><span class="swatch dashed" style="border-color:#ef4444;"></span>APC 上下限 [MVL/MVH]</span>
-        <span class="legend-item"><span class="swatch" style="background:#c084fc;height:3px;"></span>未来 18 步×5s 决策曲线</span>
+        <span class="legend-item"><span class="swatch" style="background:#c084fc;height:3px;"></span>未来 5s 决策曲线</span>
         <span class="legend-item"><span class="dot" style="background:#facc15;width:9px;height:9px;"></span>本拍下发目标 mv_target</span>
       </div>
     </div>
@@ -642,12 +642,16 @@
     const plotW = w - pad.left - pad.right;
     const plotH = h - pad.top - pad.bottom;
 
+    const uSec = dec?.forecast?.u_plan_seconds || [];
+    const uPlan = dec?.forecast?.u_plan_tph || [];
+    const curMv = dec?.mv_current;
+    const planHorS = uSec.length ? Math.round(uSec[uSec.length - 1]) : 45;
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "600 11.5px sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText("未来 90s (18 步×5s) 决策曲线放大", pad.left, 14);
+    ctx.fillText(`未来 ${planHorS}s (${uSec.length} 步×5s) 决策曲线放大`, pad.left, 14);
 
-    if (!dec || !dec.forecast || !(dec.forecast.u_plan_tph || []).length) {
+    if (!dec || !dec.forecast || !uPlan.length) {
       ctx.fillStyle = "#64748b";
       ctx.textAlign = "center";
       ctx.fillText("等待决策数据...", w / 2, h / 2);
@@ -656,10 +660,7 @@
     const app = dec.applied_config || {};
     const mvLo = app.mv_low ?? 2;
     const mvHi = app.mv_high ?? 24;
-    const uSec = dec.forecast.u_plan_seconds || [];
-    const uPlan = dec.forecast.u_plan_tph || [];
-    const curMv = dec.mv_current;
-    const xMin = 0, xMax = Math.max(90, uSec[uSec.length - 1] || 90);
+    const xMin = 0, xMax = Math.max(45, planHorS);
     const [yMin, yMax] = niceRange([mvLo, mvHi, curMv, ...uPlan], 0.14, 1.0);
     const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
     const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
