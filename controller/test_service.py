@@ -204,6 +204,7 @@ def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
 
         snap = client.get("/v1/dashboard/snapshot").json()
         assert snap["health"]["ready"] is True
+        assert isinstance(snap["ui_version"], str) and len(snap["ui_version"]) >= 8
         assert snap["history"]["count"] > 0
         assert len(snap["decision"]["forecast"]["free_scenarios_c"]) == 5
         assert len(snap["decision"]["forecast"]["temp_free_mean_c"]) == 60

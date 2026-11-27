@@ -17,6 +17,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 import copy
 from datetime import datetime
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -595,6 +596,7 @@ class V9ControlEngine:
 
         return {
             "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ui_version": _get_dashboard_ui_version(),
             "health": {
                 "status": "ok",
                 "model_version": "V9_smooth_M2_Robust_IMC_V3_5s",
@@ -607,6 +609,25 @@ class V9ControlEngine:
             "decision": decision,
             "recent_decisions": recent_list[:30],
         }
+
+
+_UI_VERSION_CACHE: tuple[int, int, str] = (0, 0, "unknown")
+
+
+def _get_dashboard_ui_version() -> str:
+    """按 dashboard.html 的文件元数据缓存短 SHA-1 版本号，供浏览器端自动感知前端热更新。"""
+    global _UI_VERSION_CACHE
+    html_path = Path(__file__).resolve().parent / "dashboard.html"
+    try:
+        st = html_path.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+        if _UI_VERSION_CACHE[0] == mtime_ns and _UI_VERSION_CACHE[1] == size:
+            return _UI_VERSION_CACHE[2]
+        digest = hashlib.sha1(html_path.read_bytes()).hexdigest()[:10]
+        _UI_VERSION_CACHE = (mtime_ns, size, digest)
+        return digest
+    except OSError:
+        return "missing"
 
 
 def create_app(

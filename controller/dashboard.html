@@ -229,7 +229,7 @@
     <div id="scenBar" class="scen-bar"></div>
   </div>
 
-  <!-- 图 2: 尾煤输入 + 未来决策曲线（左：全局联动，右：未来 90s 18 步精细放大） -->
+  <!-- 图 2: 尾煤输入 + 未来决策曲线（左：全局联动，右：未来控制时域精细放大） -->
   <div class="chart-panel">
     <div class="chart-header">
       <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来控制时域 MPC 优化决策曲线 (t/h)</div>
@@ -305,6 +305,7 @@
   let showScenarios = true;
   let lastData = null;
   let timerId = null;
+  let knownUiVersion = null;
 
   const $ = (id) => document.getElementById(id);
   const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(Number(v))) ? "--" : Number(v).toFixed(d);
@@ -379,11 +380,28 @@
         ctx.fillText(rVal.toFixed(0), pad.left + plotW + 6, y + 4);
       }
     }
-    // 纵向网格与 X 轴（分钟）
+    // 纵向网格与 X 轴（分钟，按像素宽度自适应防重叠）
     const totalMin = (xMax - xMin) / 60;
-    const stepMin = totalMin <= 30 ? 5 : 10;
+    const minSteps = [5, 10, 15, 20, 30];
+    let stepMin = minSteps[minSteps.length - 1];
+    for (const cand of minSteps) {
+      if ((cand / Math.max(totalMin, 1)) * plotW >= 54) {
+        stepMin = cand;
+        break;
+      }
+    }
     const firstTick = Math.ceil((xMin / 60) / stepMin) * stepMin;
+    const tickMins = [];
     for (let m = firstTick; m <= xMax / 60 + 0.01; m += stepMin) {
+      tickMins.push(Math.round(m));
+    }
+    // 若右端终点（如 +15m）未被整步长覆盖且像素间距充足，则补画终点刻度
+    const maxMin = Math.round(xMax / 60);
+    if (tickMins.length && tickMins[tickMins.length - 1] < maxMin) {
+      const gapPx = ((maxMin - tickMins[tickMins.length - 1]) / Math.max(totalMin, 1)) * plotW;
+      if (gapPx >= 42) tickMins.push(maxMin);
+    }
+    for (const m of tickMins) {
       const x = pad.left + ((m * 60 - xMin) / (xMax - xMin)) * plotW;
       ctx.strokeStyle = m === 0 ? "#facc15" : "#1e293b";
       ctx.lineWidth = m === 0 ? 1.5 : 1;
@@ -394,7 +412,7 @@
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = m === 0 ? "#facc15" : "#94a3b8";
-      ctx.textAlign = "center";
+      ctx.textAlign = (x > pad.left + plotW - 14) ? "right" : (x < pad.left + 14 ? "left" : "center");
       const lbl = m === 0 ? "现在(t=0)" : (m > 0 ? `+${m}m` : `${m}m`);
       ctx.fillText(lbl, x, pad.top + plotH + 16);
     }
@@ -636,10 +654,41 @@
     });
   }
 
+  function computePlanTicks(xMax, plotW) {
+    // 像素感知自适应刻度：优先选择既满足最小像素间距 (>=44px) 又整除总时域 xMax 的整秒/整分钟步长
+    const cands = [15, 30, 60, 120, 180, 300, 600];
+    const minPx = 44;
+    let step = null;
+    for (const c of cands) {
+      if ((c / Math.max(xMax, 1)) * plotW >= minPx && Math.abs(xMax % c) < 1e-6) {
+        step = c;
+        break;
+      }
+    }
+    if (step === null) {
+      step = cands[cands.length - 1];
+      for (const c of cands) {
+        if ((c / Math.max(xMax, 1)) * plotW >= minPx) {
+          step = c;
+          break;
+        }
+      }
+    }
+    const ticks = [];
+    for (let s = 0; s <= xMax + 0.1; s += step) {
+      ticks.push(Math.round(s));
+    }
+    if (ticks.length && ticks[ticks.length - 1] < xMax) {
+      const gapPx = ((xMax - ticks[ticks.length - 1]) / Math.max(xMax, 1)) * plotW;
+      if (gapPx >= 36) ticks.push(Math.round(xMax));
+    }
+    return ticks;
+  }
+
   function renderPlanZoomChart(dec) {
     const canvas = $("planZoomCanvas");
     const { ctx, w, h } = setupCanvas(canvas);
-    const pad = { left: 48, right: 16, top: 22, bottom: 26 };
+    const pad = { left: 48, right: 20, top: 22, bottom: 26 };
     const plotW = w - pad.left - pad.right;
     const plotH = h - pad.top - pad.bottom;
 
@@ -667,7 +716,7 @@
     const xMap = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
     const yMap = (y) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
 
-    // 网格与自适应 X 轴（短时域按秒、长时域按分钟）
+    // 网格与像素感知自适应 X 轴（短时域按秒、长时域按分钟，杜绝刻度挤叠与右端截断）
     ctx.strokeStyle = "#1e293b";
     ctx.lineWidth = 1;
     ctx.font = "11px monospace";
@@ -679,13 +728,18 @@
       ctx.fillStyle = "#94a3b8"; ctx.textAlign = "right";
       ctx.fillText(val.toFixed(1), pad.left - 5, y + 4);
     }
-    const xTickStep = xMax >= 360 ? 120 : (xMax >= 120 ? 60 : 15);
-    for (let s = 0; s <= xMax + 0.1; s += xTickStep) {
+    const planTicks = computePlanTicks(xMax, plotW);
+    for (const s of planTicks) {
       const x = xMap(s);
       ctx.strokeStyle = s === 0 ? "#facc15" : "#1e293b";
       ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
-      ctx.fillStyle = s === 0 ? "#facc15" : "#94a3b8"; ctx.textAlign = "center";
-      const lbl = s === 0 ? "0" : (xTickStep >= 60 ? `+${Math.round(s / 60)}m` : `+${s}s`);
+      ctx.fillStyle = s === 0 ? "#facc15" : "#94a3b8";
+      ctx.textAlign = (s === 0) ? "left" : (s >= xMax - 0.5 ? "right" : "center");
+      let lbl;
+      if (s === 0) lbl = "0";
+      else if (s >= 60 && s % 60 === 0) lbl = `+${Math.round(s / 60)}m`;
+      else if (s < 60) lbl = `+${s}s`;
+      else lbl = `+${(s / 60).toFixed(1)}m`;
       ctx.fillText(lbl, x, pad.top + plotH + 16);
     }
 
@@ -887,6 +941,19 @@
       const resp = await fetch("/v1/dashboard/snapshot", { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (data.ui_version) {
+        if (knownUiVersion === null) {
+          knownUiVersion = data.ui_version;
+        } else if (knownUiVersion !== data.ui_version) {
+          const reloadKey = "fjl_ui_reloaded_" + data.ui_version;
+          if (!sessionStorage.getItem(reloadKey)) {
+            sessionStorage.setItem(reloadKey, "1");
+            window.location.reload();
+            return;
+          }
+          knownUiVersion = data.ui_version;
+        }
+      }
       renderAll(data);
     } catch (err) {
       $("statusBadge").className = "badge err";
