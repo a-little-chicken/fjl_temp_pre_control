@@ -33,6 +33,7 @@ from control_forecast import (
     LADDER_HOT_TC_COLS,
     aggregate_healthy_ladder_temps,
     build_exogenous_and_balance_features_v8,
+    causal_clean_o2,
     clip_exogenous_matrix_v8,
     fit_steady_state_heat_balance,
 )
@@ -398,6 +399,8 @@ def load_data(
     n_layers: int = 3,
     origin_ramp_steps: float = 3.0,
     full_train: bool = False,
+    use_gas_features: bool = False,
+    gas_feature_mode: str = "all3_dedrifted",
 ) -> dict:
     """读取 5s 源 CSV 数据，重采样至 15s，执行开窑连续窗口过滤、抗断偶阶梯炉因果聚合、
     拟合纯物料/燃料稳态热平衡与 `feed_actual` 控制器参数，并提取切片及 SP 阶跃子集。
@@ -427,6 +430,11 @@ def load_data(
     for lim_col in ("wmc_low_limit", "wmc_high_limit"):
         if lim_col in header_cols:
             cols.append(lim_col)
+    if use_gas_features:
+        for gas_col in ("c1_o2", "decomp_o2", "decomp_co"):
+            if gas_col not in header_cols:
+                raise ValueError(f"启用 use_gas_features=True 但源 CSV 缺少列: {gas_col}")
+            cols.append(gas_col)
     frame = pd.read_csv(csv_path, usecols=cols, low_memory=False)
     source_rows = len(frame)
 
@@ -470,19 +478,32 @@ def load_data(
     ladder_p = frame["ladder_pressure"].to_numpy(np.float32)
     tc_mat = np.column_stack([frame[c].to_numpy(np.float32) for c in LADDER_HOT_TC_COLS])
     ladder_med, ladder_hot, healthy_count = aggregate_healthy_ladder_temps(tc_mat)
-    exog_raw = np.column_stack(
-        [
-            frame["kiln_feed"].to_numpy(np.float32),
-            frame["alt_fuel"].to_numpy(np.float32),
-            frame["c5b_valve"].to_numpy(np.float32),
-            sat,
-            frame["kiln_current"].to_numpy(np.float32),
-            frame["decompose_press"].to_numpy(np.float32),
-            ladder_p,
-            ladder_med,
-            ladder_hot,
-        ]
-    ).astype(np.float32)
+    exog_cols = [
+        frame["kiln_feed"].to_numpy(np.float32),
+        frame["alt_fuel"].to_numpy(np.float32),
+        frame["c5b_valve"].to_numpy(np.float32),
+        sat,
+        frame["kiln_current"].to_numpy(np.float32),
+        frame["decompose_press"].to_numpy(np.float32),
+        ladder_p,
+        ladder_med,
+        ladder_hot,
+    ]
+    gas_diag: dict[str, float] = {}
+    if use_gas_features:
+        c1_o2_clean, c1_o2_purge = causal_clean_o2(frame["c1_o2"].to_numpy(np.float64))
+        decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+        decomp_co_raw = np.clip(
+            np.nan_to_num(frame["decomp_co"].to_numpy(np.float32), nan=0.0, posinf=30000.0, neginf=0.0),
+            0.0,
+            30000.0,
+        ).astype(np.float32)
+        exog_cols.extend([c1_o2_clean, decomp_o2_clean, decomp_co_raw, decomp_o2_purge])
+        gas_diag = {
+            "c1_o2_purge_frac": round(float(c1_o2_purge.mean()), 5),
+            "decomp_o2_purge_frac": round(float(decomp_o2_purge.mean()), 5),
+        }
+    exog_raw = np.column_stack(exog_cols).astype(np.float32)
     exog_clipped = clip_exogenous_matrix_v8(exog_raw)
 
     valid = (
@@ -567,6 +588,7 @@ def load_data(
     if full_train:
         ctrl_params["corr_eval_scope"] = "in_sample_recent_14d"
 
+    gas_extra_ch = (3 if gas_feature_mode == "c1_only" else 7) if use_gas_features else 0
     cfg = ForecastConfig(
         d_model=d_model,
         n_heads=n_heads,
@@ -574,6 +596,9 @@ def load_data(
         coal_mean_tph=float(np.nanmean(coal[stat_mask])),
         coal_scale_tph=max(float(np.nanstd(coal[stat_mask])), 1e-3),
         use_exogenous=use_exogenous,
+        use_gas_features=use_gas_features,
+        gas_feature_mode=(gas_feature_mode if use_gas_features else "none"),
+        exog_channels=26 + gas_extra_ch,
         gain_low=gain_low,
         gain_high=gain_high,
         tau_low=tau_low,
@@ -602,6 +627,7 @@ def load_data(
         train = origins
         val = np.empty(0, dtype=np.int64)
         blind = np.empty(0, dtype=np.int64)
+        post_blind = np.empty(0, dtype=np.int64)
         recent_sanity = origins[t_orig >= (times[-1] - pd.Timedelta(days=7))]
         if len(recent_sanity) == 0:
             recent_sanity = origins[-min(len(origins), 512):]
@@ -611,6 +637,7 @@ def load_data(
         train = origins[t_end < CUT]
         val = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
         blind = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
+        post_blind = origins[t_orig >= BLIND_END + pd.Timedelta(minutes=60)]
         recent_sanity = val
         if len(train) == 0 or len(val) == 0:
             raise RuntimeError(f"切分后无足够窗口: train={len(train)}, val={len(val)}")
@@ -637,7 +664,10 @@ def load_data(
         "train_origins": len(train),
         "validation_origins": len(val),
         "blind_origins": len(blind),
+        "post_blind_origins": len(post_blind),
         "recent_sanity_origins": len(recent_sanity),
+        "use_gas_features": bool(use_gas_features),
+        "gas_diag": gas_diag,
         "train_sp_strict": len(sp_strict["train"][0]),
         "val_sp_strict": len(sp_strict["dev"][0]),
         "blind_sp_strict": len(sp_strict["blind"][0]),
@@ -670,6 +700,7 @@ def load_data(
         "train_ids": train,
         "val_ids": val,
         "blind_ids": blind,
+        "post_blind_ids": post_blind,
         "recent_sanity_ids": recent_sanity,
         "tr_sp_strict": sp_strict["train"][0],
         "tr_dsp_strict": sp_strict["train"][1],

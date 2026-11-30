@@ -100,9 +100,11 @@ class ForecastConfig:
     sat_low_tph: float = 5.0               # 尾煤低负荷触底阈值（t/h）
     sat_low_max_steps: int = 12            # 尾煤持续触底饱和计时上限（12 步 = 3min）
 
-    # --- 5. 外生热平衡、起点门控与物理给煤机限幅 ---
-    use_exogenous: bool = True             # 是否启用防漂移 26 通道外生+热平衡特征流
-    exog_channels: int = 26                # 外生流通道数（含抗断偶阶梯炉聚合特征）
+    # --- 5. 外生热平衡、气体分析仪特征、起点门控与物理给煤机限幅 ---
+    use_exogenous: bool = True             # 是否启用防漂移外生+热平衡特征流
+    use_gas_features: bool = False         # 是否启用气体分析仪燃烧前馈特征流
+    gas_feature_mode: str = "all3_dedrifted"  # 气体特征模式: "none" | "c1_only" (3ch) | "all3_dedrifted" (7ch)
+    exog_channels: int = 26                # 外生流通道数（经典 26；c1_only=29；all3_dedrifted=33）
     state_extra_dim: int = 5               # 慢变负荷摘要维度（含起点温偏）
     origin_ramp_steps: float = 3.0         # 预测起点热惯性门控过渡步数（3 步 = 45s）
     max_step_delta_c: float = 6.0          # 单步（15s）物理最大合理温变阈值（℃）
@@ -1241,6 +1243,13 @@ EXOG_V8_CLIP_BOUNDS: tuple[tuple[float, float], ...] = (
     (300.0, 1350.0),
     (0.0, 300.0),
 )
+# 扩展 4 列气体分析仪通道物理限幅：[c1_o2_clean(%), decomp_o2_clean(%), decomp_co(ppm), decomp_o2_purge_flag(0/1)]
+GAS_EXOG_CLIP_BOUNDS: tuple[tuple[float, float], ...] = (
+    (0.0, 8.0),
+    (0.0, 8.0),
+    (0.0, 30000.0),
+    (0.0, 1.0),
+)
 # 短窗动态分配/瞬态测点（不含 kiln_feed）列索引与归一化典型尺度
 _DYNAMIC_EXOG_V8_SPECS: tuple[tuple[int, float], ...] = (
     (2, 15.0),   # c5b_valve: 仅做短期热量分配变化，绝不进入稳态平衡方程
@@ -1254,15 +1263,71 @@ _DYNAMIC_EXOG_V8_SPECS: tuple[tuple[int, float], ...] = (
 )
 
 
+def causal_clean_o2(
+    series: np.ndarray,
+    max_normal_o2: float = 8.0,
+    max_jump_per_step: float = 1.6,
+    cooldown_steps: int = 3,
+    max_hold_steps: int = 32,
+) -> tuple[np.ndarray, np.ndarray]:
+    """严格因果气体分析仪 O2 抗定期反吹/标定尖峰滤波器（15s 步长，含 45s 回落尾翼保护）。
+
+    物理机理与现场规律：
+    - 实测表明分解炉出口分析仪 `AI_441AN02_O2.PV` 每隔约 15 分钟自动反吹一次压缩空气（20.9% O2），
+      持续 45~60s 后呈 30~45s 尾翼回落；若直接输入神经网络，信噪比会被拉低 55% 以上。
+    - 严格因果处理规则（仅使用 t <= now）：
+      1) 若 O2[t] > max_normal_o2 或 < -0.2，或单步跃升 O2[t] - last_good > max_jump_per_step 且 > 4.5%，
+         则判定处于反吹态，锁定输出 last_good 并置冷却计数 cooldown = cooldown_steps；
+      2) 反吹结束后的 cooldown_steps 步内若读数仍高于 last_good + 1.2%，继续保持以彻底切除下降尾翼；
+      3) 最长锁定 max_hold_steps=32 步（8min），防止真实停窑富氧工况被误锁死。
+    返回: `(clean_o2 [N] float32, is_purge [N] float32 0/1)`。
+    """
+    x = np.asarray(series, dtype=np.float64)
+    n = len(x)
+    clean = np.empty(n, dtype=np.float32)
+    is_purge = np.zeros(n, dtype=np.float32)
+    last_good = 2.5
+    hold_steps = 0
+    cooldown = 0
+    for i in range(n):
+        v = x[i]
+        if not math.isfinite(v):
+            clean[i] = last_good
+            is_purge[i] = 1.0
+            hold_steps += 1
+            continue
+        jump_up = (v - last_good) > max_jump_per_step and v > 4.5
+        out_of_range = (v > max_normal_o2) or (v < -0.2)
+        in_tail = (cooldown > 0) and (v > last_good + 1.2)
+        if (out_of_range or jump_up or in_tail) and hold_steps < max_hold_steps:
+            clean[i] = last_good
+            is_purge[i] = 1.0
+            hold_steps += 1
+            if out_of_range or jump_up:
+                cooldown = cooldown_steps
+            else:
+                cooldown = cooldown - 1 if cooldown > 0 else 0
+        else:
+            cv = 0.0 if v < 0.0 else (max_normal_o2 if v > max_normal_o2 else v)
+            clean[i] = cv
+            last_good = cv
+            hold_steps = 0
+            cooldown = cooldown - 1 if cooldown > 0 else 0
+    return clean, is_purge
+
+
 def clip_exogenous_matrix_v8(raw_exog: np.ndarray) -> np.ndarray:
-    """对 9 列 V8 原始外生热工测点执行物理合理区间限幅（`[L, 9]`）。"""
+    """对 V8 原始外生热工测点执行物理合理区间限幅（兼容经典 `[N, 9]` 与含气体分析仪 `[N, 13]`）。"""
     arr = np.asarray(raw_exog, dtype=np.float32)
-    n_cols = len(EXOG_V8_CLIP_BOUNDS)
-    if arr.ndim != 2 or arr.shape[1] != n_cols:
-        raise ValueError(f"raw_exog 形状应为 [N, {n_cols}]")
+    n_base = len(EXOG_V8_CLIP_BOUNDS)
+    n_ext = n_base + len(GAS_EXOG_CLIP_BOUNDS)
+    if arr.ndim != 2 or arr.shape[1] not in (n_base, n_ext):
+        raise ValueError(f"raw_exog 形状应为 [N, {n_base}] 或 [N, {n_ext}]，实收 {arr.shape}")
+    bounds = EXOG_V8_CLIP_BOUNDS if arr.shape[1] == n_base else (EXOG_V8_CLIP_BOUNDS + GAS_EXOG_CLIP_BOUNDS)
     out = arr.copy()
-    for col_idx, (lo, hi) in enumerate(EXOG_V8_CLIP_BOUNDS):
-        col = np.nan_to_num(out[:, col_idx], nan=0.5 * (lo + hi), posinf=hi, neginf=lo)
+    for col_idx, (lo, hi) in enumerate(bounds):
+        default_v = 2.5 if col_idx in (n_base, n_base + 1) else (0.0 if col_idx >= n_base + 2 else 0.5 * (lo + hi))
+        col = np.nan_to_num(out[:, col_idx], nan=default_v, posinf=hi, neginf=lo)
         out[:, col_idx] = np.clip(col, lo, hi)
     return out
 
@@ -1336,6 +1401,41 @@ def build_exogenous_and_balance_features_v8(
         if lag > 0:
             slope[lag:] = col[lag:] - col[:-lag]
         chans.extend([centered, rel_cur, np.clip(slope * inv_s, -5.0, 5.0)])
+
+    # 可选扩展：纯窗口去漂移（零绝对水平，100% 免疫月度分析仪漂移）因果气体分析仪前馈特征
+    # 物理原则：与 V8 外生特征完全一致，绝不传入绝对 O2/CO 水平值，只保留窗口相对起伏、相对终点与 1min 因果斜率
+    # - c1_only (3ch): [c1_centered, c1_rel_cur, c1_slope_1m]（13/13 个月全年稳定超前）
+    # - all3_dedrifted (7ch): c1_only (3ch) + [fjl_o2_centered, fjl_o2_slope_1m, log_co_centered, log_co_slope_1m]
+    if cfg.use_gas_features:
+        if ex.shape[1] < 13:
+            raise ValueError(f"cfg.use_gas_features=True 要求 raw_exog 至少 13 列，实收 {ex.shape[1]}")
+        c1_o2 = ex[:, 9]
+        fjl_o2 = ex[:, 10]
+        co_raw = ex[:, 11]
+
+        c1_sl1m = np.zeros_like(c1_o2)
+        if lag > 0:
+            c1_sl1m[lag:] = c1_o2[lag:] - c1_o2[:-lag]
+        chans.extend([
+            np.clip((c1_o2 - c1_o2.mean()) / 1.0, -5.0, 5.0),
+            np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
+            np.clip(c1_sl1m / 1.0, -5.0, 5.0),
+        ])
+
+        if cfg.gas_feature_mode != "c1_only":
+            fjl_sl1m = np.zeros_like(fjl_o2)
+            z_co_f = np.log1p(np.clip(co_raw, 0.0, 30000.0)).astype(np.float32)
+            co_sl1m = np.zeros_like(z_co_f)
+            if lag > 0:
+                fjl_sl1m[lag:] = fjl_o2[lag:] - fjl_o2[:-lag]
+                co_sl1m[lag:] = z_co_f[lag:] - z_co_f[:-lag]
+            chans.extend([
+                np.clip((fjl_o2 - fjl_o2.mean()) / 1.0, -5.0, 5.0),
+                np.clip(fjl_sl1m / 1.0, -5.0, 5.0),
+                np.clip((z_co_f - z_co_f.mean()) / 1.5, -5.0, 5.0),
+                np.clip(co_sl1m / 1.5, -5.0, 5.0),
+            ])
+
     exog_feat = np.stack(chans, axis=-1).astype(np.float32)
 
     recent_len = min(60, l_steps)
@@ -1360,6 +1460,7 @@ __all__ = [
     "EXOG_V8_CLIP_BOUNDS",
     "ForecastConfig",
     "FourierDilatedConvDecoder",
+    "GAS_EXOG_CLIP_BOUNDS",
     "JointMultiVarPatchEncoder",
     "LADDER_HOT_TC_COLS",
     "MultiScaleDilatedResBlock",
@@ -1374,6 +1475,7 @@ __all__ = [
     "build_multi_lag_step_basis_bank",
     "build_temp_features_v8",
     "calibrate_controller_scale",
+    "causal_clean_o2",
     "causal_hilbert_phase",
     "causal_linear_step_convolution",
     "causal_phase_tensor",

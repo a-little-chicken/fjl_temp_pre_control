@@ -607,6 +607,71 @@ class ClosedLoopAndIVV8Tests(unittest.TestCase):
         self.assertLess(diag["step_down_endpoint_mean_c"], -5.0)
         self.assertIn("dead_t_mean", diag)
 
+    def test_causal_clean_o2_and_gas_features_causality_and_route_c_forward(self):
+        """验证 O2 抗反吹滤波严格因果与反吹尖峰切除、9通道气体特征构造与 RouteC 前向/反传物理一致性。"""
+        from control_forecast import causal_clean_o2
+        from exp_route_c_multi_scenario import RouteCMultiScenarioForecaster
+
+        rng = np.random.default_rng(7)
+        n = 240
+        o2_raw = 2.2 + 0.4 * np.sin(np.linspace(0, 8 * np.pi, n))
+        # 注入 2 次分析仪反吹尖峰（20.9% 持续 3 步 + 5.5% 下降尾翼 2 步）
+        o2_raw[60:63] = 20.9
+        o2_raw[63:65] = [6.2, 4.8]
+        o2_raw[150:153] = 19.5
+        o2_raw[153:155] = [5.8, 4.5]
+
+        clean1, purge1 = causal_clean_o2(o2_raw)
+        self.assertTrue(np.all(clean1 <= 4.0), f"反吹尖峰未彻底切除: max={clean1.max()}")
+        self.assertGreater(purge1[60:65].sum(), 3.0)
+
+        # 严格因果性：扰动未来索引 [120:] 绝不影响 [0:120]
+        o2_pert = o2_raw.copy()
+        o2_pert[120:] = 20.9
+        clean2, purge2 = causal_clean_o2(o2_pert)
+        np.testing.assert_allclose(clean1[:120], clean2[:120], atol=0.0)
+        np.testing.assert_allclose(purge1[:120], purge2[:120], atol=0.0)
+
+        # 构造 [240, 13] 原始外生+气体矩阵，验证 c1_only (29ch) 与 all3_dedrifted (33ch) 均无 NaN 且与 RouteC 兼容
+        for gmode, exp_ch in (("c1_only", 29), ("all3_dedrifted", 33)):
+            cfg_gas = ForecastConfig(
+                history_steps=240, horizon_steps=60, d_model=48, n_heads=4, n_layers=2,
+                use_exogenous=True, use_gas_features=True, gas_feature_mode=gmode, exog_channels=exp_ch,
+            )
+            ex13 = np.column_stack([
+                np.full(n, 380.0), np.full(n, 14.0), np.full(n, 55.0), np.full(n, 1080.0),
+                np.full(n, 750.0), np.full(n, -900.0), np.full(n, -300.0),
+                np.full(n, 920.0), np.full(n, 40.0),
+                clean1, clean1, np.exp(rng.normal(5.5, 1.0, size=n)), purge1,
+            ]).astype(np.float32)
+            u_h = np.full(n, 10.5, dtype=np.float32)
+            t_h = (900.0 + 15.0 * np.sin(np.linspace(0, 6 * np.pi, n))).astype(np.float32)
+            sp_h = np.full(n, 900.0, dtype=np.float32)
+            ex_f, st_e = build_exogenous_and_balance_features_v8(ex13, u_h, t_h, sp_h, cfg_gas)
+            self.assertEqual(ex_f.shape, (240, exp_ch))
+            self.assertEqual(st_e.shape, (5,))
+            self.assertTrue(np.all(np.isfinite(ex_f)))
+            # 验证对整体基线漂移 (+2.0% O2) 严格平移不变（抗月度漂移核心性质！）
+            ex13_shift = ex13.copy()
+            ex13_shift[:, 9] += 2.0
+            ex13_shift[:, 10] += 2.0
+            ex_f_shift, _ = build_exogenous_and_balance_features_v8(ex13_shift, u_h, t_h, sp_h, cfg_gas)
+            np.testing.assert_allclose(ex_f[:, 26:], ex_f_shift[:, 26:], atol=1e-5)
+
+        model = RouteCMultiScenarioForecaster(cfg_gas, n_scenarios=5)
+        th_t = torch.from_numpy(build_temp_features_v8(t_h, sp_h, cfg_gas)).unsqueeze(0)
+        uh_t = torch.from_numpy(build_coal_features(u_h, cfg_gas)).unsqueeze(0)
+        ex_t = torch.from_numpy(ex_f).unsqueeze(0)
+        st_t = torch.from_numpy(st_e).unsqueeze(0)
+        out = model(
+            th_t, uh_t, torch.tensor([10.5]), torch.full((1, 60), 10.5),
+            torch.tensor([0.1]), torch.tensor([0.1]),
+            exog_hist=ex_t, state_extra=st_t,
+            current_temp=torch.tensor([900.0]), current_sp=torch.tensor([900.0]),
+        )
+        self.assertEqual(out["free_scenarios_c"].shape, (1, 5, 60))
+        self.assertTrue(torch.isfinite(out["free_scenarios_c"]).all())
+
 
 if __name__ == "__main__":
     unittest.main()

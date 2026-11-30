@@ -63,13 +63,14 @@ class RouteCMultiScenarioForecaster(nn.Module):
         n_scenarios: int = 5,
         c_temp: int = C_TEMP_V8,
         c_coal: int = C_COAL,
-        c_exog: int = C_EXOG_V8,
+        c_exog: int | None = None,
     ):
         super().__init__()
         self.cfg = cfg
         self.n_scenarios = int(n_scenarios)
         self.use_exogenous = bool(cfg.use_exogenous)
         self.d_model = int(cfg.d_model)
+        c_exog_eff = int(cfg.exog_channels if c_exog is None else c_exog)
 
         self.observer = CausalThermalDisturbanceObserver(
             dt_s=float(getattr(cfg, "step_seconds", 15.0)),
@@ -82,7 +83,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
         self.coal_response = StateAdaptiveCoalFOPDT(cfg)
 
         # 编码器：因果 TCN + 1min Patch Transformer
-        in_ch = 6 + c_temp + (c_exog if self.use_exogenous else 0)
+        in_ch = 6 + c_temp + (c_exog_eff if self.use_exogenous else 0)
         self.in_proj = nn.Sequential(nn.Conv1d(in_ch, self.d_model, kernel_size=3, padding=0), nn.GELU())
         self.tcn_blocks = nn.ModuleList([
             nn.Conv1d(self.d_model, self.d_model, kernel_size=3, dilation=d, padding=0)
@@ -366,12 +367,16 @@ def train_route_c(args: argparse.Namespace) -> dict:
     set_seed(SEED)
     device = torch.device(args.device)
     full_data = bool(getattr(args, "full_data", False))
+    use_gas = bool(getattr(args, "use_gas", False))
+    gas_mode = str(getattr(args, "gas_mode", "all3_dedrifted"))
     data = load_data(
         args.csv,
         stride=args.window_stride,
         d_model=args.d_model,
         n_layers=2,
         full_train=full_data,
+        use_gas_features=use_gas,
+        gas_feature_mode=gas_mode,
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -416,6 +421,8 @@ def train_route_c(args: argparse.Namespace) -> dict:
         "coal_mean_tph": float(cfg.coal_mean_tph),
         "coal_scale_tph": float(cfg.coal_scale_tph),
         "heat_balance_beta": [float(x) for x in cfg.heat_balance_beta],
+        "use_gas_features": bool(cfg.use_gas_features),
+        "exog_channels": int(cfg.exog_channels),
     }
     protocol = {
         "mode": "full_data_prod" if full_data else "standard_split",
@@ -633,6 +640,70 @@ def train_route_c(args: argparse.Namespace) -> dict:
     return rep
 
 
+def eval_all_splits(args: argparse.Namespace) -> dict:
+    """加载已训练的 best.pt，在 Dev / Blind / Post-Blind(11月未见高CO段) 三个严格样本外切片上执行同口径评估。"""
+    device = torch.device(args.device)
+    use_gas = bool(getattr(args, "use_gas", False))
+    gas_mode = str(getattr(args, "gas_mode", "all3_dedrifted"))
+    out_dir = Path(args.output)
+    ckpt_path = Path(args.ckpt) if getattr(args, "ckpt", None) else (out_dir / "best.pt")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    data = load_data(
+        args.csv,
+        stride=args.window_stride,
+        d_model=args.d_model,
+        n_layers=2,
+        full_train=False,
+        use_gas_features=use_gas,
+        gas_feature_mode=gas_mode,
+    )
+    cfg = data["cfg"]
+    ctrl_params = data["ctrl_params"]
+    ds_kw = dict(
+        exog_raw=data["exog_raw"], sp_arr=data["sp"], auto_arr=data["auto"],
+        u_min_arr=data["u_min_arr"], u_max_arr=data["u_max_arr"],
+    )
+    model = RouteCMultiScenarioForecaster(cfg, n_scenarios=5).to(device)
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    model.eval()
+    loss_fn = V8TrajectoryLoss(horizon=cfg.horizon_steps, high_threshold_c=930.0, low_threshold_c=880.0).to(device)
+    use_pin = device.type == "cuda"
+
+    summary: dict = {"checkpoint": str(ckpt_path), "use_gas": use_gas, "splits": {}}
+    for sp_name, id_key in [("dev", "val_ids"), ("blind", "blind_ids"), ("post_blind_nov", "post_blind_ids")]:
+        ids = data[id_key]
+        if len(ids) == 0:
+            continue
+        ds = WindowDataset(data["temp"], data["coal"], data["times"], ids, cfg, **ds_kw)
+        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=use_pin)
+        rep, _ = evaluate(model, loader, cfg, device, loss_fn, with_kpi=True, ctrl_params=ctrl_params)
+        ms = eval_multi_scenario_metrics(model, loader, device, ctrl_params)
+        rep["multi_scenario"] = ms
+        cl = rep["closed_loop_sim_validation"]
+        summary["splits"][sp_name] = {
+            "samples": int(len(ids)),
+            "cl_w_rmse": round(float(cl["weighted_15min_rmse_c"]), 4),
+            "cl_skill_vs_mr": round(float(cl["skill_score_vs_mr"]), 4),
+            "cl_auto_w_rmse": round(float(cl["auto_only"]["weighted_15min_rmse_c"]), 4),
+            "cl_rmse_3m": round(float(cl["rmse_3m_c"]), 4),
+            "cl_rmse_5m": round(float(cl["rmse_5m_c"]), 4),
+            "cl_rmse_10m": round(float(cl["rmse_10m_c"]), 4),
+            "cl_rmse_15m": round(float(cl["rmse_15m_c"]), 4),
+            "cl_r": round(float(cl["kpi"]["mean_pearson_r"]), 4),
+            "cl_auto_r": round(float(cl["auto_only"]["mean_pearson_r"]), 4),
+            "cl_turn_2steps": round(float(cl["kpi"]["turn_within_2steps_fraction"]), 4),
+            "cl_body_p2p": round(float(cl["kpi"]["body_p2p_ratio"]), 4),
+            "cl_p10_p90_cov": round(float(cl["quantile_coverage"]["p10_p90_coverage"]), 4),
+            "oracle_w_rmse": round(float(rep["weighted_15min_rmse_c"]), 4),
+            **ms,
+        }
+        print(f"EvalAll [{sp_name}]", json.dumps(summary["splits"][sp_name], ensure_ascii=False), flush=True)
+    (out_dir / "all_splits_metrics.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="路线 C：K=5 多情景概率轨迹生成")
     p.add_argument("--csv", required=True)
@@ -645,8 +716,15 @@ def main() -> None:
     p.add_argument("--d-model", type=int, default=96)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--full-data", action="store_true", help="使用100%全量开窑数据训练固定轮次并直接导出上线权重，不留验证集")
+    p.add_argument("--use-gas", action="store_true", help="启用纯窗口去漂移因果气体分析仪前馈特征")
+    p.add_argument("--gas-mode", default="all3_dedrifted", choices=["c1_only", "all3_dedrifted"], help="气体特征模式: c1_only(3ch) 或 all3_dedrifted(7ch)")
+    p.add_argument("--eval-only", action="store_true", help="跳过训练，直接在 Dev/Blind/Post-Blind 评估已有 checkpoint")
+    p.add_argument("--ckpt", default=None, help="eval-only 模式下可选指定权重路径（默认 output/best.pt）")
     args = p.parse_args()
-    train_route_c(args)
+    if args.eval_only:
+        eval_all_splits(args)
+    else:
+        train_route_c(args)
 
 
 if __name__ == "__main__":
