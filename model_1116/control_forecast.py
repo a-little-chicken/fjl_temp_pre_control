@@ -103,8 +103,8 @@ class ForecastConfig:
     # --- 5. 外生热平衡、气体分析仪特征、起点门控与物理给煤机限幅 ---
     use_exogenous: bool = True             # 是否启用防漂移外生+热平衡特征流
     use_gas_features: bool = False         # 是否启用气体分析仪燃烧前馈特征流
-    gas_feature_mode: str = "all3_dedrifted"  # 气体特征模式: "none" | "c1_only" (3ch) | "all3_dedrifted" (7ch)
-    exog_channels: int = 26                # 外生流通道数（经典 26；c1_only=29；all3_dedrifted=33）
+    gas_feature_mode: str = "all3_dedrifted"  # "none" | "c1_only"(3ch) | "c1_v3_compact"(4ch) | "c1_v3"(6ch) | "all3_dedrifted"(7ch)
+    exog_channels: int = 26                # 外生流通道数（经典 26；c1_only=29；c1_v3_compact=30；c1_v3=32；all3_dedrifted=33）
     state_extra_dim: int = 5               # 慢变负荷摘要维度（含起点温偏）
     origin_ramp_steps: float = 3.0         # 预测起点热惯性门控过渡步数（3 步 = 45s）
     max_step_delta_c: float = 6.0          # 单步（15s）物理最大合理温变阈值（℃）
@@ -1316,6 +1316,155 @@ def causal_clean_o2(
     return clean, is_purge
 
 
+def causal_clean_o2_hysteresis(
+    series: np.ndarray,
+    max_normal_o2: float = 7.5,
+    jump_up_thresh: float = 1.2,
+    settle_margin: float = 0.7,
+    max_fall_step: float = -0.18,
+    max_hold_steps: int = 48,
+    reentry_blend_steps: int = 4,
+    slope_mask_after_steps: int = 8,
+    frozen_window: int = 40,
+    frozen_min_std: float = 0.02,
+) -> tuple[np.ndarray, np.ndarray]:
+    """严格因果 C1_O2 滞回状态机 + 斜率企稳 + 60s 软着陆 + 探头冻结抗反吹滤波器（15s 步长）。
+
+    相比固定冷却步长版本 `causal_clean_o2`，本版本根治三大工程痛点：
+    1. 长回落尾翼假斜率：真实 C1_O2 反吹可拖尾 5~8 分钟，退出反吹态必须同时满足
+       (a) 读数回落至反吹前基线附近 `v <= last_good + settle_margin`（或连续 3 步稳定 <= 6.0%），且
+       (b) 下降斜率已企稳 `dv >= max_fall_step`（阻止在陡降沿提前释放）；
+    2. 退出瞬间阶跃假下行：由反吹态切换回正常态时，在 `reentry_blend_steps=4` 步（60s）内做
+       指数软着陆过渡，并在反吹期及退出后 `slope_mask_after_steps=8` 步（2min）置无效掩码 `mask=1.0`，
+       彻底杜绝退出阶跃被误判为替代燃料爆燃下行脉冲；
+    3. 探头堵塞卡死保护：严格因果滚动 `frozen_window=40` 步（10min）标准差 `< frozen_min_std` 判为冻结并置掩码 `mask=1.0`。
+
+    返回: `(clean_o2 [N] float32, invalid_slope_mask [N] float32 ∈ {0.0, 1.0})`。
+    """
+    x = np.asarray(series, dtype=np.float64)
+    n = len(x)
+    clean = np.empty(n, dtype=np.float32)
+    mask = np.zeros(n, dtype=np.float32)
+    last_good = 2.5
+    state = 0  # 0=正常, 1=反吹或回落尾翼
+    hold = 0
+    prev_raw = 2.5
+    stable_cnt = 0
+    blend_rem = 0
+    mask_rem = 0
+
+    for i in range(n):
+        v = x[i]
+        if not math.isfinite(v):
+            clean[i] = last_good
+            mask[i] = 1.0
+            hold += 1
+            continue
+        dv = v - prev_raw
+        oor = (v > max_normal_o2) or (v < -0.1)
+        ju = (v - last_good) > jump_up_thresh and v > 4.0
+
+        if state == 0:
+            if oor or ju:
+                state = 1
+                hold = 1
+                stable_cnt = 0
+                clean[i] = last_good
+                mask[i] = 1.0
+            else:
+                cv = 0.0 if v < 0.0 else (max_normal_o2 if v > max_normal_o2 else v)
+                if blend_rem > 0:
+                    # 指数软着陆过渡：避免反吹退出时从 last_good 瞬移到 cv 制造假下行斜率
+                    w = 1.0 / float(blend_rem + 1)
+                    cv = (1.0 - w) * last_good + w * cv
+                    blend_rem -= 1
+                clean[i] = cv
+                last_good = cv
+                if mask_rem > 0:
+                    mask[i] = 1.0
+                    mask_rem -= 1
+        else:
+            hold += 1
+            near_base = (0.0 <= v <= last_good + settle_margin)
+            slope_settled = (dv >= max_fall_step) and (abs(dv) <= 0.6)
+            if abs(dv) < 0.15 and 0.0 <= v <= 6.0:
+                stable_cnt += 1
+            else:
+                stable_cnt = 0
+            can_exit = (not oor) and (
+                (near_base and slope_settled)
+                or (stable_cnt >= 3 and slope_settled)
+                or (hold >= max_hold_steps)
+            )
+            if can_exit:
+                state = 0
+                hold = 0
+                target_v = 0.0 if v < 0.0 else (max_normal_o2 if v > max_normal_o2 else v)
+                blend_rem = max(reentry_blend_steps - 1, 0)
+                mask_rem = max(slope_mask_after_steps - 1, 0)
+                w = 1.0 / float(reentry_blend_steps + 1) if reentry_blend_steps > 0 else 1.0
+                cv = (1.0 - w) * last_good + w * target_v
+                clean[i] = cv
+                last_good = cv
+                mask[i] = 1.0
+            else:
+                clean[i] = last_good
+                mask[i] = 1.0
+        prev_raw = v
+
+    # 严格因果探头冻结检测（向量化前缀和计算滚动标准差）
+    if n >= frozen_window:
+        raw_f = np.where(np.isfinite(x), x, 0.0)
+        cs = np.r_[0.0, np.cumsum(raw_f)]
+        cs2 = np.r_[0.0, np.cumsum(raw_f * raw_f)]
+        end = np.arange(1, n + 1, dtype=np.int64)
+        start = np.maximum(0, end - frozen_window)
+        cnt = (end - start).astype(np.float64)
+        mu = (cs[end] - cs[start]) / cnt
+        std = np.sqrt(np.maximum((cs2[end] - cs2[start]) / cnt - mu * mu, 0.0))
+        frozen = (end >= frozen_window) & (std < frozen_min_std)
+        mask = np.where(frozen, 1.0, mask).astype(np.float32)
+
+    return clean, mask
+
+
+def _causal_ols_slope_15s(x: np.ndarray, win: int) -> np.ndarray:
+    """计算严格因果局部最小二乘线性回归斜率（单位：%/min，步长 15s = 0.25min）。
+
+    公式: slope[i] = sum_{j=0}^{win-1} w_j * x[i - (win-1) + j],
+          其中 t_j = 0.25 * j, w_j = (t_j - t_bar) / sum((t - t_bar)^2)。
+    对常数平移 x + c 严格保持斜率不变，且比两点差分抗白噪声强 2~3 倍。
+    """
+    n = len(x)
+    w_eff = min(max(int(win), 2), n)
+    t = np.arange(w_eff, dtype=np.float64) * 0.25
+    tm = t - t.mean()
+    denom = float(np.sum(tm * tm))
+    if denom <= 1e-12:
+        return np.zeros(n, dtype=np.float32)
+    weights = tm / denom
+    conv = np.convolve(np.asarray(x, dtype=np.float64), weights[::-1], mode="full")[:n]
+    conv[: w_eff - 1] = 0.0
+    return conv.astype(np.float32)
+
+
+def _causal_ema_1d(x: np.ndarray, span_steps: int) -> np.ndarray:
+    """严格因果指数滑动平均（对常数平移 x + c 满足 EMA(x+c) = EMA(x) + c）。"""
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    out = np.empty(n, dtype=np.float32)
+    if n == 0:
+        return out
+    alpha = 2.0 / (max(int(span_steps), 1) + 1.0)
+    one_m = 1.0 - alpha
+    cur = float(arr[0])
+    out[0] = cur
+    for i in range(1, n):
+        cur = alpha * float(arr[i]) + one_m * cur
+        out[i] = cur
+    return out
+
+
 def clip_exogenous_matrix_v8(raw_exog: np.ndarray) -> np.ndarray:
     """对 V8 原始外生热工测点执行物理合理区间限幅（兼容经典 `[N, 9]` 与含气体分析仪 `[N, 13]`）。"""
     arr = np.asarray(raw_exog, dtype=np.float32)
@@ -1402,9 +1551,10 @@ def build_exogenous_and_balance_features_v8(
             slope[lag:] = col[lag:] - col[:-lag]
         chans.extend([centered, rel_cur, np.clip(slope * inv_s, -5.0, 5.0)])
 
-    # 可选扩展：纯窗口去漂移（零绝对水平，100% 免疫月度分析仪漂移）因果气体分析仪前馈特征
-    # 物理原则：与 V8 外生特征完全一致，绝不传入绝对 O2/CO 水平值，只保留窗口相对起伏、相对终点与 1min 因果斜率
-    # - c1_only (3ch): [c1_centered, c1_rel_cur, c1_slope_1m]（13/13 个月全年稳定超前）
+    # 可选扩展：纯窗口/因果去漂移（零绝对水平，100% 免疫月度分析仪漂移）气体分析仪前馈特征
+    # - c1_only (3ch): [c1_centered, c1_rel_cur, c1_slope_1m]
+    # - c1_v3_compact (4ch): 滞回软着陆清洗 + [c1_rel_cur, 30m因果氧亏, 2m单边下行斜率, 2m单边上行斜率]
+    # - c1_v3 (6ch): c1_v3_compact + [1m快速下行斜率, 2m二阶拐点加速度]
     # - all3_dedrifted (7ch): c1_only (3ch) + [fjl_o2_centered, fjl_o2_slope_1m, log_co_centered, log_co_slope_1m]
     if cfg.use_gas_features:
         if ex.shape[1] < 13:
@@ -1412,29 +1562,61 @@ def build_exogenous_and_balance_features_v8(
         c1_o2 = ex[:, 9]
         fjl_o2 = ex[:, 10]
         co_raw = ex[:, 11]
+        invalid_mask = np.clip(ex[:, 12], 0.0, 1.0)
+        slope_valid = (1.0 - invalid_mask).astype(np.float32)
 
-        c1_sl1m = np.zeros_like(c1_o2)
-        if lag > 0:
-            c1_sl1m[lag:] = c1_o2[lag:] - c1_o2[:-lag]
-        chans.extend([
-            np.clip((c1_o2 - c1_o2.mean()) / 1.0, -5.0, 5.0),
-            np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
-            np.clip(c1_sl1m / 1.0, -5.0, 5.0),
-        ])
-
-        if cfg.gas_feature_mode != "c1_only":
-            fjl_sl1m = np.zeros_like(fjl_o2)
-            z_co_f = np.log1p(np.clip(co_raw, 0.0, 30000.0)).astype(np.float32)
-            co_sl1m = np.zeros_like(z_co_f)
-            if lag > 0:
-                fjl_sl1m[lag:] = fjl_o2[lag:] - fjl_o2[:-lag]
-                co_sl1m[lag:] = z_co_f[lag:] - z_co_f[:-lag]
+        gmode = cfg.gas_feature_mode
+        if gmode in ("c1_v3", "c1_v3_compact"):
+            # 公式:
+            #   ch1 = clip((O2 - O2[-1]) / 1.0, -5, 5)                              (相对当前点波形)
+            #   ch2 = clip((CausalEMA_30m(O2) - O2) / 1.0, -5, 5)                   (30min 严格因果氧亏，中远期反转锚点)
+            #   ch3 = clip(max(0, -OLS_slope_2m) / 1.0, 0, 5) * slope_valid         (单边下行斜率：燃料爆燃脉冲)
+            #   ch4 = clip(max(0, +OLS_slope_2m) / 1.0, 0, 5) * slope_valid         (单边上行斜率：燃料燃尽断崖)
+            #   [c1_v3 附加]
+            #   ch5 = clip(max(0, -OLS_slope_1m) / 1.5, 0, 5) * slope_valid         (1min 快速下行急冲击)
+            #   ch6 = clip(-(OLS_slope_2m[t] - OLS_slope_2m[t-4]) / 1.0, -5, 5) * slope_valid (二阶拐点加速度)
+            c1_ema30 = _causal_ema_1d(c1_o2, span_steps=min(120, l_steps))
+            c1_deficit = np.clip((c1_ema30 - c1_o2) / 1.0, -5.0, 5.0)
+            sl2m = _causal_ols_slope_15s(c1_o2, win=8)
+            down2m = np.clip(np.maximum(0.0, -sl2m) / 1.0, 0.0, 5.0) * slope_valid
+            up2m = np.clip(np.maximum(0.0, sl2m) / 1.0, 0.0, 5.0) * slope_valid
             chans.extend([
-                np.clip((fjl_o2 - fjl_o2.mean()) / 1.0, -5.0, 5.0),
-                np.clip(fjl_sl1m / 1.0, -5.0, 5.0),
-                np.clip((z_co_f - z_co_f.mean()) / 1.5, -5.0, 5.0),
-                np.clip(co_sl1m / 1.5, -5.0, 5.0),
+                np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
+                c1_deficit,
+                down2m,
+                up2m,
             ])
+            if gmode == "c1_v3":
+                sl1m = _causal_ols_slope_15s(c1_o2, win=4)
+                down1m = np.clip(np.maximum(0.0, -sl1m) / 1.5, 0.0, 5.0) * slope_valid
+                accel2m = np.zeros_like(sl2m)
+                if lag > 0:
+                    accel2m[lag:] = -(sl2m[lag:] - sl2m[:-lag])
+                accel2m = np.clip(accel2m / 1.0, -5.0, 5.0) * slope_valid
+                chans.extend([down1m, accel2m])
+        else:
+            c1_sl1m = np.zeros_like(c1_o2)
+            if lag > 0:
+                c1_sl1m[lag:] = c1_o2[lag:] - c1_o2[:-lag]
+            chans.extend([
+                np.clip((c1_o2 - c1_o2.mean()) / 1.0, -5.0, 5.0),
+                np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
+                np.clip(c1_sl1m / 1.0, -5.0, 5.0),
+            ])
+
+            if gmode != "c1_only":
+                fjl_sl1m = np.zeros_like(fjl_o2)
+                z_co_f = np.log1p(np.clip(co_raw, 0.0, 30000.0)).astype(np.float32)
+                co_sl1m = np.zeros_like(z_co_f)
+                if lag > 0:
+                    fjl_sl1m[lag:] = fjl_o2[lag:] - fjl_o2[:-lag]
+                    co_sl1m[lag:] = z_co_f[lag:] - z_co_f[:-lag]
+                chans.extend([
+                    np.clip((fjl_o2 - fjl_o2.mean()) / 1.0, -5.0, 5.0),
+                    np.clip(fjl_sl1m / 1.0, -5.0, 5.0),
+                    np.clip((z_co_f - z_co_f.mean()) / 1.5, -5.0, 5.0),
+                    np.clip(co_sl1m / 1.5, -5.0, 5.0),
+                ])
 
     exog_feat = np.stack(chans, axis=-1).astype(np.float32)
 
@@ -1476,6 +1658,7 @@ __all__ = [
     "build_temp_features_v8",
     "calibrate_controller_scale",
     "causal_clean_o2",
+    "causal_clean_o2_hysteresis",
     "causal_hilbert_phase",
     "causal_linear_step_convolution",
     "causal_phase_tensor",

@@ -34,6 +34,7 @@ from control_forecast import (
     aggregate_healthy_ladder_temps,
     build_exogenous_and_balance_features_v8,
     causal_clean_o2,
+    causal_clean_o2_hysteresis,
     clip_exogenous_matrix_v8,
     fit_steady_state_heat_balance,
 )
@@ -491,16 +492,25 @@ def load_data(
     ]
     gas_diag: dict[str, float] = {}
     if use_gas_features:
-        c1_o2_clean, c1_o2_purge = causal_clean_o2(frame["c1_o2"].to_numpy(np.float64))
-        decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+        if gas_feature_mode in ("c1_v3", "c1_v3_compact"):
+            c1_o2_clean, c1_o2_mask = causal_clean_o2_hysteresis(frame["c1_o2"].to_numpy(np.float64))
+            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+            mask_col = c1_o2_mask
+            c1_purge_frac = float(c1_o2_mask.mean())
+        else:
+            c1_o2_clean, c1_o2_purge = causal_clean_o2(frame["c1_o2"].to_numpy(np.float64))
+            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+            mask_col = decomp_o2_purge
+            c1_purge_frac = float(c1_o2_purge.mean())
         decomp_co_raw = np.clip(
             np.nan_to_num(frame["decomp_co"].to_numpy(np.float32), nan=0.0, posinf=30000.0, neginf=0.0),
             0.0,
             30000.0,
         ).astype(np.float32)
-        exog_cols.extend([c1_o2_clean, decomp_o2_clean, decomp_co_raw, decomp_o2_purge])
+        exog_cols.extend([c1_o2_clean, decomp_o2_clean, decomp_co_raw, mask_col])
         gas_diag = {
-            "c1_o2_purge_frac": round(float(c1_o2_purge.mean()), 5),
+            "gas_feature_mode": str(gas_feature_mode),
+            "c1_o2_purge_frac": round(c1_purge_frac, 5),
             "decomp_o2_purge_frac": round(float(decomp_o2_purge.mean()), 5),
         }
     exog_raw = np.column_stack(exog_cols).astype(np.float32)
@@ -588,7 +598,8 @@ def load_data(
     if full_train:
         ctrl_params["corr_eval_scope"] = "in_sample_recent_14d"
 
-    gas_extra_ch = (3 if gas_feature_mode == "c1_only" else 7) if use_gas_features else 0
+    _gas_ch_map = {"c1_only": 3, "c1_v3_compact": 4, "c1_v3": 6, "all3_dedrifted": 7}
+    gas_extra_ch = _gas_ch_map.get(gas_feature_mode, 7) if use_gas_features else 0
     cfg = ForecastConfig(
         d_model=d_model,
         n_heads=n_heads,

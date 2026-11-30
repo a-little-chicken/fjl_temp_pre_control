@@ -632,8 +632,29 @@ class ClosedLoopAndIVV8Tests(unittest.TestCase):
         np.testing.assert_allclose(clean1[:120], clean2[:120], atol=0.0)
         np.testing.assert_allclose(purge1[:120], purge2[:120], atol=0.0)
 
-        # 构造 [240, 13] 原始外生+气体矩阵，验证 c1_only (29ch) 与 all3_dedrifted (33ch) 均无 NaN 且与 RouteC 兼容
-        for gmode, exp_ch in (("c1_only", 29), ("all3_dedrifted", 33)):
+        # 验证 v3 滞回+斜率企稳+软着陆+冻结检测状态机：长反吹尾翼彻底切除、退出无陡降假斜率且严格因果
+        from control_forecast import causal_clean_o2_hysteresis
+        o2_long_tail = np.full(240, 3.2, dtype=np.float64)
+        o2_long_tail[50:55] = 15.0
+        # 模拟长达 12 步 (3min) 的指数回落尾翼，且反吹后基线降到 2.3%
+        o2_long_tail[55:67] = np.linspace(12.0, 2.5, 12)
+        o2_long_tail[67:160] = 2.3 + 0.15 * np.sin(np.linspace(0, 4 * np.pi, 93))
+        o2_long_tail[160:] = 2.3  # 冻结卡死段 (>40步)
+        h_clean1, h_mask1 = causal_clean_o2_hysteresis(o2_long_tail)
+        self.assertTrue(np.all(h_clean1 <= 4.0))
+        # 验证退出反吹软着陆无单步陡降 (> -0.4%/步)，且反吹+退出2min期间斜率被严格掩码
+        self.assertGreater(float(np.diff(h_clean1[50:80]).min()), -0.45)
+        self.assertGreater(float(h_mask1[50:68].mean()), 0.9)
+        self.assertGreater(float(h_mask1[205:].mean()), 0.9)  # 冻结段应被掩码
+        # 严格因果性：扰动未来 [120:] 绝不影响 [0:120]
+        o2_lt_pert = o2_long_tail.copy()
+        o2_lt_pert[120:] = 20.9
+        h_clean2, h_mask2 = causal_clean_o2_hysteresis(o2_lt_pert)
+        np.testing.assert_allclose(h_clean1[:120], h_clean2[:120], atol=0.0)
+        np.testing.assert_allclose(h_mask1[:120], h_mask2[:120], atol=0.0)
+
+        # 构造 [240, 13] 原始外生+气体矩阵，验证全部 4 种气体模式均无 NaN、严格平移不变且与 RouteC 兼容
+        for gmode, exp_ch in (("c1_only", 29), ("c1_v3_compact", 30), ("c1_v3", 32), ("all3_dedrifted", 33)):
             cfg_gas = ForecastConfig(
                 history_steps=240, horizon_steps=60, d_model=48, n_heads=4, n_layers=2,
                 use_exogenous=True, use_gas_features=True, gas_feature_mode=gmode, exog_channels=exp_ch,

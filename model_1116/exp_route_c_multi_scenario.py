@@ -716,8 +716,13 @@ def main() -> None:
     p.add_argument("--d-model", type=int, default=96)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--full-data", action="store_true", help="使用100%全量开窑数据训练固定轮次并直接导出上线权重，不留验证集")
-    p.add_argument("--use-gas", action="store_true", help="启用纯窗口去漂移因果气体分析仪前馈特征")
-    p.add_argument("--gas-mode", default="all3_dedrifted", choices=["c1_only", "all3_dedrifted"], help="气体特征模式: c1_only(3ch) 或 all3_dedrifted(7ch)")
+    p.add_argument("--use-gas", action="store_true", help="启用纯窗口/因果去漂移气体分析仪前馈特征")
+    p.add_argument(
+        "--gas-mode",
+        default="all3_dedrifted",
+        choices=["c1_only", "c1_v3_compact", "c1_v3", "all3_dedrifted"],
+        help="气体特征模式: c1_only(3ch) | c1_v3_compact(4ch) | c1_v3(6ch) | all3_dedrifted(7ch)",
+    )
     p.add_argument("--eval-only", action="store_true", help="跳过训练，直接在 Dev/Blind/Post-Blind 评估已有 checkpoint")
     p.add_argument("--ckpt", default=None, help="eval-only 模式下可选指定权重路径（默认 output/best.pt）")
     args = p.parse_args()
