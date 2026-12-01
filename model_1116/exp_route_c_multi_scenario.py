@@ -76,7 +76,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
             dt_s=float(getattr(cfg, "step_seconds", 15.0)),
             k0_c_per_tph=float(getattr(cfg, "prior_gain_c_per_tph", 15.0)),
             tau0_s=float(getattr(cfg, "prior_tau_s", 200.0)),
-            delay_steps=2,
+            delay_steps=int(getattr(cfg, "prior_delay_steps", 2)),
             temp_scale_c=cfg.temperature_scale_c,
             coal_scale_tph=cfg.coal_scale_tph,
         )
@@ -379,6 +379,10 @@ def train_route_c(args: argparse.Namespace) -> dict:
         use_gas_features=use_gas,
         gas_feature_mode=gas_mode,
         split_dates=split_dates,
+        gain_low=float(getattr(args, "gain_low", 10.0)),
+        prior_gain_c_per_tph=float(getattr(args, "prior_gain", 15.0)),
+        prior_tau_s=float(getattr(args, "prior_tau", 200.0)),
+        prior_delay_steps=int(getattr(args, "prior_delay_steps", 2)),
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -424,7 +428,13 @@ def train_route_c(args: argparse.Namespace) -> dict:
         "coal_scale_tph": float(cfg.coal_scale_tph),
         "heat_balance_beta": [float(x) for x in cfg.heat_balance_beta],
         "use_gas_features": bool(cfg.use_gas_features),
+        "gas_feature_mode": str(cfg.gas_feature_mode),
         "exog_channels": int(cfg.exog_channels),
+        "gain_low": float(cfg.gain_low),
+        "gain_high": float(cfg.gain_high),
+        "prior_gain_c_per_tph": float(cfg.prior_gain_c_per_tph),
+        "prior_tau_s": float(cfg.prior_tau_s),
+        "prior_delay_steps": int(cfg.prior_delay_steps),
     }
     protocol = {
         "mode": "full_data_prod" if full_data else "standard_split",
@@ -661,6 +671,10 @@ def eval_all_splits(args: argparse.Namespace) -> dict:
         use_gas_features=use_gas,
         gas_feature_mode=gas_mode,
         split_dates=split_dates,
+        gain_low=float(getattr(args, "gain_low", 10.0)),
+        prior_gain_c_per_tph=float(getattr(args, "prior_gain", 15.0)),
+        prior_tau_s=float(getattr(args, "prior_tau", 200.0)),
+        prior_delay_steps=int(getattr(args, "prior_delay_steps", 2)),
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -731,6 +745,10 @@ def main() -> None:
     p.add_argument("--ckpt", default=None, help="eval-only 模式下可选指定权重路径（默认 output/best.pt）")
     p.add_argument("--split-dates", nargs=3, default=None, metavar=("CUT", "VAL_END", "BLIND_END"),
                    help="可选自定义切分日期 (如 2026-11-01 2026-11-16 2026-12-01)")
+    p.add_argument("--gain-low", type=float, default=10.0, help="StateAdaptiveCoalFOPDT 增益下限")
+    p.add_argument("--prior-gain", type=float, default=15.0, help="扰动观测器先验增益 K0")
+    p.add_argument("--prior-tau", type=float, default=200.0, help="扰动观测器先验时间常数 tau0 (s)")
+    p.add_argument("--prior-delay-steps", type=int, default=2, help="扰动观测器先验纯滞后步数 (15s/步)")
     args = p.parse_args()
     if args.eval_only:
         eval_all_splits(args)

@@ -115,6 +115,9 @@ class ForecastConfig:
     )                                      # 训练集纯物料/燃料稳态热平衡系数 (β0, β_kf, β_af)，严禁含分料阀
     u_min_tph: float = 2.0                 # 现场尾煤给煤机物理下限连锁（t/h）
     u_max_tph: float = 28.0                # 现场尾煤给煤机物理上限（t/h）
+    prior_gain_c_per_tph: float = 15.0     # 扰动观测器先验稳态增益 K0 ℃/(t/h)
+    prior_tau_s: float = 200.0             # 扰动观测器先验时间常数 tau0（秒）
+    prior_delay_steps: int = 2             # 扰动观测器先验纯滞后步数（2 步 = 30s）
 
 
 def num_patches(cfg: ForecastConfig) -> int:
@@ -1244,9 +1247,10 @@ EXOG_V8_CLIP_BOUNDS: tuple[tuple[float, float], ...] = (
     (0.0, 300.0),
 )
 # 扩展 4 列气体分析仪通道物理限幅：[c1_o2_clean(%), decomp_o2_clean(%), decomp_co(ppm), decomp_o2_purge_flag(0/1)]
+# 上限设为 21.0%（空气氧含量物理上限），以兼容鹰鹏（C1_O2 中位数 ~8.7%）与兴业（~3%）
 GAS_EXOG_CLIP_BOUNDS: tuple[tuple[float, float], ...] = (
-    (0.0, 8.0),
-    (0.0, 8.0),
+    (0.0, 21.0),
+    (0.0, 21.0),
     (0.0, 30000.0),
     (0.0, 1.0),
 )

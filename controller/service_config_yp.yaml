@@ -31,6 +31,14 @@ model_meta:
   coal_mean_tph: 12.064988136291504
   coal_scale_tph: 3.719111680984497
   heat_balance_beta: [4.327367556600433, 0.04096512727310493, -0.5688640678472873]
+  use_gas_features: true
+  gas_feature_mode: "all3_dedrifted"
+  exog_channels: 33
+  gain_low: 5.0
+  gain_high: 20.0
+  prior_gain_c_per_tph: 8.0
+  prior_tau_s: 280.0
+  prior_delay_steps: 3
 
 # IIoT 实时接口与 InfluxDB 历史库配置（敏感密码优先通过环境变量 INFLUX_PASSWORD 覆盖，不在仓库明文存放）
 iiot:
@@ -65,6 +73,10 @@ tags:
   ladder_t08:        {node: "DCS", tag: "AI4G1NC01T08.PV"}       # 燃烧室顶 17 阶右墙气体温度 (℃)
   ladder_t09:        {node: "DCS", tag: "AI4G1NC01T09.PV"}       # 燃烧室顶左气体温度 (℃)
   ladder_t10:        {node: "DCS", tag: "AI4G1NC01T10.PV"}       # 燃烧室顶右气体温度 (℃)
+  # 气体分析仪前馈信号（all3_dedrifted：7 通道去漂移 O2/CO）
+  c1_o2:             {node: "DCS", tag: "AI441FX01O2.PV"}        # 预热器 C1 出口 O2 (%)
+  c1_co:             {node: "DCS", tag: "AI441FX01CO.PV"}        # 预热器 C1 出口 CO (ppm)
+  decomp_o2:         {node: "DCS", tag: "AI631FX01_O2.PV"}       # 烟室/分解炉出口 O2 (%)
   # 以下 APC 设定/限幅点位为可选读取；调用 /v1/control 时传入的参数优先级更高
   decompose_temp_sp: {node: "DCS", tag: "APC_Ftemp_SP.VALUE"}    # 分解炉温度设定 (℃)
   mv_low:            {node: "DCS", tag: "APC_Ftemp_min.value"}   # 单秤尾煤下限 (t/h，读取后自动乘 mv_limit_scale=2.0)

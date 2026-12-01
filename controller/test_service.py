@@ -250,6 +250,9 @@ def test_yingpeng_dual_scale_and_5_ladders():
                 "ladder_t08": 955.0 + delta,
                 "ladder_t09": 860.0 + delta,
                 "ladder_t10": 775.0 + delta,
+                "c1_o2": 8.6 - 0.1 * delta,
+                "decomp_o2": 5.5 - 0.08 * delta,
+                "c1_co": 240.0 + 10.0 * delta,
             })
             pt["feed_actual"] = 12.0
             pt["feed_set"] = 12.0

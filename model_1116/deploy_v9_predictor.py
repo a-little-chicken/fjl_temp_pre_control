@@ -73,6 +73,9 @@ class V9OnlinePredictor:
                 cfg_raw.get("heat_balance_beta", (9.086435483670037, 0.028976260005033932, -0.6747474070366711)),
             )
         )
+        use_gas = bool(meta.get("use_gas_features", cfg_raw.get("use_gas_features", False)))
+        gas_mode = str(meta.get("gas_feature_mode", cfg_raw.get("gas_feature_mode", "all3_dedrifted" if use_gas else "none")))
+        exog_ch = int(meta.get("exog_channels", cfg_raw.get("exog_channels", 26)))
         self.cfg = ForecastConfig(
             history_steps=int(cfg_raw.get("history_steps", 240)),
             horizon_steps=int(cfg_raw.get("horizon_steps", 60)),
@@ -85,6 +88,14 @@ class V9OnlinePredictor:
             coal_scale_tph=float(meta.get("coal_scale_tph", cfg_raw.get("coal_scale_tph", 5.303619384765625))),
             heat_balance_beta=hb,
             origin_ramp_steps=float(cfg_raw.get("origin_ramp_steps", 3.0)),
+            use_gas_features=use_gas,
+            gas_feature_mode=gas_mode,
+            exog_channels=exog_ch,
+            gain_low=float(meta.get("gain_low", cfg_raw.get("gain_low", 10.0))),
+            gain_high=float(meta.get("gain_high", cfg_raw.get("gain_high", 20.0))),
+            prior_gain_c_per_tph=float(meta.get("prior_gain_c_per_tph", cfg_raw.get("prior_gain_c_per_tph", 15.0))),
+            prior_tau_s=float(meta.get("prior_tau_s", cfg_raw.get("prior_tau_s", 200.0))),
+            prior_delay_steps=int(meta.get("prior_delay_steps", cfg_raw.get("prior_delay_steps", 2))),
         )
         self.n_scenarios = n_scenarios
         self.model = RouteCMultiScenarioForecaster(self.cfg, n_scenarios=n_scenarios).to(self.device)
@@ -118,8 +129,9 @@ class V9OnlinePredictor:
         ex_raw = np.asarray(exog_hist, dtype=np.float32)
         if th_raw.shape != (self.cfg.history_steps,) or ch_raw.shape != (self.cfg.history_steps,):
             raise ValueError(f"temp_hist/coal_hist 维度必须为 ({self.cfg.history_steps},)")
-        if ex_raw.shape != (self.cfg.history_steps, 9):
-            raise ValueError(f"exog_hist 维度必须为 ({self.cfg.history_steps}, 9)")
+        exp_cols = 13 if self.cfg.use_gas_features else 9
+        if ex_raw.shape != (self.cfg.history_steps, exp_cols):
+            raise ValueError(f"exog_hist 维度必须为 ({self.cfg.history_steps}, {exp_cols})")
 
         sp_h = (
             np.full(self.cfg.history_steps, float(current_sp), dtype=np.float32)
@@ -220,6 +232,14 @@ class V9OnlinePredictor:
             870.0 + 15.0 * np.sin(2.0 * np.pi * (t_axis + 180.0) / 1200.0),  # ladder_med (℃)
             905.0 + 18.0 * np.sin(2.0 * np.pi * (t_axis + 180.0) / 1200.0),  # ladder_hot (℃)
         ]).astype(np.float32)
+        if self.cfg.use_gas_features:
+            gas_pad = np.column_stack([
+                3.0 - 0.5 * np.sin(2.0 * np.pi * t_axis / 1200.0),          # c1_o2 (%)
+                2.5 - 0.4 * np.sin(2.0 * np.pi * t_axis / 1200.0),          # decomp_o2 (%)
+                np.full(self.cfg.history_steps, 200.0, dtype=np.float32),   # co (ppm)
+                np.zeros(self.cfg.history_steps, dtype=np.float32),         # purge_flag
+            ]).astype(np.float32)
+            exog_h = np.concatenate([exog_h, gas_pad], axis=1)
 
         cur_u = float(coal_h[-1])
         res_0 = self.predict(temp_h, coal_h, exog_h, current_sp=900.0, future_coal=np.full(60, cur_u, dtype=np.float32))

@@ -50,6 +50,8 @@ from control_forecast import (
     build_coal_features,
     build_exogenous_and_balance_features_v8,
     build_temp_features_v8,
+    causal_clean_o2,
+    causal_clean_o2_hysteresis,
     coal_recent_stats,
 )
 from exp_route_c_multi_scenario import RouteCMultiScenarioForecaster
@@ -107,6 +109,9 @@ class V9ControlEngine:
         self.enable_actuator_pending_comp = bool(svc.get("enable_actuator_pending_comp", True))
 
         # 1. 构造与锁模权重严格一致的 ForecastConfig（零 CSV 依赖）
+        use_gas = bool(meta.get("use_gas_features", False))
+        gas_mode = str(meta.get("gas_feature_mode", "all3_dedrifted" if use_gas else "none"))
+        exog_ch = int(meta.get("exog_channels", 26))
         self.fcfg = ForecastConfig(
             history_steps=int(svc.get("history_steps", 240)),
             horizon_steps=60,
@@ -118,6 +123,14 @@ class V9ControlEngine:
             coal_scale_tph=float(meta.get("coal_scale_tph", 5.303619384765625)),
             heat_balance_beta=tuple(float(x) for x in meta.get("heat_balance_beta", [9.086435, 0.028976, -0.674747])),
             origin_ramp_steps=3.0,
+            use_gas_features=use_gas,
+            gas_feature_mode=gas_mode,
+            exog_channels=exog_ch,
+            gain_low=float(meta.get("gain_low", 10.0)),
+            gain_high=float(meta.get("gain_high", 20.0)),
+            prior_gain_c_per_tph=float(meta.get("prior_gain_c_per_tph", 15.0)),
+            prior_tau_s=float(meta.get("prior_tau_s", 200.0)),
+            prior_delay_steps=int(meta.get("prior_delay_steps", 2)),
         )
 
         # 2. 加载 V9 锁模权重
@@ -166,9 +179,15 @@ class V9ControlEngine:
         tags_cfg = cfg_dict.get("tags", {}) or {}
         cfg_ladders = sorted(k for k in tags_cfg if str(k).startswith("ladder_t"))
         self.ladder_fields: tuple[str, ...] = tuple(cfg_ladders) if cfg_ladders else LADDER_FIELDS
+        extra_gas_fields: tuple[str, ...] = ()
+        self._co_field: str = "decomp_co"
+        if self.fcfg.use_gas_features:
+            self._co_field = "decomp_co" if "decomp_co" in tags_cfg else ("c1_co" if "c1_co" in tags_cfg else "decomp_co")
+            extra_gas_fields = ("c1_o2", "decomp_o2", self._co_field)
         active_fields = tuple(dict.fromkeys([
             *(f for f in CORE_FIELDS if not f.startswith("ladder_t")),
             *self.ladder_fields,
+            *extra_gas_fields,
         ]))
         self.provider: LiveDataProvider = provider if provider is not None else IIoTDataClient(cfg_dict)
         model_step_s = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
@@ -322,20 +341,31 @@ class V9ControlEngine:
         ladder_med, ladder_hot, healthy_cnt = aggregate_healthy_ladder_temps(ladder_mat)
         healthy_now = int(healthy_cnt[-1])
 
-        exog_raw = np.stack(
-            [
-                arrs["kiln_feed"],
-                arrs["alt_fuel"],
-                arrs["c5b_valve"],
-                arrs["sat_temp"],
-                arrs["kiln_current"],
-                arrs["decompose_press"],
-                arrs["ladder_pressure"],
-                ladder_med.astype(np.float32),
-                ladder_hot.astype(np.float32),
-            ],
-            axis=-1,
-        )  # [240, 9]
+        exog_cols = [
+            arrs["kiln_feed"],
+            arrs["alt_fuel"],
+            arrs["c5b_valve"],
+            arrs["sat_temp"],
+            arrs["kiln_current"],
+            arrs["decompose_press"],
+            arrs["ladder_pressure"],
+            ladder_med.astype(np.float32),
+            ladder_hot.astype(np.float32),
+        ]
+        if self.fcfg.use_gas_features:
+            c1_raw = arrs["c1_o2"].astype(np.float64)
+            do2_raw = arrs["decomp_o2"].astype(np.float64)
+            c1_max_norm = 15.0 if float(np.median(c1_raw)) > 6.0 else 7.5
+            do2_max_norm = 12.0 if float(np.median(do2_raw)) > 5.0 else 8.0
+            if self.fcfg.gas_feature_mode in ("c1_v3", "c1_v3_compact"):
+                c1_clean, mask_col = causal_clean_o2_hysteresis(c1_raw, max_normal_o2=c1_max_norm)
+                do2_clean, _ = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
+            else:
+                c1_clean, _ = causal_clean_o2(c1_raw, max_normal_o2=max(8.0, c1_max_norm))
+                do2_clean, mask_col = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
+            co_raw = np.clip(arrs.get(self._co_field, np.zeros_like(c1_clean)), 0.0, 30000.0).astype(np.float32)
+            exog_cols.extend([c1_clean, do2_clean, co_raw, mask_col])
+        exog_raw = np.stack(exog_cols, axis=-1)  # [240, 9 or 13]
 
         # 3. V9 因果特征构造与单步推理（严格锁定 feed_actual 坐标系，零坐标系偏差）
         t_inf0 = time.perf_counter()

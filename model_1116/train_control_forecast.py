@@ -403,6 +403,9 @@ def load_data(
     use_gas_features: bool = False,
     gas_feature_mode: str = "all3_dedrifted",
     split_dates: tuple[str, str, str] | None = None,
+    prior_gain_c_per_tph: float = 15.0,
+    prior_tau_s: float = 200.0,
+    prior_delay_steps: int = 2,
 ) -> dict:
     """读取 5s 源 CSV 数据，重采样至 15s，执行开窑连续窗口过滤、抗断偶阶梯炉因果聚合、
     拟合纯物料/燃料稳态热平衡与 `feed_actual` 控制器参数，并提取切片及 SP 阶跃子集。
@@ -450,10 +453,15 @@ def load_data(
         if lim_col in header_cols:
             cols.append(lim_col)
     if use_gas_features:
-        for gas_col in ("c1_o2", "decomp_o2", "decomp_co"):
+        for gas_col in ("c1_o2", "decomp_o2"):
             if gas_col not in header_cols:
                 raise ValueError(f"启用 use_gas_features=True 但源 CSV 缺少列: {gas_col}")
             cols.append(gas_col)
+        co_col = "decomp_co" if "decomp_co" in header_cols else ("c1_co" if "c1_co" in header_cols else None)
+        if co_col is not None:
+            cols.append(co_col)
+    else:
+        co_col = None
     frame = pd.read_csv(csv_path, usecols=cols, low_memory=False)
     source_rows = len(frame)
 
@@ -517,21 +525,34 @@ def load_data(
     ]
     gas_diag: dict[str, float] = {}
     if use_gas_features:
+        c1_raw_arr = frame["c1_o2"].to_numpy(np.float64)
+        do2_raw_arr = frame["decomp_o2"].to_numpy(np.float64)
+        # 自适应常规氧含量上界：兴业 P50~3% 保持 7.5%/8.0%；鹰鹏 P50~8.7% 自动放宽至 ~15%，防止误判正常工况为反吹
+        c1_fin = c1_raw_arr[np.isfinite(c1_raw_arr) & (c1_raw_arr >= 0.0) & (c1_raw_arr < 19.5)]
+        c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
+        c1_max_norm = 15.0 if c1_med > 6.0 else 7.5
+        do2_fin = do2_raw_arr[np.isfinite(do2_raw_arr) & (do2_raw_arr >= 0.0) & (do2_raw_arr < 19.5)]
+        do2_med = float(np.median(do2_fin)) if len(do2_fin) > 0 else 3.0
+        do2_max_norm = 12.0 if do2_med > 5.0 else 8.0
+
         if gas_feature_mode in ("c1_v3", "c1_v3_compact"):
-            c1_o2_clean, c1_o2_mask = causal_clean_o2_hysteresis(frame["c1_o2"].to_numpy(np.float64))
-            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+            c1_o2_clean, c1_o2_mask = causal_clean_o2_hysteresis(c1_raw_arr, max_normal_o2=c1_max_norm)
+            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(do2_raw_arr, max_normal_o2=do2_max_norm)
             mask_col = c1_o2_mask
             c1_purge_frac = float(c1_o2_mask.mean())
         else:
-            c1_o2_clean, c1_o2_purge = causal_clean_o2(frame["c1_o2"].to_numpy(np.float64))
-            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(frame["decomp_o2"].to_numpy(np.float64))
+            c1_o2_clean, c1_o2_purge = causal_clean_o2(c1_raw_arr, max_normal_o2=max(8.0, c1_max_norm))
+            decomp_o2_clean, decomp_o2_purge = causal_clean_o2(do2_raw_arr, max_normal_o2=do2_max_norm)
             mask_col = decomp_o2_purge
             c1_purge_frac = float(c1_o2_purge.mean())
-        decomp_co_raw = np.clip(
-            np.nan_to_num(frame["decomp_co"].to_numpy(np.float32), nan=0.0, posinf=30000.0, neginf=0.0),
-            0.0,
-            30000.0,
-        ).astype(np.float32)
+        if co_col is not None:
+            decomp_co_raw = np.clip(
+                np.nan_to_num(frame[co_col].to_numpy(np.float32), nan=0.0, posinf=30000.0, neginf=0.0),
+                0.0,
+                30000.0,
+            ).astype(np.float32)
+        else:
+            decomp_co_raw = np.zeros_like(c1_o2_clean, dtype=np.float32)
         exog_cols.extend([c1_o2_clean, decomp_o2_clean, decomp_co_raw, mask_col])
         gas_diag = {
             "gas_feature_mode": str(gas_feature_mode),
@@ -648,6 +669,9 @@ def load_data(
         origin_ramp_steps=origin_ramp_steps,
         u_min_tph=u_min_tph,
         u_max_tph=u_max_tph,
+        prior_gain_c_per_tph=prior_gain_c_per_tph,
+        prior_tau_s=prior_tau_s,
+        prior_delay_steps=prior_delay_steps,
     )
 
     bad_prefix = np.r_[0, np.cumsum(~valid)]

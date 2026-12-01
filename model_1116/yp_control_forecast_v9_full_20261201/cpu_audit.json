@@ -4,39 +4,39 @@
   "device": "cpu",
   "epoch": 12,
   "data_end": "2026-11-30 23:59:45",
-  "n_parameters": 685483,
+  "n_parameters": 687499,
   "non_finite_params": [],
   "physics_check": {
-    "k_t_c_per_tph": 14.9202,
-    "tau_t_s": 203.54,
+    "k_t_c_per_tph": 12.7508,
+    "tau_t_s": 202.16,
     "step_plus1_15s_c": 0.0,
-    "step_plus1_30s_c": 0.0221,
-    "step_plus1_15m_c": 14.9202,
-    "step_minus1_15m_c": -14.9202,
-    "step_plus2_15m_c": 29.8404,
+    "step_plus1_30s_c": 0.0186,
+    "step_plus1_15m_c": 12.7508,
+    "step_minus1_15m_c": -12.7508,
+    "step_plus2_15m_c": 25.5017,
     "dead_time_15s_zero_ok": true,
     "monotonic_non_decreasing": true,
     "sign_ok": true,
-    "superposition_max_err_c": 4e-06,
-    "symmetry_max_err_c": 2e-06
+    "superposition_max_err_c": 2e-06,
+    "symmetry_max_err_c": 1e-06
   },
   "smoothness_and_scenarios": {
-    "mean_abs_d2_free_mean_c": 0.0618,
-    "mean_abs_d2_scenarios_c": 0.1677,
+    "mean_abs_d2_free_mean_c": 0.0519,
+    "mean_abs_d2_scenarios_c": 0.1384,
     "scenario_probs": [
-      0.1919,
-      0.1751,
-      0.0375,
-      0.4266,
-      0.169
+      0.1217,
+      0.4535,
+      0.1784,
+      0.2184,
+      0.028
     ],
-    "scenario_prob_entropy": 1.4088
+    "scenario_prob_entropy": 1.3547
   },
   "latency_ms": {
     "iters": 100,
-    "p50": 4.78,
-    "p95": 5.9,
-    "p99": 6.39,
-    "mean": 4.92
+    "p50": 4.4,
+    "p95": 4.87,
+    "p99": 5.07,
+    "mean": 4.47
   }
 }

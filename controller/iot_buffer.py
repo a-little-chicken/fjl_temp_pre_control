@@ -89,6 +89,10 @@ FIELD_FALLBACK_DEFAULTS: dict[str, float] = {
     "ladder_t07": 840.0,
     "ladder_t08": 950.0,
     "ladder_t09": 850.0,
+    "c1_o2": 3.0,
+    "decomp_o2": 3.0,
+    "c1_co": 200.0,
+    "decomp_co": 200.0,
     "mv_low": 2.0,
     "mv_high": 24.0,
 }
