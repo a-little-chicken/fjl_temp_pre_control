@@ -85,6 +85,10 @@ FIELD_FALLBACK_DEFAULTS: dict[str, float] = {
     "ladder_t8": 1150.0,
     "ladder_t9": 1150.0,
     "ladder_t10": 1150.0,
+    "ladder_t06": 530.0,
+    "ladder_t07": 840.0,
+    "ladder_t08": 950.0,
+    "ladder_t09": 850.0,
     "mv_low": 2.0,
     "mv_high": 24.0,
 }
@@ -108,6 +112,8 @@ class IIoTDataClient:
     def __init__(self, cfg: dict[str, Any]):
         self.iiot_cfg = cfg.get("iiot", {})
         self.tags_cfg: dict[str, dict[str, str]] = cfg.get("tags", {})
+        svc_cfg = cfg.get("service", {})
+        self.mv_limit_scale = float(svc_cfg.get("mv_limit_scale", 1.0))
         self.base_url = str(self.iiot_cfg.get("iot_base_url", "http://192.168.172.222")).rstrip("/")
         self.read_path = str(self.iiot_cfg.get("read_latest_path", "/iot/api/measure-point/read/latest"))
         self.timeout_s = float(self.iiot_cfg.get("http_timeout_s", 3.0))
@@ -124,6 +130,17 @@ class IIoTDataClient:
                 self._tag_to_fields[tag] = []
                 self._batch_points.append({"node": node, "measurePoint": tag})
             self._tag_to_fields[tag].append(field)
+
+    def _postprocess_record(self, values: dict[str, float]) -> dict[str, float]:
+        """兼容双尾煤秤 (`feed_set = feed_set_1 + feed_set_2`) 与单秤限幅倍率 (`mv_limit_scale`)。"""
+        if "feed_set" not in values and "feed_set_1" in values and "feed_set_2" in values:
+            values["feed_set"] = float(values["feed_set_1"]) + float(values["feed_set_2"])
+        if self.mv_limit_scale != 1.0:
+            if "mv_low" in values:
+                values["mv_low"] = float(values["mv_low"]) * self.mv_limit_scale
+            if "mv_high" in values:
+                values["mv_high"] = float(values["mv_high"]) * self.mv_limit_scale
+        return values
 
     def read_latest_batch(self) -> dict[str, float]:
         """单次 HTTP POST 批量读取全部测点最新值（与 `iiot_client.read_mp_value` 完全同源协议）。"""
@@ -144,7 +161,7 @@ class IIoTDataClient:
                             values[fname] = fv
                 except (TypeError, ValueError):
                     continue
-        return values
+        return self._postprocess_record(values)
 
     def _resolve_influx_password(self) -> str:
         """优先从环境变量读取 InfluxDB 密码，其次尝试读取 iiot-platform 本地覆盖配置。"""
@@ -222,12 +239,13 @@ class IIoTDataClient:
             return []
         merged = merged.iloc[-steps:]
         records: list[dict[str, float]] = []
+        keep_fields = tuple(dict.fromkeys([*CORE_FIELDS, *self.tags_cfg.keys()]))
         for _, row in merged.iterrows():
             rec = {}
-            for k in CORE_FIELDS:
+            for k in keep_fields:
                 if k in row and np.isfinite(row[k]):
                     rec[k] = float(row[k])
-            records.append(rec)
+            records.append(self._postprocess_record(rec))
         return records
 
 
@@ -250,8 +268,10 @@ class CalcinerHistoryBuffer:
         step_seconds: float = 15.0,
         max_temp_jump_c: float = 10.0,
         max_tag_age_s: float = 30.0,
+        active_fields: tuple[str, ...] | None = None,
     ):
         self.provider = provider
+        self.active_fields: tuple[str, ...] = active_fields if active_fields is not None else CORE_FIELDS
         self.history_steps = int(history_steps)
         self.poll_seconds = float(poll_seconds)
         self.step_seconds = float(step_seconds)
@@ -267,10 +287,13 @@ class CalcinerHistoryBuffer:
         self._ring: deque[dict[str, float]] = deque(maxlen=self.ring_steps)
         self._ring_ts: deque[float] = deque(maxlen=self.ring_steps)
         self._raw_temp_recent: deque[float] = deque(maxlen=3)
-        self._last_valid: dict[str, float] = dict(FIELD_FALLBACK_DEFAULTS)
+        self._last_valid: dict[str, float] = {
+            k: FIELD_FALLBACK_DEFAULTS.get(k, 900.0 if k.startswith("ladder_t") else 0.0)
+            for k in self.active_fields
+        }
         self._last_update_ts: float = 0.0
         self._last_tag_ts: dict[str, float] = {}
-        self._tag_missing_streak: dict[str, int] = {k: 0 for k in CORE_FIELDS}
+        self._tag_missing_streak: dict[str, int] = {k: 0 for k in self.active_fields}
         self._last_error: str | None = None
         self._poll_ok_count: int = 0
         self._poll_err_count: int = 0
@@ -303,7 +326,7 @@ class CalcinerHistoryBuffer:
             if records:
                 self._last_update_ts = now_ts
                 last_rec = records[-1]
-                for k in CORE_FIELDS:
+                for k in self.active_fields:
                     if k in last_rec and np.isfinite(last_rec[k]):
                         self._last_tag_ts[k] = now_ts
                         self._tag_missing_streak[k] = 0
@@ -319,7 +342,7 @@ class CalcinerHistoryBuffer:
         """补齐缺失字段、校验有限性、更新逐点新鲜度，并对主温度执行 Hampel 条件中位 + 单步突变钳位保护。"""
         ts = time.time() if now_ts is None else float(now_ts)
         clean: dict[str, float] = {}
-        for k in CORE_FIELDS:
+        for k in self.active_fields:
             v = raw.get(k)
             if v is not None and np.isfinite(v):
                 fv = float(v)
@@ -466,7 +489,7 @@ class CalcinerHistoryBuffer:
 
         # 精确从末端倒推步长 stride 抽取 history_steps 步：保证 rows[-1] == all_rows[-1] (零延迟)
         rows = all_rows[-self.required_ring_steps :: self.model_stride]
-        arrs = {k: np.array([r[k] for r in rows], dtype=np.float32) for k in CORE_FIELDS}
+        arrs = {k: np.array([r[k] for r in rows], dtype=np.float32) for k in self.active_fields}
 
         # 计算过去 10 分钟（120 拍 × 5s）内 feed_set - feed_actual 的中位稳态偏置 b_u (t/h)
         recent_10m = all_rows[-min(120, len(all_rows)) :]

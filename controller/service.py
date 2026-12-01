@@ -55,6 +55,7 @@ from control_forecast import (
 from exp_route_c_multi_scenario import RouteCMultiScenarioForecaster
 
 from controller.iot_buffer import (
+    CORE_FIELDS,
     CalcinerHistoryBuffer,
     IIoTDataClient,
     LADDER_FIELDS,
@@ -162,6 +163,13 @@ class V9ControlEngine:
                 logger.warning("初始化决策轨迹日志失败 (%s): %s", tp, exc)
 
         # 5. 初始化后台 IIoT 5s 滑动采集与 60min 环形缓冲（含逐点新鲜度看门狗）
+        tags_cfg = cfg_dict.get("tags", {}) or {}
+        cfg_ladders = sorted(k for k in tags_cfg if str(k).startswith("ladder_t"))
+        self.ladder_fields: tuple[str, ...] = tuple(cfg_ladders) if cfg_ladders else LADDER_FIELDS
+        active_fields = tuple(dict.fromkeys([
+            *(f for f in CORE_FIELDS if not f.startswith("ladder_t")),
+            *self.ladder_fields,
+        ]))
         self.provider: LiveDataProvider = provider if provider is not None else IIoTDataClient(cfg_dict)
         model_step_s = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
         self.buffer = CalcinerHistoryBuffer(
@@ -171,6 +179,7 @@ class V9ControlEngine:
             step_seconds=model_step_s,
             max_temp_jump_c=float(svc.get("max_temp_jump_c", 10.0)),
             max_tag_age_s=self.max_data_age_s,
+            active_fields=active_fields,
         )
 
     def _build_mpc_config(self, req: ControlRequest | None) -> MPCConfig:
@@ -308,8 +317,8 @@ class V9ControlEngine:
                 cached["diagnostics"]["dedup_reused"] = True
                 return cached
 
-        # 2. 抗断偶阶梯炉 7 支高温热电偶聚合 -> 构造 exog_raw [240, 9]
-        ladder_mat = np.stack([arrs[c] for c in LADDER_FIELDS], axis=-1)  # [240, 7]
+        # 2. 抗断偶阶梯炉高温热电偶聚合 -> 构造 exog_raw [240, 9]
+        ladder_mat = np.stack([arrs[c] for c in self.ladder_fields], axis=-1)  # [240, K_ladder]
         ladder_med, ladder_hot, healthy_cnt = aggregate_healthy_ladder_temps(ladder_mat)
         healthy_now = int(healthy_cnt[-1])
 

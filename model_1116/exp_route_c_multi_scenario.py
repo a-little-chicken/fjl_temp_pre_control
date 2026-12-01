@@ -369,6 +369,7 @@ def train_route_c(args: argparse.Namespace) -> dict:
     full_data = bool(getattr(args, "full_data", False))
     use_gas = bool(getattr(args, "use_gas", False))
     gas_mode = str(getattr(args, "gas_mode", "all3_dedrifted"))
+    split_dates = tuple(args.split_dates) if getattr(args, "split_dates", None) else None
     data = load_data(
         args.csv,
         stride=args.window_stride,
@@ -377,6 +378,7 @@ def train_route_c(args: argparse.Namespace) -> dict:
         full_train=full_data,
         use_gas_features=use_gas,
         gas_feature_mode=gas_mode,
+        split_dates=split_dates,
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -649,6 +651,7 @@ def eval_all_splits(args: argparse.Namespace) -> dict:
     ckpt_path = Path(args.ckpt) if getattr(args, "ckpt", None) else (out_dir / "best.pt")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    split_dates = tuple(args.split_dates) if getattr(args, "split_dates", None) else None
     data = load_data(
         args.csv,
         stride=args.window_stride,
@@ -657,6 +660,7 @@ def eval_all_splits(args: argparse.Namespace) -> dict:
         full_train=False,
         use_gas_features=use_gas,
         gas_feature_mode=gas_mode,
+        split_dates=split_dates,
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -725,6 +729,8 @@ def main() -> None:
     )
     p.add_argument("--eval-only", action="store_true", help="跳过训练，直接在 Dev/Blind/Post-Blind 评估已有 checkpoint")
     p.add_argument("--ckpt", default=None, help="eval-only 模式下可选指定权重路径（默认 output/best.pt）")
+    p.add_argument("--split-dates", nargs=3, default=None, metavar=("CUT", "VAL_END", "BLIND_END"),
+                   help="可选自定义切分日期 (如 2026-11-01 2026-11-16 2026-12-01)")
     args = p.parse_args()
     if args.eval_only:
         eval_all_splits(args)

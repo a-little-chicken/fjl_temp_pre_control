@@ -212,3 +212,62 @@ def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
         assert len(snap["decision"]["forecast"]["u_plan_tph"]) == 18
         assert len(snap["recent_decisions"]) == 1
         assert np.allclose(app.state.engine.controller._prev_t_free_k, prev_free)
+
+
+def test_yingpeng_dual_scale_and_5_ladders():
+    """验证鹰鹏厂双尾煤秤聚合、单秤限幅倍率 (2x) 与 5 路气体阶梯炉热电偶动态适配。"""
+    from controller.iot_buffer import IIoTDataClient
+
+    cfg = {
+        "service": {"mv_limit_scale": 2.0},
+        "tags": {
+            "feed_set_1": {"node": "DCS", "tag": "APC_Ftemp_MV1.VALUE"},
+            "feed_set_2": {"node": "DCS", "tag": "APC_Ftemp_MV2.VALUE"},
+            "mv_low": {"node": "DCS", "tag": "APC_Ftemp_min.value"},
+            "mv_high": {"node": "DCS", "tag": "APC_Ftemp_max.value"},
+            "ladder_t06": {"node": "DCS", "tag": "AI4G1NC01T06.PV"},
+            "ladder_t07": {"node": "DCS", "tag": "AI4G1NC01T07.PV"},
+            "ladder_t08": {"node": "DCS", "tag": "AI4G1NC01T08.PV"},
+            "ladder_t09": {"node": "DCS", "tag": "AI4G1NC01T09.PV"},
+            "ladder_t10": {"node": "DCS", "tag": "AI4G1NC01T10.PV"},
+        },
+    }
+    client_iot = IIoTDataClient(cfg)
+    post = client_iot._postprocess_record({"feed_set_1": 5.3, "feed_set_2": 4.2, "mv_low": 3.0, "mv_high": 8.0})
+    assert abs(post["feed_set"] - 9.5) < 1e-6
+    assert abs(post["mv_low"] - 6.0) < 1e-6
+    assert abs(post["mv_high"] - 16.0) < 1e-6
+
+    class YPMockProvider(MockIIoTProvider):
+        def _make_point(self, temp_c: float) -> dict[str, float]:
+            pt = super()._make_point(temp_c)
+            for k in ("ladder_t1", "ladder_t5", "ladder_t6", "ladder_t7", "ladder_t8", "ladder_t9", "ladder_t10"):
+                pt.pop(k, None)
+            delta = temp_c - self.base_temp
+            pt.update({
+                "ladder_t06": 530.0 + delta,
+                "ladder_t07": 845.0 + delta,
+                "ladder_t08": 955.0 + delta,
+                "ladder_t09": 860.0 + delta,
+                "ladder_t10": 775.0 + delta,
+            })
+            pt["feed_actual"] = 12.0
+            pt["feed_set"] = 12.0
+            pt["mv_low"] = 6.0
+            pt["mv_high"] = 16.0
+            return pt
+
+    from pathlib import Path
+    app = create_app(
+        config_path=Path(__file__).resolve().parent / "service_config_yp.yaml",
+        provider=YPMockProvider(history_len=720, base_temp=905.0, trend_c=8.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        assert app.state.engine.ladder_fields == ("ladder_t06", "ladder_t07", "ladder_t08", "ladder_t09", "ladder_t10")
+        resp = client.post("/v1/control", json={"reset_state": True}).json()
+        assert resp["ok"] is True
+        assert resp["diagnostics"]["healthy_ladder_count"] == 5
+        assert resp["applied_config"]["mv_low"] == 6.0
+        assert resp["applied_config"]["mv_high"] == 16.0

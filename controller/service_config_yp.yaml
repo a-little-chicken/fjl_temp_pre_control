@@ -1,0 +1,105 @@
+# 鹰鹏水泥分解炉尾煤预测+控制子服务配置文件
+# 对接鹰鹏公司 IIoT 平台与 InfluxDB（参考 iiot-platform skill 交互协议）
+
+service:
+  host: "0.0.0.0"
+  port: 8091
+  device: "cpu"  # 纯 CPU 端到端实测 ~5ms（推理）+ ~3ms（MPC），普通工控机无需 GPU
+  model_checkpoint: "model_1116/yp_control_forecast_v9_full_20261201/best.pt"
+  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V9
+  poll_seconds: 5.0
+  control_step_seconds: 5.0
+  model_step_seconds: 15.0
+  history_steps: 240
+  max_temp_jump_c: 10.0  # 5s 单拍主温度允许最大突变幅值，叠加 3 拍 Hampel 中位剔除热电偶尖峰
+  # 核心测点数据陈旧告警阈值（任一核心测点超过该秒数未更新则标记 stale_warning=true）
+  max_data_age_seconds: 30.0
+  # 防同拍并发/重复调用最小间隔（秒），小于该间隔的同参重发直接复用本拍结果不重复推进 IMC
+  min_control_interval_seconds: 2.5
+  # 双坐标系在途执行器瞬态增量补偿（扣除 10min 稳态偏置后仅补偿瞬态未到位增量）
+  enable_actuator_pending_comp: true
+  # 鹰鹏双尾煤秤限幅倍率：APC_Ftemp_min/max 为单秤限幅，而 feed_actual/feed_set 为双秤总流量，故乘以 2.0
+  mv_limit_scale: 2.0
+  # 决策轨迹轮转日志（相对项目根目录或绝对路径；为空则禁用）
+  trace_log_path: "logs/yp_control_trace.jsonl"
+  # 启动时是否从 InfluxDB 拉取过去 60 分钟 (720 步×5s) 完成秒级冷启动回填
+  enable_influx_backfill: true
+
+# 鹰鹏 V9 全量上线模型标定常数（与 model_1116/yp_control_forecast_v9_full_20261201/protocol.json 严格一致，覆盖 2025-12-01 ~ 2026-11-30）
+model_meta:
+  temperature_scale_c: 50.0
+  coal_mean_tph: 12.064988136291504
+  coal_scale_tph: 3.719111680984497
+  heat_balance_beta: [4.327367556600433, 0.04096512727310493, -0.5688640678472873]
+
+# IIoT 实时接口与 InfluxDB 历史库配置（敏感密码优先通过环境变量 INFLUX_PASSWORD 覆盖，不在仓库明文存放）
+iiot:
+  company: "鹰鹏"
+  iot_base_url: "http://192.168.165.208"
+  read_latest_path: "/iot/api/measure-point/read/latest"
+  http_timeout_s: 3.0
+  influxdb:
+    host: "192.168.165.207"
+    port: 8086
+    user: "root"
+    password_env: "INFLUX_PASSWORD"
+    database: "iot_data"
+    timeout_s: 10
+
+# 现场测点位号映射（源自 yingpeng_tags.csv）
+# 注意：部署上线前请在现场核对各测点在 IIoT 平台的实际 nodeCode（如 xncd_wmzzczll 是否位于 DCS 或其他计算节点）
+tags:
+  decompose_temp:    {node: "DCS", tag: "PA_441PR01T02.PV"}      # 分解炉出口温度 (℃)
+  decompose_press:   {node: "DCS", tag: "PA_441PR01P02.PV"}      # 分解炉出口压力 (Pa)
+  feed_set_1:        {node: "DCS", tag: "APC_Ftemp_MV1.VALUE"}   # 1# 尾煤秤 APC 自动输出 (t/h)
+  feed_set_2:        {node: "DCS", tag: "APC_Ftemp_MV2.VALUE"}   # 2# 尾煤秤 APC 自动输出 (t/h)，服务自动求和为 feed_set
+  feed_actual:       {node: "DCS", tag: "xncd_wmzzczll"}         # 入尾煤转子秤总流量反馈 (t/h)
+  alt_fuel:          {node: "DCS", tag: "AIYF013F.PV"}           # 替代燃料 013 皮带秤反馈 (t/h)
+  c5b_valve:         {node: "DCS", tag: "SVAO631PS01.VALUE"}     # C5B 分料阀给定 (%)
+  sat_temp:          {node: "DCS", tag: "PA471KH01T01.PV"}       # 二次风温 / 窑头罩温度 (℃)
+  kiln_current:      {node: "DCS", tag: "AI461KL01I_PJZ1.VALUE"} # 窑主电机电流 (A)
+  kiln_feed:         {node: "DCS", tag: "AI431RO01.PV"}          # 入窑生料投料量 (t/h)
+  ladder_pressure:   {node: "DCS", tag: "AI4G1NC01P01.PV"}       # 阶梯炉燃烧室气体部压力 (Pa)
+  ladder_t06:        {node: "DCS", tag: "AI4G1NC01T06.PV"}       # 燃烧室 0 阶后墙气体温度 (℃)
+  ladder_t07:        {node: "DCS", tag: "AI4G1NC01T07.PV"}       # 燃烧室顶 17 阶左墙气体温度 (℃)
+  ladder_t08:        {node: "DCS", tag: "AI4G1NC01T08.PV"}       # 燃烧室顶 17 阶右墙气体温度 (℃)
+  ladder_t09:        {node: "DCS", tag: "AI4G1NC01T09.PV"}       # 燃烧室顶左气体温度 (℃)
+  ladder_t10:        {node: "DCS", tag: "AI4G1NC01T10.PV"}       # 燃烧室顶右气体温度 (℃)
+  # 以下 APC 设定/限幅点位为可选读取；调用 /v1/control 时传入的参数优先级更高
+  decompose_temp_sp: {node: "DCS", tag: "APC_Ftemp_SP.VALUE"}    # 分解炉温度设定 (℃)
+  mv_low:            {node: "DCS", tag: "APC_Ftemp_min.value"}   # 单秤尾煤下限 (t/h，读取后自动乘 mv_limit_scale=2.0)
+  mv_high:           {node: "DCS", tag: "APC_Ftemp_max.value"}   # 单秤尾煤上限 (t/h，读取后自动乘 mv_limit_scale=2.0)
+
+# 控制器默认参数（每次调用 POST /v1/control 时可实时传参覆盖）
+# 注：pred_horizon/ctrl_horizon/w_move/w_accel/pred_filter_alpha 均按 15s 物理基准标定，5s 下内部自动时间尺度不变换算
+default_mpc:
+  mode: "scenario"
+  pred_horizon: 60       # 完整 900s (15 分钟) 预测与看板展示视野（5s 下展开为 180 步）
+  pred_start_s: 45.0     # DMC 最小预测时域 N1：屏蔽前 45s 纯滞后不可控死区，杜绝死区污染 CVaR
+  pred_end_s: 600.0      # 优化有效预测终点 N2 = 10 分钟（10~15 分钟仅做看板预警展示，不让高噪远期尾部污染当前决策）
+  ctrl_horizon: 3        # 均匀步长模式回退控制时域
+  move_block_seconds: [5.0, 15.0, 30.0, 40.0]
+  dmv_max: 0.30          # 单控制拍 (5s) 最大允许总煤量变化幅值 |dmv| (t/h)
+  dmv_deadband: 0.01     # 安全走廊核心区单拍 (5s) 防抖死区 (t/h)
+  temp_low: 880.0
+  temp_high: 930.0
+  mv_low: 4.0            # 双秤总煤量默认兜底下限 (t/h)
+  mv_high: 24.0          # 双秤总煤量默认兜底上限 (t/h)
+  sp: 905.0              # 鹰鹏分解炉运行设定中位数 ~905℃
+  w_track: 2.5
+  w_low: 14.0
+  w_high: 11.0
+  over_huber_delta_c: 35.0
+  under_huber_delta_c: 25.0
+  w_move: 75.0
+  w_accel: 8.0
+  risk_beta: 0.00008
+  risk_weight: 0.15
+  mean_zone_weight: 3.0
+  horizon_decay: 0.030
+  pred_filter_alpha: 0.55
+  pred_filter_alpha_max: 0.70
+  imc_innov_low_c: 4.0
+  imc_innov_high_c: 15.0
+  robust_gain_scales: [1.0, 1.28]
+  robust_gain_weights: [0.65, 0.35]

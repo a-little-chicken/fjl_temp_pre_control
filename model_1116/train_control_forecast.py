@@ -402,32 +402,50 @@ def load_data(
     full_train: bool = False,
     use_gas_features: bool = False,
     gas_feature_mode: str = "all3_dedrifted",
+    split_dates: tuple[str, str, str] | None = None,
 ) -> dict:
     """读取 5s 源 CSV 数据，重采样至 15s，执行开窑连续窗口过滤、抗断偶阶梯炉因果聚合、
     拟合纯物料/燃料稳态热平衡与 `feed_actual` 控制器参数，并提取切片及 SP 阶跃子集。
+
+    兼容兴业单尾煤秤与鹰鹏双尾煤秤 (`feed_set_1/2`、`c5b_valve_sp`、`ladder_press`、`ladder_t06..t10`)。
 
     当 `full_train=True` 时（上线生产模式）：
     - 100% 全部开窑数据纳入训练集（不留 Dev/Blind 留出集）；
     - `coal_mean_tph / coal_scale_tph / heat_balance_beta / ctrl_params` 在 100% 全量开窑数据上标定；
     - 额外切出末尾 7 天窗口作为 `recent_sanity_ids`（仅用于训练后样本内健康/平滑度体检，严禁当作留出验证）。
     """
+    header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
+    is_dual_scale = ("feed_set" not in header_cols) and (
+        "feed_set_1" in header_cols and "feed_set_2" in header_cols
+    )
+    feed_set_cols = ["feed_set_1", "feed_set_2"] if is_dual_scale else ["feed_set"]
+    c5b_col = "c5b_valve" if "c5b_valve" in header_cols else "c5b_valve_sp"
+    ladder_p_col = "ladder_pressure" if "ladder_pressure" in header_cols else "ladder_press"
+    if all(c in header_cols for c in LADDER_HOT_TC_COLS):
+        ladder_tc_cols = list(LADDER_HOT_TC_COLS)
+    else:
+        ladder_tc_cols = sorted(
+            c for c in header_cols if c.startswith("ladder_t") and c[8:].isdigit()
+        )
+        if not ladder_tc_cols:
+            raise ValueError("源 CSV 缺少阶梯炉温度列 (ladder_t*)")
+
     cols = [
         "time",
         "decompose_temp",
         "feed_actual",
-        "feed_set",
+        *feed_set_cols,
         "kiln_feed",
         "alt_fuel",
-        "c5b_valve",
+        c5b_col,
         "sat_temp",
         "kiln_current",
         "decompose_press",
         "decompose_temp_sp",
         "wmc_auto_switch",
-        "ladder_pressure",
-        *LADDER_HOT_TC_COLS,
+        ladder_p_col,
+        *ladder_tc_cols,
     ]
-    header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
     for lim_col in ("wmc_low_limit", "wmc_high_limit"):
         if lim_col in header_cols:
             cols.append(lim_col)
@@ -450,7 +468,13 @@ def load_data(
     times = pd.DatetimeIndex(frame["time"])
     temp = frame["decompose_temp"].to_numpy(np.float32)
     coal = frame["feed_actual"].to_numpy(np.float32)
-    feed_set = frame["feed_set"].to_numpy(np.float32)
+    if is_dual_scale:
+        feed_set = (
+            frame["feed_set_1"].to_numpy(np.float32)
+            + frame["feed_set_2"].to_numpy(np.float32)
+        ).astype(np.float32)
+    else:
+        feed_set = frame["feed_set"].to_numpy(np.float32)
     sat = frame["sat_temp"].to_numpy(np.float32)
     sp = np.clip(
         frame["decompose_temp_sp"].ffill().fillna(900.0).to_numpy(np.float32),
@@ -458,31 +482,32 @@ def load_data(
         1050.0,
     )
     auto = np.nan_to_num(frame["wmc_auto_switch"].to_numpy(np.float32), nan=0.0)
+    limit_scale = 2.0 if is_dual_scale else 1.0
     if "wmc_low_limit" in frame.columns:
         u_min_arr = np.clip(
-            frame["wmc_low_limit"].ffill().bfill().fillna(u_min_tph).to_numpy(np.float32),
+            frame["wmc_low_limit"].ffill().bfill().fillna(u_min_tph / limit_scale).to_numpy(np.float32) * limit_scale,
             0.0,
-            28.0,
+            30.0,
         )
     else:
         u_min_arr = np.full_like(coal, float(u_min_tph), dtype=np.float32)
     if "wmc_high_limit" in frame.columns:
         u_max_arr = np.clip(
-            frame["wmc_high_limit"].ffill().bfill().fillna(u_max_tph).to_numpy(np.float32),
+            frame["wmc_high_limit"].ffill().bfill().fillna(u_max_tph / limit_scale).to_numpy(np.float32) * limit_scale,
             0.5,
-            28.0,
+            30.0,
         )
     else:
         u_max_arr = np.full_like(coal, float(u_max_tph), dtype=np.float32)
     u_max_arr = np.maximum(u_max_arr, u_min_arr + 0.5).astype(np.float32)
 
-    ladder_p = frame["ladder_pressure"].to_numpy(np.float32)
-    tc_mat = np.column_stack([frame[c].to_numpy(np.float32) for c in LADDER_HOT_TC_COLS])
+    ladder_p = frame[ladder_p_col].to_numpy(np.float32)
+    tc_mat = np.column_stack([frame[c].to_numpy(np.float32) for c in ladder_tc_cols])
     ladder_med, ladder_hot, healthy_count = aggregate_healthy_ladder_temps(tc_mat)
     exog_cols = [
         frame["kiln_feed"].to_numpy(np.float32),
         frame["alt_fuel"].to_numpy(np.float32),
-        frame["c5b_valve"].to_numpy(np.float32),
+        frame[c5b_col].to_numpy(np.float32),
         sat,
         frame["kiln_current"].to_numpy(np.float32),
         frame["decompose_press"].to_numpy(np.float32),
@@ -524,15 +549,19 @@ def load_data(
         & (sat > 800.0)
     )
 
+    cut_ts = pd.Timestamp(split_dates[0]) if split_dates is not None else CUT
+    val_end_ts = pd.Timestamp(split_dates[1]) if split_dates is not None else VAL_END
+    blind_end_ts = pd.Timestamp(split_dates[2]) if split_dates is not None else BLIND_END
+
     if full_train:
         train_time_mask = np.ones(len(frame), dtype=bool)
         val_time_mask = np.zeros(len(frame), dtype=bool)
         blind_time_mask = np.zeros(len(frame), dtype=bool)
         ctrl_eval_mask = np.asarray(times >= (times[-1] - pd.Timedelta(days=14)), dtype=bool)
     else:
-        train_time_mask = np.asarray(times < CUT, dtype=bool)
-        val_time_mask = np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
-        blind_time_mask = np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
+        train_time_mask = np.asarray(times < cut_ts, dtype=bool)
+        val_time_mask = np.asarray((times >= cut_ts) & (times < val_end_ts), dtype=bool)
+        blind_time_mask = np.asarray((times >= val_end_ts) & (times < blind_end_ts), dtype=bool)
         ctrl_eval_mask = val_time_mask
     stat_mask = valid & train_time_mask
     if not stat_mask.any():
@@ -645,10 +674,10 @@ def load_data(
         if len(train) == 0:
             raise RuntimeError("全量模式下无足够有效开窑窗口")
     else:
-        train = origins[t_end < CUT]
-        val = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
-        blind = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
-        post_blind = origins[t_orig >= BLIND_END + pd.Timedelta(minutes=60)]
+        train = origins[t_end < cut_ts]
+        val = origins[(t_orig >= cut_ts + pd.Timedelta(minutes=60)) & (t_end < val_end_ts)]
+        blind = origins[(t_orig >= val_end_ts + pd.Timedelta(minutes=60)) & (t_end < blind_end_ts)]
+        post_blind = origins[t_orig >= blind_end_ts + pd.Timedelta(minutes=60)]
         recent_sanity = val
         if len(train) == 0 or len(val) == 0:
             raise RuntimeError(f"切分后无足够窗口: train={len(train)}, val={len(val)}")
