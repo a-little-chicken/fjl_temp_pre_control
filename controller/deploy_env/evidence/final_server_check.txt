@@ -1,0 +1,27 @@
+--- 默认环境 ---
+/home/anaconda3/bin/python3
+Python 3.7.4
+glibc 2.17
+
+--- 独立环境大小 ---
+155M	/opt/fjl_pre_controller/python310
+1.1G	/opt/fjl_pre_controller/venv
+3.3M	/opt/fjl_pre_controller/env_validation
+
+--- 现有服务 ---
+blj                              RUNNING   pid 12485, uptime 187 days, 3:10:41
+slm1                             FATAL     Exited too quickly (process log may have details)
+slm2                             FATAL     Exited too quickly (process log may have details)
+ts                               RUNNING   pid 1607, uptime 315 days, 5:02:23
+
+--- 监听端口 ---
+State      Recv-Q Send-Q Local Address:Port               Peer Address:Port
+LISTEN     0      128          *:22                       *:*                   users:(("sshd",pid=11354,fd=3))
+LISTEN     0      128          *:36700                    *:*                   users:(("supervisord",pid=18058,fd=5))
+LISTEN     0      128         :::22                      :::*                   users:(("sshd",pid=11354,fd=4))
+
+--- 独立 venv ---
+pip 22.3.1 from /opt/fjl_pre_controller/venv/lib/python3.10/site-packages/pip (python 3.10)
+3.10.10 (main, Mar 21 2023, 18:45:11) [GCC 11.2.0]
+/opt/fjl_pre_controller/venv
+/opt/fjl_pre_controller/python310

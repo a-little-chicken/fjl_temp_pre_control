@@ -1,0 +1,100 @@
+正在复制独立 Python 运行时……
+正在复制 PyTorch 及全部第三方依赖……
+/opt/fjl_pre_controller/env_setup/verify_env.py:69: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient
+[W NNPACK.cpp:64] Could not initialize NNPACK! Reason: Unsupported hardware.
+{
+  "python": "3.10.10",
+  "executable": "/opt/fjl_pre_controller/venv/bin/python",
+  "base_prefix": "/opt/fjl_pre_controller/python310",
+  "glibc": "glibc 2.17",
+  "machine": "x86_64",
+  "packages": {
+    "annotated-types": "0.8.0",
+    "anyio": "4.16.0",
+    "certifi": "2026.11.20",
+    "charset-normalizer": "3.5.3",
+    "click": "8.5.1",
+    "exceptiongroup": "1.3.2",
+    "filelock": "4.1.0",
+    "fsspec": "2026.9.0",
+    "h11": "0.16.0",
+    "httpcore": "1.0.9",
+    "httpx": "0.28.1",
+    "idna": "3.20",
+    "influxdb": "5.3.2",
+    "iniconfig": "2.3.1",
+    "jinja2": "3.1.6",
+    "markupsafe": "3.0.4",
+    "mpmath": "1.3.0",
+    "msgpack": "1.2.4",
+    "networkx": "3.4.2",
+    "numpy": "1.26.4",
+    "packaging": "26.4",
+    "pandas": "2.2.2",
+    "pip": "22.3.1",
+    "pluggy": "1.7.0",
+    "pydantic": "2.14.4",
+    "pydantic-core": "2.50.5",
+    "pygments": "2.21.0",
+    "pytest": "9.2.0",
+    "python-dateutil": "3.0.0",
+    "pytz": "2026.6",
+    "pyyaml": "6.0.4",
+    "requests": "2.34.2",
+    "scipy": "1.13.1",
+    "setuptools": "65.5.0",
+    "six": "1.17.0",
+    "starlette": "1.7.0",
+    "sympy": "1.14.0",
+    "tomli": "2.5.0",
+    "torch": "2.2.2+cpu",
+    "typing-extensions": "4.16.0",
+    "typing-inspection": "0.4.5",
+    "tzdata": "2026.6",
+    "urllib3": "2.8.0",
+    "uvicorn": "0.54.0"
+  },
+  "reference_match": true,
+  "smoke_tests": {
+    "imports": [
+      "torch",
+      "numpy",
+      "pandas",
+      "scipy",
+      "yaml",
+      "pydantic",
+      "starlette",
+      "uvicorn",
+      "httpx",
+      "requests",
+      "influxdb",
+      "pytest",
+      "ssl",
+      "sqlite3",
+      "bz2",
+      "lzma",
+      "ctypes"
+    ],
+    "torch": "2.2.2+cpu",
+    "cuda": null,
+    "torch_cpu_capability": "NO AVX",
+    "torch_threads": 4,
+    "backward_finite": true,
+    "conv1d_finite": true,
+    "transformer_finite": true,
+    "slsqp_solution": [
+      1.0
+    ],
+    "http_test": "ok",
+    "pip_check": "No broken requirements found.",
+    "ca_certificates": {
+      "x509": 137,
+      "crl": 0,
+      "x509_ca": 137
+    }
+  },
+  "hashed_files": 19793
+}
+
+独立环境配置及二进制一致性验收完成；控制器未启动。

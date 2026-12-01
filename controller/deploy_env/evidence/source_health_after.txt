@@ -1,0 +1,2 @@
+fjl_pre_controller               RUNNING   pid 4987, uptime 1 day, 3:12:24
+{"status":"ok","model_version":"V9_smooth_M2_Robust_IMC_V3_5s","control_step_s":5.0,"device":"cpu","ready":true,"buffer_len":720,"required_len":718,"data_age_s":1.93,"core_data_age_s":1.93,"missing_critical_tags":[],"poll_ok_count":19588,"poll_err_count":0,"poll_partial_err_count":0,"last_error":null}

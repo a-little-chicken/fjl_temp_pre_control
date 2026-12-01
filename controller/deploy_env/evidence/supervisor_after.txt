@@ -1,0 +1,4 @@
+blj                              RUNNING   pid 12485, uptime 187 days, 3:06:59
+slm1                             FATAL     Exited too quickly (process log may have details)
+slm2                             FATAL     Exited too quickly (process log may have details)
+ts                               RUNNING   pid 1607, uptime 315 days, 4:58:41

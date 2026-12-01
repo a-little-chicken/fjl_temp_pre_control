@@ -1,0 +1,42 @@
+{
+  "all_pass": true,
+  "checkpoint": "model_1116/yp_control_forecast_v9_full_20261201/best.pt",
+  "device": "cpu",
+  "epoch": 12,
+  "data_end": "2026-11-30 23:59:45",
+  "n_parameters": 685483,
+  "non_finite_params": [],
+  "physics_check": {
+    "k_t_c_per_tph": 14.9202,
+    "tau_t_s": 203.54,
+    "step_plus1_15s_c": 0.0,
+    "step_plus1_30s_c": 0.0221,
+    "step_plus1_15m_c": 14.9202,
+    "step_minus1_15m_c": -14.9202,
+    "step_plus2_15m_c": 29.8405,
+    "dead_time_15s_zero_ok": true,
+    "monotonic_non_decreasing": true,
+    "sign_ok": true,
+    "superposition_max_err_c": 6e-06,
+    "symmetry_max_err_c": 2e-06
+  },
+  "smoothness_and_scenarios": {
+    "mean_abs_d2_free_mean_c": 0.0618,
+    "mean_abs_d2_scenarios_c": 0.1677,
+    "scenario_probs": [
+      0.1919,
+      0.1751,
+      0.0375,
+      0.4266,
+      0.169
+    ],
+    "scenario_prob_entropy": 1.4088
+  },
+  "latency_ms": {
+    "iters": 100,
+    "p50": 22.3,
+    "p95": 27.26,
+    "p99": 29.05,
+    "mean": 22.39
+  }
+}
