@@ -29,6 +29,11 @@ from control_forecast import (
     ForecastConfig,
     MultiScaleDilatedResBlock,
     StateAdaptiveCoalFOPDT,
+    _build_matched_harmonic_bank,
+    build_coal_features,
+    build_exogenous_and_balance_features_v8,
+    build_temp_features_v8,
+    coal_recent_stats,
 )
 from exp_route_a_disturb_observer import (
     CausalThermalDisturbanceObserver,
@@ -54,8 +59,116 @@ from train_control_forecast import (
 )
 
 
+class CombustionO2PhysicsPrior(nn.Module):
+    """C1_O2 燃烧放热物理传热 PDE 先验模块（专用于 c1_v4_phys 模式，100% 严格因果且免疫基线漂移）。
+
+    从气固能量守恒一阶热惯性方程出发：
+        C_th * dT/dt + (1/R_th) * (T - T_eq) = Q_coal(t) + Q_comb(t),   Q_comb(t) ∝ -O2(t)
+    本模块将过去 60min 清洗后的 7 维 C1_O2 特征 `[o2_rel, gap_90, gap_210, def_30m, down_1m, up_1m, valid]`
+    解析映射为三路物理直连输出：
+      1) `o2_dec_feats [B, H, 4]`：未来 60 步逐拍对齐的物理传热曲线，直注解码器 `dec`：
+         - Ψ_90(k)  = g_90(t0)  * (1 - exp(-k*dt / 90s))              (快档在途未释放余热)
+         - Ψ_210(k) = g_210(t0) * (1 - exp(-k*dt / 210s))             (中档在途未释放余热)
+         - Ψ_pde(k) = g_180(t0) * (1 - exp(-k*dt / 180s)) + (M_180 @ h_o2)[k]
+                                                                      (17-周期燃烧谐波经一阶 PDE 精确积分)
+         - Ψ_mr(k)  = def_30m(t0) * (1 - exp(-k*dt / 600s))           (30min 氧亏远期均值回归曲线)
+      2) `o2_phys_delta_c [B, H]`：可学习物理增益组合的直接燃烧温升先验（℃），正增益约束保障短中期爆燃升温方向；
+      3) `o2_cond_vec [B, 6]`：零延迟高频燃烧态摘要，跳过 1min Patch 压缩直通 `scenario_prob_head` 与 `query_cond`。
+    当探头处于反吹/冻结/掉线（valid=0）时，三路物理前馈输出自动归零，确保线上无缝降级。
+    """
+
+    def __init__(
+        self,
+        history_steps: int = 240,
+        horizon_steps: int = 60,
+        dt_seconds: float = 15.0,
+        n_harmonics: int = 17,
+    ):
+        super().__init__()
+        self.history_steps = int(history_steps)
+        self.horizon_steps = int(horizon_steps)
+        self.dt_seconds = float(dt_seconds)
+
+        t_hist = torch.arange(self.history_steps, dtype=torch.float32)
+        t_centered = t_hist - t_hist.mean()
+        self.register_buffer("t_centered", t_centered)
+        self.register_buffer("t_var", (t_centered ** 2).sum().clamp_min(1.0))
+
+        a_bank, phi_fut = _build_matched_harmonic_bank(
+            history_steps=self.history_steps,
+            horizon_steps=self.horizon_steps,
+            dt_seconds=self.dt_seconds,
+            n_periods=int(n_harmonics),
+        )
+        self.register_buffer("a_bank", a_bank)
+        self.register_buffer("phi_fut", phi_fut)
+
+        # 公式: step_tau[k] = 1 - exp(-k*dt / tau),   M_180[k, j] = (1 - a180) * a180^(k - j) (j <= k)
+        k_grid = torch.arange(1, self.horizon_steps + 1, dtype=torch.float32)
+        self.register_buffer("step_90", (1.0 - torch.exp(-k_grid * self.dt_seconds / 90.0)).view(1, -1))
+        self.register_buffer("step_180", (1.0 - torch.exp(-k_grid * self.dt_seconds / 180.0)).view(1, -1))
+        self.register_buffer("step_210", (1.0 - torch.exp(-k_grid * self.dt_seconds / 210.0)).view(1, -1))
+        self.register_buffer("step_600", (1.0 - torch.exp(-k_grid * self.dt_seconds / 600.0)).view(1, -1))
+
+        a180 = float(np.exp(-self.dt_seconds / 180.0))
+        mat = torch.zeros(self.horizon_steps, self.horizon_steps, dtype=torch.float32)
+        for k_idx in range(self.horizon_steps):
+            for j_idx in range(k_idx + 1):
+                mat[k_idx, j_idx] = (1.0 - a180) * (a180 ** (k_idx - j_idx))
+        self.register_buffer("fopdt_mat_180_t", mat.transpose(0, 1).contiguous())
+
+        # 可学习物理先验增益参数（单位 ℃/%）：短中期在途放热通过 softplus 约束为非负，远期氧亏允许自由学习负向回归
+        self.raw_k90 = nn.Parameter(torch.tensor(2.5, dtype=torch.float32))
+        self.raw_k210 = nn.Parameter(torch.tensor(2.5, dtype=torch.float32))
+        self.w_pde = nn.Parameter(torch.tensor(2.0, dtype=torch.float32))
+        self.w_mr = nn.Parameter(torch.tensor(-2.0, dtype=torch.float32))
+
+    def forward(
+        self,
+        o2_seq: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """将历史 C1_O2 7 通道张量 `[B, L, 7]` 转换为解码器逐拍物理特征、直接物理温升先验与高频路由向量。"""
+        dtype = o2_seq.dtype
+        o2_f = o2_seq.to(torch.float32)
+        q_rel = -o2_f[:, :, 0]
+        g90_0 = o2_f[:, -1:, 1]
+        g210_0 = o2_f[:, -1:, 2]
+        def_0 = o2_f[:, -1:, 3]
+        down_0 = o2_f[:, -1:, 4]
+        up_0 = o2_f[:, -1:, 5]
+        v0 = o2_f[:, -1:, 6].clamp(0.0, 1.0)
+
+        q_mean = q_rel.mean(dim=1, keepdim=True)
+        q_slope = ((q_rel - q_mean) * self.t_centered[None, :]).sum(dim=1, keepdim=True) / self.t_var
+        q_det = (q_rel - q_mean) - q_slope * self.t_centered[None, :]
+        coeffs = torch.einsum("bl,mcl->bmc", q_det, self.a_bank)
+        amp2 = coeffs.square().sum(dim=-1)
+        w_spec = F.softmax(amp2 / (amp2.mean(dim=-1, keepdim=True) + 1e-4) * 2.0, dim=-1)
+        h_o2 = (w_spec[:, :, None] * torch.einsum("bmc,mch->bmh", coeffs, self.phi_fut)).sum(dim=1)
+
+        # 公式: Ψ_pde(k) = g_180(t0) * (1 - exp(-k*dt/180)) + (M_180 @ h_o2)[k]
+        g180_0 = 0.35 * g90_0 + 0.65 * g210_0
+        psi_90 = g90_0 * self.step_90
+        psi_210 = g210_0 * self.step_210
+        psi_pde = (g180_0 * self.step_180 + torch.matmul(h_o2, self.fopdt_mat_180_t)).clamp(-6.0, 6.0)
+        psi_mr = def_0 * self.step_600
+
+        o2_dec_feats = torch.stack([psi_90, psi_210, psi_pde, psi_mr], dim=-1) * v0[:, :, None]
+
+        k_90 = F.softplus(self.raw_k90).clamp(0.0, 25.0)
+        k_210 = F.softplus(self.raw_k210).clamp(0.0, 25.0)
+        k_pde = self.w_pde.clamp(-15.0, 25.0)
+        k_mr = self.w_mr.clamp(-25.0, 15.0)
+        o2_phys_delta_c = (k_90 * psi_90 + k_210 * psi_210 + k_pde * psi_pde + k_mr * psi_mr) * v0
+
+        o2_cond_vec = torch.cat(
+            [g90_0 * v0, g210_0 * v0, def_0 * v0, down_0 * v0, up_0 * v0, v0], dim=-1
+        )
+        return o2_dec_feats.to(dtype), o2_phys_delta_c.to(dtype), o2_cond_vec.to(dtype)
+
+
 class RouteCMultiScenarioForecaster(nn.Module):
-    """路线 C 主模型：K=5 多情景概率轨迹生成器（基于纯热扰动观测器 + 模态嵌入解码）。"""
+    """路线 C 主模型：K=5 多情景概率轨迹生成器（基于纯热扰动观测器 + 模态嵌入解码，支持 C1_O2 v4 物理燃烧前馈）。"""
 
     def __init__(
         self,
@@ -64,6 +177,8 @@ class RouteCMultiScenarioForecaster(nn.Module):
         c_temp: int = C_TEMP_V8,
         c_coal: int = C_COAL,
         c_exog: int | None = None,
+        use_aux_o2_head: bool = False,
+        o2_dropout_prob: float = 0.0,
     ):
         super().__init__()
         self.cfg = cfg
@@ -71,6 +186,14 @@ class RouteCMultiScenarioForecaster(nn.Module):
         self.use_exogenous = bool(cfg.use_exogenous)
         self.d_model = int(cfg.d_model)
         c_exog_eff = int(cfg.exog_channels if c_exog is None else c_exog)
+        self.use_o2_v4_phys = bool(
+            self.use_exogenous and cfg.use_gas_features and str(cfg.gas_feature_mode) == "c1_v4_phys"
+        )
+        self.use_o2_v4_lean = bool(
+            self.use_exogenous and cfg.use_gas_features and str(cfg.gas_feature_mode) == "c1_v4_lean"
+        )
+        self.o2_dropout_prob = float(o2_dropout_prob) if self.use_o2_v4_phys else 0.0
+        self.use_aux_o2_head = bool(use_aux_o2_head and self.use_exogenous and cfg.use_gas_features)
 
         self.observer = CausalThermalDisturbanceObserver(
             dt_s=float(getattr(cfg, "step_seconds", 15.0)),
@@ -83,8 +206,47 @@ class RouteCMultiScenarioForecaster(nn.Module):
         self.coal_response = StateAdaptiveCoalFOPDT(cfg)
 
         # 编码器：因果 TCN + 1min Patch Transformer
-        in_ch = 6 + c_temp + (c_exog_eff if self.use_exogenous else 0)
-        self.in_proj = nn.Sequential(nn.Conv1d(in_ch, self.d_model, kernel_size=3, padding=0), nn.GELU())
+        if self.use_o2_v4_phys:
+            base_in_ch = 6 + c_temp + max(c_exog_eff - 7, 0)
+            self.in_proj = nn.Sequential(nn.Conv1d(base_in_ch, self.d_model, kernel_size=3, padding=0), nn.GELU())
+            d_o2 = max(16, self.d_model // 3)
+            self.o2_stem = nn.Sequential(
+                nn.Conv1d(7, d_o2, kernel_size=3, padding=0),
+                nn.GELU(),
+                nn.Conv1d(d_o2, self.d_model, kernel_size=1),
+            )
+            self.o2_fuse_norm = nn.LayerNorm(self.d_model)
+            self.o2_physics = CombustionO2PhysicsPrior(
+                history_steps=cfg.history_steps,
+                horizon_steps=cfg.horizon_steps,
+                dt_seconds=cfg.dt_seconds,
+                n_harmonics=17,
+            )
+            self.o2_dec_proj = nn.Linear(4, self.d_model)
+            nn.init.zeros_(self.o2_dec_proj.weight)
+            nn.init.zeros_(self.o2_dec_proj.bias)
+            cond_extra_dim = 4 + 6
+        elif self.use_o2_v4_lean:
+            # 精简 v4.1：沿用低过拟合的统一 in_proj，无硬加固定温偏，仅零初始化注入 3 路物理曲线 + 4 维直连路由
+            in_ch = 6 + c_temp + c_exog_eff
+            self.in_proj = nn.Sequential(nn.Conv1d(in_ch, self.d_model, kernel_size=3, padding=0), nn.GELU())
+            self.o2_physics = CombustionO2PhysicsPrior(
+                history_steps=cfg.history_steps,
+                horizon_steps=cfg.horizon_steps,
+                dt_seconds=cfg.dt_seconds,
+                n_harmonics=17,
+            )
+            # 冻结未使用的固定增益参数，完全由零初始化的 o2_dec_proj 与解码器端到端学习
+            for p_phys in self.o2_physics.parameters():
+                p_phys.requires_grad_(False)
+            self.o2_dec_proj = nn.Linear(3, self.d_model)
+            nn.init.zeros_(self.o2_dec_proj.weight)
+            nn.init.zeros_(self.o2_dec_proj.bias)
+            cond_extra_dim = 4 + 4
+        else:
+            in_ch = 6 + c_temp + (c_exog_eff if self.use_exogenous else 0)
+            self.in_proj = nn.Sequential(nn.Conv1d(in_ch, self.d_model, kernel_size=3, padding=0), nn.GELU())
+            cond_extra_dim = 4
         self.tcn_blocks = nn.ModuleList([
             nn.Conv1d(self.d_model, self.d_model, kernel_size=3, dilation=d, padding=0)
             for d in (1, 2, 4, 8)
@@ -108,7 +270,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
             f_list.append(torch.cos(k_harm * np.pi * tau_fut))
         self.register_buffer("fut_fourier_feats", torch.stack(f_list, dim=-1).unsqueeze(0))  # [1, H, 10]
         self.fut_pos_proj = nn.Linear(10, self.d_model)
-        self.query_cond = nn.Linear(self.d_model + 4, self.d_model)
+        self.query_cond = nn.Linear(self.d_model + cond_extra_dim, self.d_model)
         self.cross_attn = nn.MultiheadAttention(self.d_model, cfg.n_heads, dropout=cfg.dropout, batch_first=True)
         self.attn_norm = nn.LayerNorm(self.d_model)
         self.dec_blocks = nn.ModuleList([
@@ -128,7 +290,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
             for _ in range(self.n_scenarios)
         ])
         self.scenario_prob_head = nn.Sequential(
-            nn.Linear(self.d_model + 4, 48),
+            nn.Linear(self.d_model + cond_extra_dim, 48),
             nn.GELU(),
             nn.Linear(48, self.n_scenarios),
         )
@@ -138,10 +300,59 @@ class RouteCMultiScenarioForecaster(nn.Module):
             nn.GELU(),
             nn.Linear(self.d_model // 2, 2),
         )
+        if self.use_aux_o2_head:
+            self.aux_o2_head = nn.Sequential(
+                nn.Linear(self.d_model, self.d_model // 2),
+                nn.GELU(),
+                nn.Linear(self.d_model // 2, 1),
+            )
 
         steps = torch.arange(1, cfg.horizon_steps + 1, dtype=torch.float32)
         origin_gate = 1.0 - torch.exp(-steps / max(cfg.origin_ramp_steps, 1e-3))
         self.register_buffer("origin_gate", origin_gate.view(1, -1))
+
+    def _encode_sequence(
+        self,
+        disturb_feats: torch.Tensor,
+        temp_hist: torch.Tensor,
+        exog_hist: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """编码历史多变量特征，返回 `(mem [B, N_patch, D], context [B, D], o2_seq_eff [B, L, 7] | None)`。"""
+        o2_seq_eff: torch.Tensor | None = None
+        if self.use_o2_v4_phys:
+            if exog_hist is not None and exog_hist.shape[-1] >= 7:
+                exog_base = exog_hist[:, :, :-7]
+                o2_seq_eff = exog_hist[:, :, -7:]
+            else:
+                bsz, l_steps, _ = temp_hist.shape
+                base_ex_ch = max(int(self.cfg.exog_channels) - 7, 0)
+                exog_base = torch.zeros(bsz, l_steps, base_ex_ch, device=temp_hist.device, dtype=temp_hist.dtype)
+                o2_seq_eff = torch.zeros(bsz, l_steps, 7, device=temp_hist.device, dtype=temp_hist.dtype)
+
+            # 训练期随机 C1_O2 整窗掉线 Dropout，确保分析仪标定/故障时可无缝退化为纯 V9
+            if self.training and self.o2_dropout_prob > 0.0:
+                keep_mask = (
+                    torch.rand(o2_seq_eff.shape[0], 1, 1, device=o2_seq_eff.device) >= self.o2_dropout_prob
+                ).to(o2_seq_eff.dtype)
+                o2_seq_eff = o2_seq_eff * keep_mask
+
+            base_in = torch.cat([disturb_feats, temp_hist, exog_base], dim=-1).transpose(1, 2)
+            h_base = self.in_proj(F.pad(base_in, (2, 0), mode="replicate"))
+            h_o2 = self.o2_stem(F.pad(o2_seq_eff.transpose(1, 2), (2, 0), mode="replicate"))
+            h = self.o2_fuse_norm((h_base + h_o2).transpose(1, 2)).transpose(1, 2)
+        else:
+            parts = [disturb_feats, temp_hist]
+            if self.use_exogenous and exog_hist is not None:
+                parts.append(exog_hist)
+            x_in = torch.cat(parts, dim=-1).transpose(1, 2)
+            h = self.in_proj(F.pad(x_in, (2, 0), mode="replicate"))
+
+        for conv, norm, d in zip(self.tcn_blocks, self.tcn_norms, (1, 2, 4, 8)):
+            h = h + F.gelu(norm(conv(F.pad(h, (2 * d, 0), mode="replicate"))))
+        tokens = self.patch_proj(h).transpose(1, 2) + self.pos_emb
+        mem = self.transformer(tokens)
+        context = self.ctx_norm(0.6 * mem[:, -1, :] + 0.4 * mem.mean(dim=1))
+        return mem, context, o2_seq_eff
 
     def encode_context(
         self,
@@ -151,16 +362,8 @@ class RouteCMultiScenarioForecaster(nn.Module):
     ) -> torch.Tensor:
         """编码历史特征并返回全局上下文 context [B, D]（供 virtual_step_check 复用）。"""
         disturb_feats, _, _ = self.observer(temp_hist, coal_hist)
-        parts = [disturb_feats, temp_hist]
-        if self.use_exogenous and exog_hist is not None:
-            parts.append(exog_hist)
-        x_in = torch.cat(parts, dim=-1).transpose(1, 2)
-        h = self.in_proj(F.pad(x_in, (2, 0), mode="replicate"))
-        for conv, norm, d in zip(self.tcn_blocks, self.tcn_norms, (1, 2, 4, 8)):
-            h = h + F.gelu(norm(conv(F.pad(h, (2 * d, 0), mode="replicate"))))
-        tokens = self.patch_proj(h).transpose(1, 2) + self.pos_emb
-        mem = self.transformer(tokens)
-        return self.ctx_norm(0.6 * mem[:, -1, :] + 0.4 * mem.mean(dim=1))
+        _, context, _ = self._encode_sequence(disturb_feats, temp_hist, exog_hist)
+        return context
 
     def forward(
         self,
@@ -178,18 +381,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
     ) -> dict[str, torch.Tensor]:
         bsz = temp_hist.shape[0]
         disturb_feats, d_temp_c, regime_amp = self.observer(temp_hist, coal_hist)
-
-        parts = [disturb_feats, temp_hist]
-        if self.use_exogenous and exog_hist is not None:
-            parts.append(exog_hist)
-        x_in = torch.cat(parts, dim=-1).transpose(1, 2)
-        h = self.in_proj(F.pad(x_in, (2, 0), mode="replicate"))
-        for conv, norm, d in zip(self.tcn_blocks, self.tcn_norms, (1, 2, 4, 8)):
-            h = h + F.gelu(norm(conv(F.pad(h, (2 * d, 0), mode="replicate"))))
-
-        tokens = self.patch_proj(h).transpose(1, 2) + self.pos_emb
-        mem = self.transformer(tokens)
-        context = self.ctx_norm(0.6 * mem[:, -1, :] + 0.4 * mem.mean(dim=1))
+        mem, context, o2_seq_eff = self._encode_sequence(disturb_feats, temp_hist, exog_hist)
 
         forced = self.coal_response(
             context, current_coal, candidate_future_coal, coal_recent_mean, coal_recent_std,
@@ -206,17 +398,44 @@ class RouteCMultiScenarioForecaster(nn.Module):
         else:
             op_pt = torch.zeros(bsz, 2, device=temp_hist.device, dtype=temp_hist.dtype)
 
-        cond_vec = torch.cat([context, op_pt, regime_amp], dim=-1)
+        if self.use_o2_v4_phys and o2_seq_eff is not None:
+            o2_dec_feats, o2_phys_delta_c, o2_cond_vec = self.o2_physics(o2_seq_eff)
+            cond_vec = torch.cat([context, op_pt, regime_amp, o2_cond_vec], dim=-1)
+        elif self.use_o2_v4_lean and exog_hist is not None and exog_hist.shape[-1] >= 5:
+            # c1_v4_lean 末 5 通道: [c1_rel_cur, def_30m, down2m, up2m, gap_150]
+            lean5 = exog_hist[:, :, -5:]
+            ones_v = torch.ones_like(lean5[:, :, 0:1])
+            # 适配为 7 通道供 CombustionO2PhysicsPrior 解析提取 [Psi_150, Psi_pde, Psi_mr]（不叠加硬偏移）
+            o2_pack = torch.cat(
+                [lean5[:, :, 0:1], lean5[:, :, 4:5], lean5[:, :, 4:5], lean5[:, :, 1:2], lean5[:, :, 2:3], lean5[:, :, 3:4], ones_v],
+                dim=-1,
+            )
+            dec_4, _, _ = self.o2_physics(o2_pack)
+            o2_dec_feats = torch.stack([dec_4[:, :, 0], dec_4[:, :, 2], dec_4[:, :, 3]], dim=-1)  # [B, H, 3]
+            o2_phys_delta_c = None
+            o2_cond_vec = torch.cat(
+                [lean5[:, -1, 4:5], lean5[:, -1, 1:2], lean5[:, -1, 2:3], lean5[:, -1, 3:4]], dim=-1
+            )  # [B, 4]: [gap_150, def_30m, down2m, up2m]
+            cond_vec = torch.cat([context, op_pt, regime_amp, o2_cond_vec], dim=-1)
+        else:
+            o2_dec_feats = None
+            o2_phys_delta_c = None
+            cond_vec = torch.cat([context, op_pt, regime_amp], dim=-1)
+
         fut_pos = self.fut_pos_proj(self.fut_fourier_feats.to(dtype=temp_hist.dtype))
         q = fut_pos.expand(bsz, -1, -1) + self.query_cond(cond_vec)[:, None, :]
         a_out, _ = self.cross_attn(q, mem, mem, need_weights=False)
         dec = self.attn_norm(q + a_out)  # [B, H, D]
+        if o2_dec_feats is not None:
+            dec = dec + self.o2_dec_proj(o2_dec_feats)
         for blk in self.dec_blocks:
             dec = blk(dec)
 
-        # 共享纯扰动谐波先验 + K=5 个独立情景分支
+        # 共享纯扰动谐波先验 (+ C1_O2 燃烧物理传热先验) + K=5 个独立情景分支
         gate_raw = self.harm_gate_net(torch.cat([context, regime_amp], dim=-1))
         d_prior = self.harmonic_prior(d_temp_c, torch.sigmoid(gate_raw[:, 0:1]) * 1.2, F.softplus(gate_raw[:, 1:2]) + 0.15)
+        if o2_phys_delta_c is not None:
+            d_prior = d_prior + o2_phys_delta_c
         scen_list = []
         for head in self.scenario_heads:
             d_k = (d_prior + head(dec).squeeze(-1) * self.cfg.temperature_scale_c) * self.origin_gate
@@ -238,7 +457,7 @@ class RouteCMultiScenarioForecaster(nn.Module):
 
         forced_used = forced_delta.detach() if detach_forced else forced_delta
         temperature_delta = free_mean + forced_used
-        return {
+        out_dict = {
             "free_scenarios_c": free_scenarios,
             "scenario_logits": scen_logits,
             "scenario_probs": scen_probs,
@@ -258,6 +477,9 @@ class RouteCMultiScenarioForecaster(nn.Module):
             "w_basis": forced["w_basis"],
             "prior_loss": forced["prior_loss"],
         }
+        if self.use_aux_o2_head:
+            out_dict["aux_fut_o2_delta"] = self.aux_o2_head(dec).squeeze(-1) * self.origin_gate
+        return out_dict
 
 
 def eval_multi_scenario_metrics(
@@ -351,6 +573,100 @@ def eval_multi_scenario_metrics(
     }
 
 
+@torch.no_grad()
+def virtual_o2_step_check(
+    model: RouteCMultiScenarioForecaster,
+    cfg: ForecastConfig,
+    device: torch.device,
+) -> dict[str, object]:
+    """受控单变量 C1_O2 燃烧脉冲物理自检（类比尾煤 virtual_step_check）：
+    固定温度 900℃、尾煤 12.5 t/h 与其余全部测点平直，仅对 C1_O2 施加：
+      1) 1min / 2min 爆燃骤降（2.5% -> 0.5%，物理上 +1m~+5m 必须给出正向升温预警）；
+      2) 2min 燃尽跃升（2.5% -> 4.5%，物理上 +1m~+5m 应给出负向降温预警）；
+      3) 探头掉线/反吹掩码（invalid=1）时的无感安全降级测试。
+    """
+    if not cfg.use_gas_features:
+        return {"skipped": True}
+    was_training = model.training
+    model.eval()
+    L = cfg.history_steps
+    t_flat = np.full(L, 900.0, dtype=np.float32)
+    sp_flat = np.full(L, 900.0, dtype=np.float32)
+    u_flat = np.full(L, 12.5, dtype=np.float32)
+    ex_base = np.zeros((L, 13), dtype=np.float32)
+    ex_base[:, 0] = 419.5
+    ex_base[:, 1] = 18.0
+    ex_base[:, 2] = 60.0
+    ex_base[:, 3] = 1120.0
+    ex_base[:, 4] = 850.0
+    ex_base[:, 5] = -1090.0
+    ex_base[:, 6] = -400.0
+    ex_base[:, 7] = 1000.0
+    ex_base[:, 8] = 150.0
+    ex_base[:, 9] = 2.5
+    ex_base[:, 10] = 2.5
+    ex_base[:, 11] = 200.0
+    ex_base[:, 12] = 0.0
+
+    def _run(ex13: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        tf = build_temp_features_v8(t_flat, sp_flat, cfg)
+        cf_u = build_coal_features(u_flat, cfg)
+        ef, se = build_exogenous_and_balance_features_v8(ex13, u_flat, t_flat, sp_flat, cfg)
+        cm, cs = coal_recent_stats(u_flat, cfg)
+        out = model(
+            temp_hist=torch.from_numpy(tf[None]).to(device),
+            coal_hist=torch.from_numpy(cf_u[None]).to(device),
+            current_coal=torch.tensor([12.5], dtype=torch.float32, device=device),
+            candidate_future_coal=torch.full((1, cfg.horizon_steps), 12.5, dtype=torch.float32, device=device),
+            coal_recent_mean=torch.tensor([cm], dtype=torch.float32, device=device),
+            coal_recent_std=torch.tensor([cs], dtype=torch.float32, device=device),
+            exog_hist=torch.from_numpy(ef[None]).to(device),
+            state_extra=torch.from_numpy(se[None]).to(device),
+            current_temp=torch.tensor([900.0], dtype=torch.float32, device=device),
+            current_sp=torch.tensor([900.0], dtype=torch.float32, device=device),
+        )
+        return out["free_delta_c"][0].cpu().numpy(), out["scenario_probs"][0].cpu().numpy()
+
+    base_f, base_p = _run(ex_base)
+    res: dict[str, object] = {}
+    for name, n_st, target in [
+        ("plunge_1m", 4, 0.5),
+        ("plunge_2m", 8, 0.5),
+        ("surge_2m", 8, 4.5),
+    ]:
+        ex = ex_base.copy()
+        ex[-n_st:, 9] = np.linspace(2.5, target, n_st)
+        fr, pr = _run(ex)
+        df = fr - base_f
+        res[name] = {
+            "d_1m": round(float(df[3]), 2),
+            "d_3m": round(float(df[11]), 2),
+            "d_5m": round(float(df[19]), 2),
+            "d_10m": round(float(df[39]), 2),
+            "d_15m": round(float(df[59]), 2),
+            "prob_shift_l1": round(float(np.abs(pr - base_p).sum()), 4),
+        }
+
+    # 检查 valid=0（探头掉线/反吹）且 O2 跳变时，物理前馈是否被安全屏蔽
+    ex_off = ex_base.copy()
+    ex_off[-8:, 9] = np.linspace(2.5, 0.5, 8)
+    ex_off[:, 12] = 1.0
+    fr_off, _ = _run(ex_off)
+    res["offline_finite"] = bool(np.isfinite(fr_off).all())
+    if getattr(model, "use_o2_v4_phys", False):
+        phys = model.o2_physics
+        res["learned_o2_gains_c_per_pct"] = {
+            "k90": round(float(F.softplus(phys.raw_k90).clamp(0.0, 25.0).item()), 3),
+            "k210": round(float(F.softplus(phys.raw_k210).clamp(0.0, 25.0).item()), 3),
+            "w_pde": round(float(phys.w_pde.clamp(-15.0, 25.0).item()), 3),
+            "w_mr": round(float(phys.w_mr.clamp(-25.0, 15.0).item()), 3),
+        }
+    res["pass_short_term_sign"] = bool(res["plunge_1m"]["d_3m"] > 0.0 and res["surge_2m"]["d_3m"] < 0.0)
+    if was_training:
+        model.train()
+    return res
+
+
 def _write_history_csv(path: Path, rows: list[dict]) -> None:
     """将每轮训练指标写入 CSV，便于上线前审阅收敛曲线。"""
     if not rows:
@@ -416,7 +732,15 @@ def train_route_c(args: argparse.Namespace) -> dict:
         val_sp_loose_loader = DataLoader(val_sp_loose_ds, batch_size=128, shuffle=False, num_workers=0)
         sanity_loader = None
 
-    model = RouteCMultiScenarioForecaster(cfg, n_scenarios=5).to(device)
+    aux_o2_weight = float(getattr(args, "aux_o2_weight", 0.0))
+    o2_dropout_prob = float(getattr(args, "o2_dropout", 0.10 if gas_mode == "c1_v4_phys" else 0.0))
+    use_aux_o2_head = bool(aux_o2_weight > 0.0 and use_gas)
+    model = RouteCMultiScenarioForecaster(
+        cfg,
+        n_scenarios=5,
+        use_aux_o2_head=use_aux_o2_head,
+        o2_dropout_prob=o2_dropout_prob,
+    ).to(device)
     loss_fn = V8TrajectoryLoss(horizon=cfg.horizon_steps, high_threshold_c=930.0, low_threshold_c=880.0).to(device)
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -430,6 +754,8 @@ def train_route_c(args: argparse.Namespace) -> dict:
         "use_gas_features": bool(cfg.use_gas_features),
         "gas_feature_mode": str(cfg.gas_feature_mode),
         "exog_channels": int(cfg.exog_channels),
+        "use_aux_o2_head": bool(use_aux_o2_head),
+        "o2_dropout_prob": float(o2_dropout_prob),
         "gain_low": float(cfg.gain_low),
         "gain_high": float(cfg.gain_high),
         "prior_gain_c_per_tph": float(cfg.prior_gain_c_per_tph),
@@ -536,7 +862,16 @@ def train_route_c(args: argparse.Namespace) -> dict:
                 weights=loss_fn.horizon_weights, include_q50=False,
             )
 
-            loss = 0.60 * l_wta + 0.40 * l_mean + 2.0 * l_cls + 1.0 * l_coal + 0.25 * l_q
+            # 5) 可选多任务辅助监督：利用训练集中现成的未来 15min C1_O2 轨迹作为燃烧锁相监督（推理零依赖）
+            if use_aux_o2_head and ("fut_c1_o2_delta" in batch) and ("aux_fut_o2_delta" in out):
+                fut_o2_d = batch["fut_c1_o2_delta"].to(device, non_blocking=True)
+                fut_o2_v = batch["fut_c1_o2_valid"].to(device, non_blocking=True)
+                o2_err = F.smooth_l1_loss(out["aux_fut_o2_delta"], fut_o2_d, reduction="none", beta=0.5)
+                l_aux_o2 = (o2_err * fut_o2_v).sum() / fut_o2_v.sum().clamp_min(1.0)
+            else:
+                l_aux_o2 = torch.tensor(0.0, device=device)
+
+            loss = 0.60 * l_wta + 0.40 * l_mean + 2.0 * l_cls + 1.0 * l_coal + 0.25 * l_q + aux_o2_weight * l_aux_o2
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -682,14 +1017,24 @@ def eval_all_splits(args: argparse.Namespace) -> dict:
         exog_raw=data["exog_raw"], sp_arr=data["sp"], auto_arr=data["auto"],
         u_min_arr=data["u_min_arr"], u_max_arr=data["u_max_arr"],
     )
-    model = RouteCMultiScenarioForecaster(cfg, n_scenarios=5).to(device)
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    has_aux_o2 = any(k.startswith("aux_o2_head.") for k in ckpt["state_dict"].keys())
+    model = RouteCMultiScenarioForecaster(cfg, n_scenarios=5, use_aux_o2_head=has_aux_o2).to(device)
     model.load_state_dict(ckpt["state_dict"], strict=True)
     model.eval()
     loss_fn = V8TrajectoryLoss(horizon=cfg.horizon_steps, high_threshold_c=930.0, low_threshold_c=880.0).to(device)
     use_pin = device.type == "cuda"
 
-    summary: dict = {"checkpoint": str(ckpt_path), "use_gas": use_gas, "splits": {}}
+    o2_step_rep = virtual_o2_step_check(model, cfg, device)
+    print("VirtualO2StepCheck", json.dumps(o2_step_rep, ensure_ascii=False), flush=True)
+    summary: dict = {
+        "checkpoint": str(ckpt_path),
+        "use_gas": use_gas,
+        "gas_mode": gas_mode,
+        "has_aux_o2_head": bool(has_aux_o2),
+        "virtual_o2_step_check": o2_step_rep,
+        "splits": {},
+    }
     for sp_name, id_key in [("dev", "val_ids"), ("blind", "blind_ids"), ("post_blind_nov", "post_blind_ids")]:
         ids = data[id_key]
         if len(ids) == 0:
@@ -738,9 +1083,11 @@ def main() -> None:
     p.add_argument(
         "--gas-mode",
         default="all3_dedrifted",
-        choices=["c1_only", "c1_v3_compact", "c1_v3", "all3_dedrifted"],
-        help="气体特征模式: c1_only(3ch) | c1_v3_compact(4ch) | c1_v3(6ch) | all3_dedrifted(7ch)",
+        choices=["c1_only", "c1_v3_compact", "c1_v4_lean", "c1_v3", "c1_v4_phys", "all3_dedrifted"],
+        help="气体特征模式: c1_only(3ch) | c1_v3_compact(4ch) | c1_v4_lean(5ch+零初值PDE) | c1_v3(6ch) | c1_v4_phys(7ch) | all3_dedrifted(7ch)",
     )
+    p.add_argument("--aux-o2-weight", type=float, default=0.0, help="c1_v4_phys 模式下未来 15min C1_O2 多任务辅助损失权重（推荐 0.0 或 0.15）")
+    p.add_argument("--o2-dropout", type=float, default=0.10, help="c1_v4_phys 模式训练期整窗 C1_O2 随机掉线比例（增强探头标定/故障鲁棒性）")
     p.add_argument("--eval-only", action="store_true", help="跳过训练，直接在 Dev/Blind/Post-Blind 评估已有 checkpoint")
     p.add_argument("--ckpt", default=None, help="eval-only 模式下可选指定权重路径（默认 output/best.pt）")
     p.add_argument("--split-dates", nargs=3, default=None, metavar=("CUT", "VAL_END", "BLIND_END"),

@@ -103,8 +103,8 @@ class ForecastConfig:
     # --- 5. 外生热平衡、气体分析仪特征、起点门控与物理给煤机限幅 ---
     use_exogenous: bool = True             # 是否启用防漂移外生+热平衡特征流
     use_gas_features: bool = False         # 是否启用气体分析仪燃烧前馈特征流
-    gas_feature_mode: str = "all3_dedrifted"  # "none" | "c1_only"(3ch) | "c1_v3_compact"(4ch) | "c1_v3"(6ch) | "all3_dedrifted"(7ch)
-    exog_channels: int = 26                # 外生流通道数（经典 26；c1_only=29；c1_v3_compact=30；c1_v3=32；all3_dedrifted=33）
+    gas_feature_mode: str = "all3_dedrifted"  # "none" | "c1_only"(3ch) | "c1_v3_compact"(4ch) | "c1_v4_lean"(5ch) | "c1_v3"(6ch) | "c1_v4_phys"(7ch) | "all3_dedrifted"(7ch)
+    exog_channels: int = 26                # 外生流通道数（经典 26；c1_only=29；c1_v3_compact=30；c1_v4_lean=31；c1_v3=32；c1_v4_phys/all3_dedrifted=33）
     state_extra_dim: int = 5               # 慢变负荷摘要维度（含起点温偏）
     origin_ramp_steps: float = 3.0         # 预测起点热惯性门控过渡步数（3 步 = 45s）
     max_step_delta_c: float = 6.0          # 单步（15s）物理最大合理温变阈值（℃）
@@ -1469,6 +1469,29 @@ def _causal_ema_1d(x: np.ndarray, span_steps: int) -> np.ndarray:
     return out
 
 
+def _causal_fopdt_1d(x: np.ndarray, tau_s: float, dt_s: float = 15.0) -> np.ndarray:
+    """严格因果一阶惯性低通滤波（零纯滞后），用于计算燃烧放热与炉体吸热的在途热势差。
+
+    公式:
+        alpha = exp(-dt_s / tau_s)
+        y[0] = x[0],   y[t] = alpha * y[t-1] + (1 - alpha) * x[t]
+    平移不变性: 对任意常数漂移 c，FOPDT(x + c) = FOPDT(x) + c，因此 (x - FOPDT(x)) 严格免疫探头基线漂移。
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    out = np.empty(n, dtype=np.float32)
+    if n == 0:
+        return out
+    alpha = math.exp(-float(dt_s) / max(float(tau_s), 1.0))
+    one_m = 1.0 - alpha
+    cur = float(arr[0])
+    out[0] = cur
+    for i in range(1, n):
+        cur = alpha * cur + one_m * float(arr[i])
+        out[i] = cur
+    return out
+
+
 def clip_exogenous_matrix_v8(raw_exog: np.ndarray) -> np.ndarray:
     """对 V8 原始外生热工测点执行物理合理区间限幅（兼容经典 `[N, 9]` 与含气体分析仪 `[N, 13]`）。"""
     arr = np.asarray(raw_exog, dtype=np.float32)
@@ -1559,6 +1582,8 @@ def build_exogenous_and_balance_features_v8(
     # - c1_only (3ch): [c1_centered, c1_rel_cur, c1_slope_1m]
     # - c1_v3_compact (4ch): 滞回软着陆清洗 + [c1_rel_cur, 30m因果氧亏, 2m单边下行斜率, 2m单边上行斜率]
     # - c1_v3 (6ch): c1_v3_compact + [1m快速下行斜率, 2m二阶拐点加速度]
+    # - c1_v4_phys (7ch): 滞回软着陆清洗 + [c1_rel_cur, 零延迟在途热势差g_90s, 零延迟在途热势差g_210s,
+    #                                      30m因果氧亏, 1m快速下行斜率, 1m快速上行斜率, 探头有效位valid]
     # - all3_dedrifted (7ch): c1_only (3ch) + [fjl_o2_centered, fjl_o2_slope_1m, log_co_centered, log_co_slope_1m]
     if cfg.use_gas_features:
         if ex.shape[1] < 13:
@@ -1570,7 +1595,58 @@ def build_exogenous_and_balance_features_v8(
         slope_valid = (1.0 - invalid_mask).astype(np.float32)
 
         gmode = cfg.gas_feature_mode
-        if gmode in ("c1_v3", "c1_v3_compact"):
+        if gmode == "c1_v4_lean":
+            # 精简物理 v4.1 (5ch): 保留 v3_compact 低噪 4 通道（不盲屏蔽 c1_deficit）+ 1 路零延迟 150s 在途热势差
+            # 公式:
+            #   ch1 = clip((O2 - O2[-1]) / 1.0, -5, 5)
+            #   ch2 = clip((CausalEMA_30m(O2) - O2) / 1.0, -5, 5)                   (不乘 valid，避免 17% 盲期截断)
+            #   ch3 = clip(max(0, -OLS_slope_2m) / 1.0, 0, 5) * slope_valid
+            #   ch4 = clip(max(0, +OLS_slope_2m) / 1.0, 0, 5) * slope_valid
+            #   ch5 = clip(((-O2) - FOPDT_150s(-O2)) / 1.0, -5, 5)                  (零延迟 150s 在途热势差；反吹平滑自然归零)
+            c1_ema30 = _causal_ema_1d(c1_o2, span_steps=min(120, l_steps))
+            c1_deficit = np.clip((c1_ema30 - c1_o2) / 1.0, -5.0, 5.0)
+            sl2m = _causal_ols_slope_15s(c1_o2, win=8)
+            down2m = np.clip(np.maximum(0.0, -sl2m) / 1.0, 0.0, 5.0) * slope_valid
+            up2m = np.clip(np.maximum(0.0, sl2m) / 1.0, 0.0, 5.0) * slope_valid
+            q_comb = (-c1_o2).astype(np.float64)
+            y_150 = _causal_fopdt_1d(q_comb, tau_s=150.0, dt_s=float(cfg.dt_seconds))
+            gap_150 = np.clip((q_comb.astype(np.float32) - y_150) / 1.0, -5.0, 5.0)
+            chans.extend([
+                np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
+                c1_deficit,
+                down2m,
+                up2m,
+                gap_150,
+            ])
+        elif gmode == "c1_v4_phys":
+            # 物理零群延迟燃烧在途热势差 + 1min 快速非对称斜率 + 30min 氧亏 + 有效位（全部严格平移不变）
+            # 公式:
+            #   q(t) = -O2(t)                                                       (瞬时燃烧放热驱力, %)
+            #   g_tau(t) = clip((q(t) - FOPDT_tau(q)(t)) / 1.0, -5, 5) * valid      (tau ∈ {90s, 210s} 零延迟在途热势差)
+            #   def_30m(t) = clip((CausalEMA_30m(O2)(t) - O2(t)) / 1.0, -5, 5)      (30min 因果氧亏，远期均值回归锚点)
+            #   down_1m/up_1m = clip(max(0, ∓OLS_slope_1m) / 1.5, 0, 5) * valid     (1min 快速非对称脉冲)
+            q_comb = (-c1_o2).astype(np.float64)
+            dt_s = float(cfg.dt_seconds)
+            y_90 = _causal_fopdt_1d(q_comb, tau_s=90.0, dt_s=dt_s)
+            y_210 = _causal_fopdt_1d(q_comb, tau_s=210.0, dt_s=dt_s)
+            gap_90 = np.clip((q_comb.astype(np.float32) - y_90) / 1.0, -5.0, 5.0) * slope_valid
+            gap_210 = np.clip((q_comb.astype(np.float32) - y_210) / 1.0, -5.0, 5.0) * slope_valid
+
+            c1_ema30 = _causal_ema_1d(c1_o2, span_steps=min(120, l_steps))
+            c1_deficit = np.clip((c1_ema30 - c1_o2) / 1.0, -5.0, 5.0) * slope_valid
+            sl1m = _causal_ols_slope_15s(c1_o2, win=4)
+            down1m = np.clip(np.maximum(0.0, -sl1m) / 1.5, 0.0, 5.0) * slope_valid
+            up1m = np.clip(np.maximum(0.0, sl1m) / 1.5, 0.0, 5.0) * slope_valid
+            chans.extend([
+                np.clip((c1_o2 - c1_o2[-1]) / 1.0, -5.0, 5.0),
+                gap_90,
+                gap_210,
+                c1_deficit,
+                down1m,
+                up1m,
+                slope_valid,
+            ])
+        elif gmode in ("c1_v3", "c1_v3_compact"):
             # 公式:
             #   ch1 = clip((O2 - O2[-1]) / 1.0, -5, 5)                              (相对当前点波形)
             #   ch2 = clip((CausalEMA_30m(O2) - O2) / 1.0, -5, 5)                   (30min 严格因果氧亏，中远期反转锚点)

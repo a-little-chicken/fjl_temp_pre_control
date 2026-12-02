@@ -653,8 +653,15 @@ class ClosedLoopAndIVV8Tests(unittest.TestCase):
         np.testing.assert_allclose(h_clean1[:120], h_clean2[:120], atol=0.0)
         np.testing.assert_allclose(h_mask1[:120], h_mask2[:120], atol=0.0)
 
-        # 构造 [240, 13] 原始外生+气体矩阵，验证全部 4 种气体模式均无 NaN、严格平移不变且与 RouteC 兼容
-        for gmode, exp_ch in (("c1_only", 29), ("c1_v3_compact", 30), ("c1_v3", 32), ("all3_dedrifted", 33)):
+        # 构造 [240, 13] 原始外生+气体矩阵，验证全部 6 种气体模式均无 NaN、严格平移不变且与 RouteC 兼容
+        for gmode, exp_ch in (
+            ("c1_only", 29),
+            ("c1_v3_compact", 30),
+            ("c1_v4_lean", 31),
+            ("c1_v3", 32),
+            ("c1_v4_phys", 33),
+            ("all3_dedrifted", 33),
+        ):
             cfg_gas = ForecastConfig(
                 history_steps=240, horizon_steps=60, d_model=48, n_heads=4, n_layers=2,
                 use_exogenous=True, use_gas_features=True, gas_feature_mode=gmode, exog_channels=exp_ch,
@@ -692,6 +699,40 @@ class ClosedLoopAndIVV8Tests(unittest.TestCase):
         )
         self.assertEqual(out["free_scenarios_c"].shape, (1, 5, 60))
         self.assertTrue(torch.isfinite(out["free_scenarios_c"]).all())
+
+        # 专项验证 c1_v4_phys 物理传热 PDE 先验模块、独立茎、多任务辅助头及掉线归零保护
+        from exp_route_c_multi_scenario import CombustionO2PhysicsPrior, virtual_o2_step_check
+
+        cfg_v4 = ForecastConfig(
+            history_steps=240, horizon_steps=60, d_model=48, n_heads=4, n_layers=2,
+            use_exogenous=True, use_gas_features=True, gas_feature_mode="c1_v4_phys", exog_channels=33,
+        )
+        ex_v4, st_v4 = build_exogenous_and_balance_features_v8(ex13, u_h, t_h, sp_h, cfg_v4)
+        model_v4 = RouteCMultiScenarioForecaster(cfg_v4, n_scenarios=5, use_aux_o2_head=True, o2_dropout_prob=0.1)
+        model_v4.eval()
+        out_v4 = model_v4(
+            th_t, uh_t, torch.tensor([10.5]), torch.full((1, 60), 10.5),
+            torch.tensor([0.1]), torch.tensor([0.1]),
+            exog_hist=torch.from_numpy(ex_v4).unsqueeze(0),
+            state_extra=torch.from_numpy(st_v4).unsqueeze(0),
+            current_temp=torch.tensor([900.0]), current_sp=torch.tensor([900.0]),
+        )
+        self.assertEqual(out_v4["free_scenarios_c"].shape, (1, 5, 60))
+        self.assertEqual(out_v4["aux_fut_o2_delta"].shape, (1, 60))
+        self.assertTrue(torch.isfinite(out_v4["aux_fut_o2_delta"]).all())
+
+        # 验证 valid=0 时物理先验三路输出严格归零
+        phys = CombustionO2PhysicsPrior(240, 60, 15.0)
+        o2_zero_valid = torch.from_numpy(ex_v4[:, -7:]).unsqueeze(0).clone()
+        o2_zero_valid[:, :, 6] = 0.0
+        dec_z, d_z, cond_z = phys(o2_zero_valid)
+        self.assertEqual(float(dec_z.detach().abs().max().item()), 0.0)
+        self.assertEqual(float(d_z.detach().abs().max().item()), 0.0)
+        self.assertEqual(float(cond_z.detach().abs().max().item()), 0.0)
+
+        v_rep = virtual_o2_step_check(model_v4, cfg_v4, torch.device("cpu"))
+        self.assertTrue(v_rep["offline_finite"])
+        self.assertIn("learned_o2_gains_c_per_pct", v_rep)
 
 
 if __name__ == "__main__":

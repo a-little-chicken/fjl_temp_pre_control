@@ -1,0 +1,9 @@
+{
+  "status": "completed",
+  "mode": "standard_split",
+  "route": "RouteC_MultiScenario_K5",
+  "epochs": 12,
+  "train_origins": 95826,
+  "data_end": "2026-11-26 09:30:00",
+  "elapsed_seconds": 1052.55
+}

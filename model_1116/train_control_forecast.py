@@ -233,7 +233,7 @@ class WindowDataset(Dataset):
         prev_du = float(self.coal[i] - self.coal[i - 1]) if i > 0 else 0.0
         is_full_auto = bool(np.all(self.auto[fut_slice] > 0.5))
 
-        return {
+        item = {
             "th": torch.from_numpy(th),
             "uh": torch.from_numpy(uh),
             "exog_h": torch.from_numpy(ex_hist),
@@ -254,6 +254,19 @@ class WindowDataset(Dataset):
             "u_max": torch.tensor(float(self.u_max_arr[i]), dtype=torch.float32),
             "ts": torch.tensor(self.times[i].value, dtype=torch.int64),
         }
+        if self.exog_clipped is not None and self.exog_clipped.shape[1] >= 13:
+            # 未来 15min 真实 C1_O2 相对变化（单位 %）与非反吹有效位，仅供训练期多任务辅助监督使用（推理零依赖）
+            c1_fut_delta = np.clip(
+                self.exog_clipped[fut_slice, 9] - self.exog_clipped[i, 9], -6.0, 6.0
+            ).astype(np.float32)
+            c1_fut_valid = (
+                1.0 - np.clip(self.exog_clipped[fut_slice, 12], 0.0, 1.0)
+            ).astype(np.float32)
+            if self.exog_clipped[i, 12] > 0.5:
+                c1_fut_valid[:] = 0.0
+            item["fut_c1_o2_delta"] = torch.from_numpy(c1_fut_delta)
+            item["fut_c1_o2_valid"] = torch.from_numpy(c1_fut_valid)
+        return item
 
     def __getitem__(self, j: int) -> dict[str, torch.Tensor]:
         return self._slice_sample(int(self.origins[j]))
@@ -535,7 +548,7 @@ def load_data(
         do2_med = float(np.median(do2_fin)) if len(do2_fin) > 0 else 3.0
         do2_max_norm = 12.0 if do2_med > 5.0 else 8.0
 
-        if gas_feature_mode in ("c1_v3", "c1_v3_compact"):
+        if gas_feature_mode in ("c1_v3", "c1_v3_compact", "c1_v4_lean", "c1_v4_phys"):
             c1_o2_clean, c1_o2_mask = causal_clean_o2_hysteresis(c1_raw_arr, max_normal_o2=c1_max_norm)
             decomp_o2_clean, decomp_o2_purge = causal_clean_o2(do2_raw_arr, max_normal_o2=do2_max_norm)
             mask_col = c1_o2_mask
@@ -648,7 +661,14 @@ def load_data(
     if full_train:
         ctrl_params["corr_eval_scope"] = "in_sample_recent_14d"
 
-    _gas_ch_map = {"c1_only": 3, "c1_v3_compact": 4, "c1_v3": 6, "all3_dedrifted": 7}
+    _gas_ch_map = {
+        "c1_only": 3,
+        "c1_v3_compact": 4,
+        "c1_v4_lean": 5,
+        "c1_v3": 6,
+        "c1_v4_phys": 7,
+        "all3_dedrifted": 7,
+    }
     gas_extra_ch = _gas_ch_map.get(gas_feature_mode, 7) if use_gas_features else 0
     cfg = ForecastConfig(
         d_model=d_model,
