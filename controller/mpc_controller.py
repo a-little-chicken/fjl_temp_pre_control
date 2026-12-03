@@ -92,6 +92,12 @@ class MPCConfig:
     imc_innov_high_c: float = 15.0
     robust_gain_scales: tuple[float, ...] = (1.0, 1.28)
     robust_gain_weights: tuple[float, ...] = (0.65, 0.35)
+    adapt_move_damping: bool = False  # 是否启用动态矩阵增益自适应阻尼 R_eff = R * (||A||_Q^2 / ||A_nom||_Q^2)（专配 V10.1 状态自适应煤核）
+    adapt_move_min_scale: float = 0.45
+    adapt_move_max_scale: float = 1.60
+    adapt_ref_gain_c_per_tph: float = 15.0
+    adapt_ref_tau_s: float = 200.0
+    adapt_ref_dead_s: float = 30.0
     u_hard_penalty: float = 0.0  # 默认 0.0：全时域煤量上下限交由 SLSQP 线性不等式硬约束严格执行
     max_iter: int = 60
     enable_warm_start: bool = True
@@ -329,6 +335,7 @@ class V9ScenarioMPCController:
         u_max: float,
         prev_du: float,
         block_steps: np.ndarray | None = None,
+        move_gain_scale: float = 1.0,
     ) -> tuple[float, float, np.ndarray, np.ndarray]:
         """计算单条情景下的 (追踪+动作+硬限幅代价, 工艺走廊越界风险代价) 及各自对决策变量的解析梯度。
 
@@ -349,9 +356,11 @@ class V9ScenarioMPCController:
         # 公式:
         #   一阶爬坡速率 u' ≈ Δu / Δt  => Δu_5s = Δu_15s / r   => ||Δu||^2 缩 r^2 倍，乘 r^2 保持速度阻尼不变
         #   二阶加速度   u'' ≈ d2u / Δt^2 => d2u_5s = d2u_15s / r^2 => ||d2u||^2 缩 r^4 倍，乘 r^4 保持加速度平滑不变
+        #   当启用 adapt_move_damping 时，再乘以实时动态矩阵能量比 move_gain_scale = ||A||_Q^2 / ||A_nom||_Q^2，
+        #   防止低温慢燃烧导致 A 缩小时在固定 R 下加煤保守，同时在高温快燃烧时自动加强阻尼防过冲。
         rate_ratio = float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3)
-        w_move_eff = float(cfg.w_move) * (rate_ratio ** 2)
-        w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 4)
+        w_move_eff = float(cfg.w_move) * (rate_ratio ** 2) * float(move_gain_scale)
+        w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 4) * float(move_gain_scale)
 
         # 1. 温度线性叠加轨迹
         t_hat = t_free_abs + dyn_mat @ du_seq  # [P]
@@ -525,6 +534,23 @@ class V9ScenarioMPCController:
             m_full_steps = m_len
             expand_mat = None
             dyn_mat = build_dynamic_matrix(sr_arr, p_len, m_len)  # [P, M]
+
+        # 动态矩阵增益自适应阻尼缩放因子（专配 V10.1 状态自适应煤核）：
+        # 公式: move_gain_scale = clip(sum_i q_i ||A[i,:]||^2 / sum_i q_i ||A_nom[i,:]||^2, min_sc, max_sc)
+        move_gain_scale = 1.0
+        if cfg.adapt_move_damping:
+            t_ref = np.arange(1, p_len + 1, dtype=np.float64) * float(cfg.dt_s)
+            eff_ref = np.maximum(0.0, t_ref - float(cfg.adapt_ref_dead_s))
+            x_ref = eff_ref / max(0.85 * float(cfg.adapt_ref_tau_s), 1.0)
+            sr_nom = float(cfg.adapt_ref_gain_c_per_tph) * (1.0 - (1.0 + x_ref) * np.exp(-x_ref))
+            dm_nom_full = build_dynamic_matrix(sr_nom, p_len, m_full_steps)
+            dm_nom = dm_nom_full @ expand_mat if (use_blocks and expand_mat is not None) else dm_nom_full
+            q_ref = self._get_q_weights(p_len)
+            e_cur = float(np.dot(q_ref, np.sum(dyn_mat * dyn_mat, axis=1)))
+            e_nom = max(float(np.dot(q_ref, np.sum(dm_nom * dm_nom, axis=1))), 1e-6)
+            move_gain_scale = float(
+                np.clip(e_cur / e_nom, float(cfg.adapt_move_min_scale), float(cfg.adapt_move_max_scale))
+            )
 
         # 构造多模型增益鲁棒动态矩阵族（抵御高增益/快响应被控对象失配导致的相位裕度不足与振荡）
         g_scales = cfg.robust_gain_scales if len(cfg.robust_gain_scales) > 0 else (1.0,)
@@ -784,7 +810,8 @@ class V9ScenarioMPCController:
                 if cfg.mode in ("expectation", "scenario") or tail_len == 0:
                     for m in range(k_use):
                         bc, zc, bg, zg = self._scenario_cost_and_grad(
-                            x[:m_len], t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du, block_steps=block_steps
+                            x[:m_len], t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du,
+                            block_steps=block_steps, move_gain_scale=move_gain_scale,
                         )
                         base_costs[m] = bc
                         zone_costs[m] = zc
@@ -814,7 +841,8 @@ class V9ScenarioMPCController:
                         du_m[:shared_steps] = du_shared
                         du_m[shared_steps:] = x[shared_steps + m * tail_len : shared_steps + (m + 1) * tail_len]
                         bc, zc, bg, zg = self._scenario_cost_and_grad(
-                            du_m, t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du
+                            du_m, t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du,
+                            move_gain_scale=move_gain_scale,
                         )
                         base_costs[m] = bc
                         zone_costs[m] = zc
@@ -924,6 +952,7 @@ class V9ScenarioMPCController:
             "imc_offset_c": round(float(imc_offset), 3),
             "innov_rms_c": round(float(innov_rms), 3),
             "alpha_eff": round(float(alpha_eff), 4),
+            "move_gain_scale": round(float(move_gain_scale), 4),
             "du_plan": du_plan_expanded.tolist(),
             "u_plan": u_plan.tolist(),
             "u_plan_seconds": u_plan_seconds,

@@ -464,3 +464,50 @@ def test_dual_sided_huber_truncation_and_smooth_cvar():
     assert abs(u_win - 10.0) < 1e-6, f"超过 N2=10m 的远期尖峰不应触发眼前误动作, got du={u_win - 10.0:.4f}"
     assert len(info_win["u_plan"]) == 36 and abs(info_win["u_plan_seconds"][-1] - 180.0) < 1e-6
     assert len(info_win["t_closed_plan_p"]) == 180
+
+
+def test_v10_1_adaptive_move_damping_compensates_slow_and_fast_kinetics():
+    """验证 V10.1 动态矩阵增益归一化阻尼（adapt_move_damping=True）：
+    1. 低温慢燃烧（tau=265s）导致动态矩阵 A 缩小时，move_gain_scale < 1.0，自动放宽 R 避免加煤保守；
+    2. 高温快燃烧（tau=150s）导致动态矩阵 A 放大时，move_gain_scale > 1.0，自动增强 R 抑制超调；
+    3. 默认 adapt_move_damping=False 时 move_gain_scale 恒等于 1.0，100% 兼容 V9 旧配置。
+    """
+    t = np.arange(1, 61, dtype=np.float64) * 15.0
+
+    def _erlang2_sr(k: float, tau: float, dead: float) -> np.ndarray:
+        x = np.maximum(0.0, t - dead) / (0.85 * tau)
+        return k * (1.0 - (1.0 + x) * np.exp(-x))
+
+    sr_slow = _erlang2_sr(15.0, 265.0, 35.0)
+    sr_nom = _erlang2_sr(15.0, 200.0, 30.0)
+    sr_fast = _erlang2_sr(15.0, 150.0, 25.0)
+
+    sp = np.full(60, 900.0)
+    probs = np.full(5, 0.2)
+    free_cold = np.full((5, 60), -15.0)  # 欠温工况（885->870℃），未触及 du_max 饱和，清晰检验慢核不保守
+
+    # 1. 默认关闭自适应阻尼：move_gain_scale 恒等于 1.0
+    c_off = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=1.50, du_deadband=0.0, adapt_move_damping=False))
+    u_off_slow, info_off_slow = c_off.compute_action(885.0, 12.0, sp, sr_slow, free_cold, probs, 2.0, 24.0)
+    assert abs(info_off_slow["move_gain_scale"] - 1.0) < 1e-6
+
+    # 2. 启用自适应阻尼：慢核 scale < 1 且加煤更果断；快核 scale > 1 且阻尼更强防过冲
+    c_on_slow = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=1.50, du_deadband=0.0, adapt_move_damping=True))
+    c_on_nom = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=1.50, du_deadband=0.0, adapt_move_damping=True))
+    c_on_fast = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=1.50, du_deadband=0.0, adapt_move_damping=True))
+
+    u_on_slow, info_on_slow = c_on_slow.compute_action(885.0, 12.0, sp, sr_slow, free_cold, probs, 2.0, 24.0)
+    _, info_on_nom = c_on_nom.compute_action(885.0, 12.0, sp, sr_nom, free_cold, probs, 2.0, 24.0)
+    u_on_fast, info_on_fast = c_on_fast.compute_action(885.0, 12.0, sp, sr_fast, free_cold, probs, 2.0, 24.0)
+    c_off_fast = V9ScenarioMPCController(MPCConfig(mode="scenario", dt_s=5.0, du_max=1.50, du_deadband=0.0, adapt_move_damping=False))
+    u_off_fast, _ = c_off_fast.compute_action(885.0, 12.0, sp, sr_fast, free_cold, probs, 2.0, 24.0)
+
+    assert 0.45 <= info_on_slow["move_gain_scale"] < 0.75, f"慢核应缩小 R 比例, got {info_on_slow['move_gain_scale']}"
+    assert abs(info_on_nom["move_gain_scale"] - 1.0) < 0.05, f"名义核比例应约等于 1.0, got {info_on_nom['move_gain_scale']}"
+    assert 1.20 < info_on_fast["move_gain_scale"] <= 1.60, f"快核应增大 R 比例, got {info_on_fast['move_gain_scale']}"
+    assert (u_on_slow - 12.0) > (u_off_slow - 12.0) + 0.02, (
+        f"开启自适应阻尼后，低温慢燃烧加煤应比固定 R 更果断: on={u_on_slow-12.0:.4f}, off={u_off_slow-12.0:.4f}"
+    )
+    assert (u_on_fast - 12.0) < (u_off_fast - 12.0) - 0.01, (
+        f"开启自适应阻尼后，高温快燃烧阻尼增强以防过冲: on={u_on_fast-12.0:.4f}, off={u_off_fast-12.0:.4f}"
+    )
