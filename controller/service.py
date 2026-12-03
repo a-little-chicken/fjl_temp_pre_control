@@ -55,6 +55,13 @@ from control_forecast import (
     coal_recent_stats,
 )
 from exp_route_c_multi_scenario import RouteCMultiScenarioForecaster
+from v10_compact_forecaster import (
+    CompactTCNScenarioForecaster,
+    CompactV10Config,
+    _build_fopdt_step_np,
+    build_compact_aux_10ch,
+    causal_clean_o2_v10,
+)
 
 from controller.iot_buffer import (
     CORE_FIELDS,
@@ -108,32 +115,7 @@ class V9ControlEngine:
         self.min_control_interval_s = float(svc.get("min_control_interval_seconds", 0.5 * self.control_step_s))
         self.enable_actuator_pending_comp = bool(svc.get("enable_actuator_pending_comp", True))
 
-        # 1. 构造与锁模权重严格一致的 ForecastConfig（零 CSV 依赖）
-        use_gas = bool(meta.get("use_gas_features", False))
-        gas_mode = str(meta.get("gas_feature_mode", "all3_dedrifted" if use_gas else "none"))
-        exog_ch = int(meta.get("exog_channels", 26))
-        self.fcfg = ForecastConfig(
-            history_steps=int(svc.get("history_steps", 240)),
-            horizon_steps=60,
-            d_model=96,
-            n_heads=4,
-            n_layers=2,
-            temperature_scale_c=float(meta.get("temperature_scale_c", 50.0)),
-            coal_mean_tph=float(meta.get("coal_mean_tph", 10.529467582702637)),
-            coal_scale_tph=float(meta.get("coal_scale_tph", 5.303619384765625)),
-            heat_balance_beta=tuple(float(x) for x in meta.get("heat_balance_beta", [9.086435, 0.028976, -0.674747])),
-            origin_ramp_steps=3.0,
-            use_gas_features=use_gas,
-            gas_feature_mode=gas_mode,
-            exog_channels=exog_ch,
-            gain_low=float(meta.get("gain_low", 10.0)),
-            gain_high=float(meta.get("gain_high", 20.0)),
-            prior_gain_c_per_tph=float(meta.get("prior_gain_c_per_tph", 15.0)),
-            prior_tau_s=float(meta.get("prior_tau_s", 200.0)),
-            prior_delay_steps=int(meta.get("prior_delay_steps", 2)),
-        )
-
-        # 2. 加载 V9 锁模权重
+        # 1. 加载锁模权重（自动/显式支持 V10.1 极简动力学预测器与 V9 历史兼容分支）
         req_dev = str(svc.get("device", "cpu"))
         self.device = torch.device(req_dev if (req_dev == "cpu" or torch.cuda.is_available()) else "cpu")
         ckpt_path = Path(svc.get("model_checkpoint", "model_1116/sa208_control_forecast_v9/best.pt"))
@@ -141,10 +123,65 @@ class V9ControlEngine:
             ckpt_path = ROOT_DIR / ckpt_path
         self.ckpt_path = ckpt_path
 
-        self.model = RouteCMultiScenarioForecaster(self.fcfg, n_scenarios=5).to(self.device)
         ckpt = torch.load(self.ckpt_path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(ckpt["state_dict"], strict=True)
-        self.model.eval()
+        req_arch = str(svc.get("model_arch", "auto")).strip().lower()
+        ckpt_cfg_dict = ckpt.get("config") if isinstance(ckpt, dict) else None
+        is_v10_ckpt = isinstance(ckpt_cfg_dict, dict) and ("n_smooth_basis" in ckpt_cfg_dict)
+        self.model_arch: str = "v10_compact" if (req_arch == "v10_compact" or (req_arch == "auto" and is_v10_ckpt)) else "v9"
+
+        self.fcfg: ForecastConfig | None = None
+        self.v10_cfg: CompactV10Config | None = None
+        self._v10_af_imp: np.ndarray | None = None
+
+        if self.model_arch == "v10_compact":
+            if not isinstance(ckpt_cfg_dict, dict):
+                raise ValueError(f"V10.1 权重缺少 config 字典: {self.ckpt_path}")
+            self.v10_cfg = CompactV10Config(**ckpt_cfg_dict)
+            self.model = CompactTCNScenarioForecaster(self.v10_cfg).to(self.device)
+            self.model.load_state_dict(ckpt["state_dict"], strict=True)
+            self.model.eval()
+            _, self._v10_af_imp = _build_fopdt_step_np(
+                self.v10_cfg.kernel_steps,
+                self.v10_cfg.dt_seconds,
+                self.v10_cfg.af_tau_s,
+                self.v10_cfg.af_dead_s,
+                order=self.v10_cfg.kernel_order,
+            )
+            self.history_steps = int(self.v10_cfg.history_steps)
+            self.horizon_steps = int(self.v10_cfg.horizon_steps)
+            self.dt_seconds = float(self.v10_cfg.dt_seconds)
+            self.model_version = "V10.1_Kinetics_M2_Robust_IMC_5s"
+        else:
+            use_gas = bool(meta.get("use_gas_features", False))
+            gas_mode = str(meta.get("gas_feature_mode", "all3_dedrifted" if use_gas else "none"))
+            exog_ch = int(meta.get("exog_channels", 26))
+            self.fcfg = ForecastConfig(
+                history_steps=int(svc.get("history_steps", 240)),
+                horizon_steps=60,
+                d_model=96,
+                n_heads=4,
+                n_layers=2,
+                temperature_scale_c=float(meta.get("temperature_scale_c", 50.0)),
+                coal_mean_tph=float(meta.get("coal_mean_tph", 10.529467582702637)),
+                coal_scale_tph=float(meta.get("coal_scale_tph", 5.303619384765625)),
+                heat_balance_beta=tuple(float(x) for x in meta.get("heat_balance_beta", [9.086435, 0.028976, -0.674747])),
+                origin_ramp_steps=3.0,
+                use_gas_features=use_gas,
+                gas_feature_mode=gas_mode,
+                exog_channels=exog_ch,
+                gain_low=float(meta.get("gain_low", 10.0)),
+                gain_high=float(meta.get("gain_high", 20.0)),
+                prior_gain_c_per_tph=float(meta.get("prior_gain_c_per_tph", 15.0)),
+                prior_tau_s=float(meta.get("prior_tau_s", 200.0)),
+                prior_delay_steps=int(meta.get("prior_delay_steps", 2)),
+            )
+            self.model = RouteCMultiScenarioForecaster(self.fcfg, n_scenarios=5).to(self.device)
+            self.model.load_state_dict(ckpt["state_dict"], strict=True)
+            self.model.eval()
+            self.history_steps = int(self.fcfg.history_steps)
+            self.horizon_steps = int(self.fcfg.horizon_steps)
+            self.dt_seconds = float(self.fcfg.dt_seconds)
+            self.model_version = "V9_smooth_M2_Robust_IMC_V3_5s"
 
         # 3. 初始化多情景鲁棒 MPC 控制器（支持每次请求热覆盖配置项）与同拍防重入缓存
         self._ctrl_lock = threading.Lock()
@@ -181,7 +218,9 @@ class V9ControlEngine:
         self.ladder_fields: tuple[str, ...] = tuple(cfg_ladders) if cfg_ladders else LADDER_FIELDS
         extra_gas_fields: tuple[str, ...] = ()
         self._co_field: str = "decomp_co"
-        if self.fcfg.use_gas_features:
+        if self.model_arch == "v10_compact":
+            extra_gas_fields = ("c1_o2",)
+        elif self.fcfg is not None and self.fcfg.use_gas_features:
             self._co_field = "decomp_co" if "decomp_co" in tags_cfg else ("c1_co" if "c1_co" in tags_cfg else "decomp_co")
             extra_gas_fields = ("c1_o2", "decomp_o2", self._co_field)
         active_fields = tuple(dict.fromkeys([
@@ -193,7 +232,7 @@ class V9ControlEngine:
         model_step_s = float(svc.get("model_step_seconds", svc.get("step_seconds", 15.0)))
         self.buffer = CalcinerHistoryBuffer(
             provider=self.provider,
-            history_steps=self.fcfg.history_steps,
+            history_steps=self.history_steps,
             poll_seconds=float(svc.get("poll_seconds", 5.0)),
             step_seconds=model_step_s,
             max_temp_jump_c=float(svc.get("max_temp_jump_c", 10.0)),
@@ -237,6 +276,9 @@ class V9ControlEngine:
             imc_innov_high_c=float(d.get("imc_innov_high_c", 15.0)),
             robust_gain_scales=tuple(float(x) for x in d.get("robust_gain_scales", [1.0, 1.28])),
             robust_gain_weights=tuple(float(x) for x in d.get("robust_gain_weights", [0.65, 0.35])),
+            adapt_move_damping=bool(d.get("adapt_move_damping", self.model_arch == "v10_compact")),
+            adapt_move_min_scale=float(d.get("adapt_move_min_scale", 0.45)),
+            adapt_move_max_scale=float(d.get("adapt_move_max_scale", 1.60)),
         )
 
     def start(self, enable_backfill: bool | None = None, start_poller: bool = True) -> None:
@@ -244,7 +286,7 @@ class V9ControlEngine:
         do_bf = self.cfg_dict.get("service", {}).get("enable_influx_backfill", True) if enable_backfill is None else enable_backfill
         if do_bf:
             n_bf = self.buffer.backfill_from_history()
-            logger.info("InfluxDB 60min 冷启动回填完成: %d / %d 步", n_bf, self.fcfg.history_steps)
+            logger.info("InfluxDB 60min 冷启动回填完成: %d / %d 步", n_bf, self.history_steps)
         if start_poller:
             self.buffer.start_background_polling()
 
@@ -336,57 +378,107 @@ class V9ControlEngine:
                 cached["diagnostics"]["dedup_reused"] = True
                 return cached
 
-        # 2. 抗断偶阶梯炉高温热电偶聚合 -> 构造 exog_raw [240, 9]
+        # 2~3. 抗断偶阶梯炉聚合 + 模型推理（按 model_arch 自动走 V10.1 双燃料动力学路径或 V9 兼容路径）
         ladder_mat = np.stack([arrs[c] for c in self.ladder_fields], axis=-1)  # [240, K_ladder]
         ladder_med, ladder_hot, healthy_cnt = aggregate_healthy_ladder_temps(ladder_mat)
         healthy_now = int(healthy_cnt[-1])
 
-        exog_cols = [
-            arrs["kiln_feed"],
-            arrs["alt_fuel"],
-            arrs["c5b_valve"],
-            arrs["sat_temp"],
-            arrs["kiln_current"],
-            arrs["decompose_press"],
-            arrs["ladder_pressure"],
-            ladder_med.astype(np.float32),
-            ladder_hot.astype(np.float32),
-        ]
-        if self.fcfg.use_gas_features:
-            c1_raw = arrs["c1_o2"].astype(np.float64)
-            do2_raw = arrs["decomp_o2"].astype(np.float64)
-            c1_max_norm = 15.0 if float(np.median(c1_raw)) > 6.0 else 7.5
-            do2_max_norm = 12.0 if float(np.median(do2_raw)) > 5.0 else 8.0
-            if self.fcfg.gas_feature_mode in ("c1_v3", "c1_v3_compact"):
-                c1_clean, mask_col = causal_clean_o2_hysteresis(c1_raw, max_normal_o2=c1_max_norm)
-                do2_clean, _ = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
-            else:
-                c1_clean, _ = causal_clean_o2(c1_raw, max_normal_o2=max(8.0, c1_max_norm))
-                do2_clean, mask_col = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
-            co_raw = np.clip(arrs.get(self._co_field, np.zeros_like(c1_clean)), 0.0, 30000.0).astype(np.float32)
-            exog_cols.extend([c1_clean, do2_clean, co_raw, mask_col])
-        exog_raw = np.stack(exog_cols, axis=-1)  # [240, 9 or 13]
-
-        # 3. V9 因果特征构造与单步推理（严格锁定 feed_actual 坐标系，零坐标系偏差）
         t_inf0 = time.perf_counter()
-        th = build_temp_features_v8(t_hist, sp_hist, self.fcfg)
-        uh = build_coal_features(u_hist, self.fcfg)
-        ex_h, st_ex = build_exogenous_and_balance_features_v8(exog_raw, u_hist, t_hist, sp_hist, self.fcfg)
-        c_mean, c_std = coal_recent_stats(u_hist, self.fcfg)
+        tau_t_s = 200.0
+        dead_t_s = 30.0
+        c1_o2_now: float | None = None
+        c1_o2_masked: bool = False
 
-        out = self.model(
-            torch.from_numpy(th).unsqueeze(0).to(self.device),
-            torch.from_numpy(uh).unsqueeze(0).to(self.device),
-            torch.tensor([cur_coal_v9], dtype=torch.float32, device=self.device),
-            torch.full((1, self.fcfg.horizon_steps), cur_coal_v9, dtype=torch.float32, device=self.device),
-            torch.tensor([c_mean], dtype=torch.float32, device=self.device),
-            torch.tensor([c_std], dtype=torch.float32, device=self.device),
-            exog_hist=torch.from_numpy(ex_h).unsqueeze(0).to(self.device),
-            state_extra=torch.from_numpy(st_ex).unsqueeze(0).to(self.device),
-            detach_forced=True,
-            current_temp=torch.tensor([cur_temp], dtype=torch.float32, device=self.device),
-            current_sp=torch.tensor([cur_sp], dtype=torch.float32, device=self.device),
-        )
+        if self.model_arch == "v10_compact":
+            assert self.v10_cfg is not None
+            c1_raw = arrs["c1_o2"].astype(np.float64) if "c1_o2" in arrs else np.full(len(t_hist), 3.0, dtype=np.float64)
+            c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
+            c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
+            c1_max_norm = 15.0 if c1_med > 6.0 else 9.0
+            c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
+            c1_o2_now = float(c1_clean[-1])
+            c1_o2_masked = bool(c1_mask[-1] > 0.5)
+
+            af_hist = np.clip(np.nan_to_num(arrs["alt_fuel"].astype(np.float32), nan=0.0), 0.0, 40.0)
+            exog_11 = np.column_stack([
+                arrs["kiln_feed"].astype(np.float32),
+                af_hist,
+                arrs["c5b_valve"].astype(np.float32),
+                arrs["sat_temp"].astype(np.float32),
+                arrs["kiln_current"].astype(np.float32),
+                arrs["decompose_press"].astype(np.float32),
+                arrs["ladder_pressure"].astype(np.float32),
+                ladder_med.astype(np.float32),
+                ladder_hot.astype(np.float32),
+                c1_clean.astype(np.float32),
+                c1_mask.astype(np.float32),
+            ]).astype(np.float32)
+
+            aux_10, o2_dev_now = build_compact_aux_10ch(
+                t_hist.astype(np.float32),
+                sp_hist.astype(np.float32),
+                u_hist.astype(np.float32),
+                exog_11,
+                self.v10_cfg,
+                af_imp_kernel=self._v10_af_imp,
+            )
+            out = self.model(
+                temp_hist_raw=torch.from_numpy(t_hist.astype(np.float32)).unsqueeze(0).to(self.device),
+                coal_hist_raw=torch.from_numpy(u_hist.astype(np.float32)).unsqueeze(0).to(self.device),
+                af_hist_raw=torch.from_numpy(af_hist).unsqueeze(0).to(self.device),
+                aux_10ch=torch.from_numpy(aux_10).unsqueeze(0).to(self.device),
+                o2_dev_now=torch.tensor([o2_dev_now], dtype=torch.float32, device=self.device),
+            )
+            tau_t_s = float(out["tau_t"][0].item())
+            dead_t_s = float(out["dead_time_t"][0].item())
+        else:
+            assert self.fcfg is not None
+            exog_cols = [
+                arrs["kiln_feed"],
+                arrs["alt_fuel"],
+                arrs["c5b_valve"],
+                arrs["sat_temp"],
+                arrs["kiln_current"],
+                arrs["decompose_press"],
+                arrs["ladder_pressure"],
+                ladder_med.astype(np.float32),
+                ladder_hot.astype(np.float32),
+            ]
+            if self.fcfg.use_gas_features:
+                c1_raw = arrs["c1_o2"].astype(np.float64)
+                do2_raw = arrs["decomp_o2"].astype(np.float64)
+                c1_max_norm = 15.0 if float(np.median(c1_raw)) > 6.0 else 7.5
+                do2_max_norm = 12.0 if float(np.median(do2_raw)) > 5.0 else 8.0
+                if self.fcfg.gas_feature_mode in ("c1_v3", "c1_v3_compact"):
+                    c1_clean, mask_col = causal_clean_o2_hysteresis(c1_raw, max_normal_o2=c1_max_norm)
+                    do2_clean, _ = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
+                else:
+                    c1_clean, _ = causal_clean_o2(c1_raw, max_normal_o2=max(8.0, c1_max_norm))
+                    do2_clean, mask_col = causal_clean_o2(do2_raw, max_normal_o2=do2_max_norm)
+                c1_o2_now = float(c1_clean[-1])
+                c1_o2_masked = bool(mask_col[-1] > 0.5)
+                co_raw = np.clip(arrs.get(self._co_field, np.zeros_like(c1_clean)), 0.0, 30000.0).astype(np.float32)
+                exog_cols.extend([c1_clean, do2_clean, co_raw, mask_col])
+            exog_raw = np.stack(exog_cols, axis=-1)  # [240, 9 or 13]
+
+            th = build_temp_features_v8(t_hist, sp_hist, self.fcfg)
+            uh = build_coal_features(u_hist, self.fcfg)
+            ex_h, st_ex = build_exogenous_and_balance_features_v8(exog_raw, u_hist, t_hist, sp_hist, self.fcfg)
+            c_mean, c_std = coal_recent_stats(u_hist, self.fcfg)
+
+            out = self.model(
+                torch.from_numpy(th).unsqueeze(0).to(self.device),
+                torch.from_numpy(uh).unsqueeze(0).to(self.device),
+                torch.tensor([cur_coal_v9], dtype=torch.float32, device=self.device),
+                torch.full((1, self.horizon_steps), cur_coal_v9, dtype=torch.float32, device=self.device),
+                torch.tensor([c_mean], dtype=torch.float32, device=self.device),
+                torch.tensor([c_std], dtype=torch.float32, device=self.device),
+                exog_hist=torch.from_numpy(ex_h).unsqueeze(0).to(self.device),
+                state_extra=torch.from_numpy(st_ex).unsqueeze(0).to(self.device),
+                detach_forced=True,
+                current_temp=torch.tensor([cur_temp], dtype=torch.float32, device=self.device),
+                current_sp=torch.tensor([cur_sp], dtype=torch.float32, device=self.device),
+            )
         infer_ms = (time.perf_counter() - t_inf0) * 1000.0
 
         free_sc = out["free_scenarios_c"][0].cpu().numpy().astype(np.float64)     # [5, 60]
@@ -436,7 +528,7 @@ class V9ControlEngine:
             u_target, info = self.controller.compute_action(
                 cur_temp_c=cur_temp,
                 cur_coal_tph=cur_mv,
-                sp_future_c=np.full(self.fcfg.horizon_steps, cur_sp, dtype=np.float64),
+                sp_future_c=np.full(self.horizon_steps, cur_sp, dtype=np.float64),
                 step_response_full=sr_full,
                 free_scenarios_c=free_sc,
                 scenario_probs=probs,
@@ -449,11 +541,11 @@ class V9ControlEngine:
         dmv = float(u_target - cur_mv)
         # 严格同源导出（所见即所控）：优先直接取 MPC 内部经 IMC 滤波与精确 5s 卷积算出的全 15min 自由与闭环轨迹，
         # 确保看板上的 5 条剧本、橙虚线、绿实线与紫色决策曲线逐点严格满足 绿线 == 橙虚线 + A @ 决策序列
-        stride_c = max(1, int(round(self.fcfg.dt_seconds / max(mpc_cfg.dt_s, 1e-3))))
+        stride_c = max(1, int(round(self.dt_seconds / max(mpc_cfg.dt_s, 1e-3))))
         t_free_p_arr = np.asarray(info["t_free_mean_p"], dtype=np.float64)
         t_closed_p_arr = np.asarray(info["t_closed_plan_p"], dtype=np.float64)
         t_free_k_p_arr = np.asarray(info["t_free_k_p"], dtype=np.float64)
-        expected_p_len = self.fcfg.horizon_steps * stride_c
+        expected_p_len = self.horizon_steps * stride_c
 
         if len(t_free_p_arr) >= expected_p_len:
             # 每 stride_c 拍精确对应 15s, 30s, ..., 900s（共 60 步）
@@ -469,10 +561,10 @@ class V9ControlEngine:
             du_15 = np.zeros(n_15_ctrl, dtype=np.float64)
             for k15 in range(n_15_ctrl):
                 du_15[k15] = float(np.sum(du_plan_arr[k15 * stride_c : (k15 + 1) * stride_c]))
-            forced_plan_15 = np.zeros(self.fcfg.horizon_steps, dtype=np.float64)
+            forced_plan_15 = np.zeros(self.horizon_steps, dtype=np.float64)
             for j, du_j in enumerate(du_15):
-                if j < self.fcfg.horizon_steps:
-                    forced_plan_15[j:] += du_j * sr_full[: self.fcfg.horizon_steps - j]
+                if j < self.horizon_steps:
+                    forced_plan_15[j:] += du_j * sr_full[: self.horizon_steps - j]
             temp_free_abs = cur_temp + free_mean
             temp_pred_abs = temp_free_abs + forced_plan_15
             free_sc_abs_15 = cur_temp + free_sc
@@ -517,7 +609,7 @@ class V9ControlEngine:
                 "sp": cur_sp,
             },
             "forecast": {
-                "horizon_seconds": [int((i + 1) * 15) for i in range(self.fcfg.horizon_steps)],
+                "horizon_seconds": [int((i + 1) * 15) for i in range(self.horizon_steps)],
                 "temp_free_mean_c": [round(float(x), 2) for x in temp_free_abs],
                 "temp_pred_c": [round(float(x), 2) for x in temp_pred_abs],
                 "temp_q10_c": [round(float(x), 2) for x in temp_q10_abs],
@@ -527,19 +619,25 @@ class V9ControlEngine:
                 "scenarios_summary": scenarios_summary,
             },
             "diagnostics": {
+                "model_arch": self.model_arch,
                 "current_temp_c": round(cur_temp, 2),
                 "sp_c": round(cur_sp, 2),
                 "feed_actual_tph": round(cur_coal_v9, 4),
                 "feed_set_tph": round(feed_set_now, 4),
                 "steady_bias_tph": round(steady_bias, 4),
                 "du_pending_tph": round(du_pending, 4),
+                "tau_t_s": round(tau_t_s, 1),
+                "dead_t_s": round(dead_t_s, 1),
+                "move_gain_scale": info.get("move_gain_scale", 1.0),
+                "c1_o2_pct": None if c1_o2_now is None else round(c1_o2_now, 3),
+                "c1_o2_masked": c1_o2_masked,
                 "max_free_risk_c": round(float(info["max_free_c"]), 2),
                 "min_free_risk_c": round(float(info["min_free_c"]), 2),
                 "imc_offset_c": info["imc_offset_c"],
                 "innov_rms_c": info["innov_rms_c"],
                 "alpha_eff": info["alpha_eff"],
                 "healthy_ladder_count": healthy_now,
-                "buffer_len": self.fcfg.history_steps,
+                "buffer_len": self.history_steps,
                 "data_age_s": round(data_age_s, 2),
                 "core_data_age_s": round(core_data_age_s, 2),
                 "missing_critical_tags": missing_crit,
@@ -606,6 +704,9 @@ class V9ControlEngine:
                     "free_max": round(float(info["max_free_c"]), 2),
                     "imc_off": info["imc_offset_c"],
                     "alpha": info["alpha_eff"],
+                    "tau_s": round(tau_t_s, 1),
+                    "r_scale": info.get("move_gain_scale", 1.0),
+                    "c1_o2": None if c1_o2_now is None else round(c1_o2_now, 2),
                     "dedup": dedup_reused,
                     "stale": stale_warning,
                     "miss": missing_crit,
@@ -641,7 +742,8 @@ class V9ControlEngine:
             "ui_version": _get_dashboard_ui_version(),
             "health": {
                 "status": "ok",
-                "model_version": "V9_smooth_M2_Robust_IMC_V3_5s",
+                "model_version": self.model_version,
+                "model_arch": self.model_arch,
                 "control_step_s": self.control_step_s,
                 "device": str(self.device),
                 **{k: v for k, v in st.items() if k != "latest"},
@@ -699,7 +801,8 @@ def create_app(
         return JSONResponse(
             {
                 "status": "ok",
-                "model_version": "V9_smooth_M2_Robust_IMC_V3_5s",
+                "model_version": engine.model_version,
+                "model_arch": engine.model_arch,
                 "control_step_s": engine.control_step_s,
                 "device": str(engine.device),
                 "ready": st["ready"],

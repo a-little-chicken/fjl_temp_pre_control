@@ -271,3 +271,66 @@ def test_yingpeng_dual_scale_and_5_ladders():
         assert resp["diagnostics"]["healthy_ladder_count"] == 5
         assert resp["applied_config"]["mv_low"] == 6.0
         assert resp["applied_config"]["mv_high"] == 16.0
+
+
+def test_service_v10_compact_end_to_end_and_apc_script_contract(tmp_path):
+    """验证 V10.1 (73K 双燃料动力学模型 + 自适应阻尼 MPC) 在线服务全链路，并直连校验 APC 脚本契约。"""
+    import yaml
+    from pathlib import Path
+    from controller import script_file_fjl_control as apc_script
+
+    v10_ckpt = Path(__file__).resolve().parent.parent / "model_1116/sa208_v10_1_hybrid/best.pt"
+    assert v10_ckpt.exists(), f"缺少 V10.1 权重文件: {v10_ckpt}"
+
+    base_cfg = yaml.safe_load((Path(__file__).resolve().parent / "service_config.yaml").read_text(encoding="utf-8"))
+    base_cfg["service"]["model_arch"] = "v10_compact"
+    base_cfg["service"]["model_checkpoint"] = str(v10_ckpt)
+    base_cfg["tags"]["c1_o2"] = {"node": "DCS", "tag": "AIC1_O2.PV"}
+    base_cfg["default_mpc"]["adapt_move_damping"] = True
+    cfg_file = tmp_path / "service_v10.yaml"
+    cfg_file.write_text(yaml.safe_dump(base_cfg, allow_unicode=True), encoding="utf-8")
+
+    class V10MockProvider(MockIIoTProvider):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._o2_idx = 0
+
+        def _make_point(self, temp_c: float) -> dict[str, float]:
+            pt = super()._make_point(temp_c)
+            self._o2_idx += 1
+            # 模拟正常微波动 C1_O2（避免被 10min 恒值堵塞检测判为探头冻结）
+            pt["c1_o2"] = 2.4 + 0.15 * float(np.sin(self._o2_idx * 0.15))
+            return pt
+
+    app = create_app(
+        config_path=cfg_file,
+        provider=V10MockProvider(history_len=720, base_temp=925.0, trend_c=15.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        h = client.get("/health").json()
+        assert h["status"] == "ok" and h["ready"] is True
+        assert h["model_arch"] == "v10_compact"
+        assert "V10.1" in h["model_version"]
+
+        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 4.0, "mv_high": 22.0, "dmv_max": 0.30}).json()
+        assert resp["ok"] is True and resp["ready"] is True and resp["stale_warning"] is False
+        diag = resp["diagnostics"]
+        assert diag["model_arch"] == "v10_compact"
+        assert 150.0 <= diag["tau_t_s"] <= 266.0
+        assert 0.45 <= diag["move_gain_scale"] <= 1.60
+        assert diag["c1_o2_pct"] is not None and abs(diag["c1_o2_pct"] - 2.4) < 0.2
+        assert diag["c1_o2_masked"] is False
+        assert len(resp["forecast"]["temp_pred_c"]) == 60
+        assert len(resp["forecast"]["scenarios_summary"]) == 5
+
+        # 端到端校验 APC 平台脚本 script_file_fjl_control.py 100% 接纳 V10.1 回包
+        out_apc, _ = apc_script.main({"control_response": resp, "fallback_mv_target": 12.0}, {"k": 1})
+        assert out_apc["mpc_valid"] == 1
+        assert abs(out_apc["mv_target"] - resp["mv_target"]) < 1e-6
+
+        # 校验看板快照接口只读正常
+        snap = client.get("/v1/dashboard/snapshot").json()
+        assert snap["health"]["model_arch"] == "v10_compact"
+        assert snap["decision"]["ok"] is True

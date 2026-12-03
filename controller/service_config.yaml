@@ -4,9 +4,10 @@
 service:
   host: "0.0.0.0"
   port: 8091
-  device: "cpu"  # 纯 CPU 端到端实测 ~30~65ms，普通工控机无需 GPU
-  model_checkpoint: "model_1116/sa208_control_forecast_v9_full_20261126/best.pt"
-  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V9
+  device: "cpu"  # 纯 CPU 端到端实测 ~10~15ms，普通工控机无需 GPU
+  model_arch: "v10_compact"  # V10.1 极简 73K 双燃料燃烧动力学 TCN + 光滑基多情景预测器
+  model_checkpoint: "model_1116/sa208_v10_1_full_20261126/best.pt"
+  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V10.1
   poll_seconds: 5.0
   control_step_seconds: 5.0
   model_step_seconds: 15.0
@@ -64,6 +65,7 @@ tags:
   ladder_t8:         {node: "DCS", tag: "AI_631SB01_T08.PV"}
   ladder_t9:         {node: "DCS", tag: "AI_631SB01_T09.PV"}
   ladder_t10:        {node: "DCS", tag: "AI_631SB01_T10.PV"}
+  c1_o2:             {node: "DCS", tag: "AIC1_O2.PV"}             # C1 出口氧量 (%)，驱动 V10.1 燃烧动力学与爆燃前馈（内置抗反吹与堵塞自屏蔽）
   # 以下 APC 设定/限幅点位为可选读取；调用 /v1/control 时传入的参数优先级更高
   decompose_temp_sp: {node: "DCS", tag: "APC_WMC_SP.VALUE"}       # 分解炉温度设定 (℃)
   mv_low:            {node: "DCS", tag: "APC_WMC_MVL.VALUE"}      # 尾煤下限 (t/h)
@@ -104,3 +106,7 @@ default_mpc:
   imc_innov_high_c: 15.0       # 创新差 >= 15℃ 时拉满至 pred_filter_alpha_max 快速响应
   robust_gain_scales: [1.0, 1.28]
   robust_gain_weights: [0.65, 0.35]
+  # V10.1 状态自适应燃烧动力学动态矩阵增益归一化阻尼（低温慢燃烧不保守、高温快燃烧防过冲）
+  adapt_move_damping: true
+  adapt_move_min_scale: 0.45
+  adapt_move_max_scale: 1.60

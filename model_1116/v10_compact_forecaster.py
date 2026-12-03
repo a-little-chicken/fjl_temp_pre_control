@@ -1060,6 +1060,7 @@ def load_v10_data(
     use_aux_o2_head: bool = True,
     af_gain_scale: float = 0.55,
     kernel_order: int = 2,
+    full_train: bool = False,
 ) -> dict[str, Any]:
     """加载源 5s CSV（与 V9 保持 100% 相同 15s 时间轴、切分边界与控制器标定，使用 V10 修正版 O2 清洗）。"""
     header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
@@ -1129,9 +1130,15 @@ def load_v10_data(
     ]).astype(np.float32)
 
     valid = np.isfinite(temp) & np.isfinite(coal) & np.isfinite(sat) & (temp > 800.0) & (sat > 800.0)
-    train_mask = valid & np.asarray(times < CUT, dtype=bool)
-    val_mask = valid & np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
-    blind_mask = valid & np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
+    if full_train:
+        train_mask = valid.copy()
+        recent_cut = times[-1] - pd.Timedelta(days=14)
+        val_mask = valid & np.asarray(times >= recent_cut, dtype=bool)
+        blind_mask = val_mask
+    else:
+        train_mask = valid & np.asarray(times < CUT, dtype=bool)
+        val_mask = valid & np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
+        blind_mask = valid & np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
 
     hb_beta = fit_steady_state_heat_balance(exog_11[train_mask, 0], af[train_mask], coal[train_mask])
     # 由训练集稳态热平衡替代率乘短期阻尼系数（默认 0.55）标定替代燃料在途增益 K_af（兼顾皮带称噪声与断料预警）
@@ -1170,16 +1177,26 @@ def load_v10_data(
 
     t_orig = times[origins]
     t_end = times[origins + cfg.horizon_steps]
-    train_ids = origins[t_end < CUT]
-    val_ids = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
-    blind_ids = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
-    post_blind_ids = origins[t_orig >= BLIND_END + pd.Timedelta(minutes=60)]
+    if full_train:
+        train_ids = origins
+        recent_cut = times[-1] - pd.Timedelta(days=14)
+        val_ids = origins[t_orig >= recent_cut]
+        blind_ids = np.array([], dtype=np.int64)
+        post_blind_ids = np.array([], dtype=np.int64)
+    else:
+        train_ids = origins[t_end < CUT]
+        val_ids = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
+        blind_ids = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
+        post_blind_ids = origins[t_orig >= BLIND_END + pd.Timedelta(minutes=60)]
 
     return {
         "temp": temp, "coal": coal, "af": af, "sp": sp, "exog_11": exog_11,
         "auto": auto, "u_min_arr": u_min_arr, "u_max_arr": u_max_arr, "times": times,
         "train_ids": train_ids, "val_ids": val_ids, "blind_ids": blind_ids, "post_blind_ids": post_blind_ids,
         "cfg": cfg, "ctrl_params": ctrl_params,
+        "data_start": str(times[0]),
+        "data_end": str(times[-1]),
+        "full_train": bool(full_train),
         "c1_mask_diag": {
             "train_kiln_on_mask_frac": round(float(c1_mask[train_mask].mean()), 5),
             "dev_kiln_on_mask_frac": round(float(c1_mask[val_mask].mean()), 5),
@@ -1544,6 +1561,7 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
     """训练 V10 方案 A（全样本反事实 Energy Score + 未来 C1_O2 锁相辅助监督，可选轻量全自动闭环对齐）。"""
     set_seed(SEED)
     device = torch.device(args.device)
+    full_train = bool(getattr(args, "full_train", False))
     data = load_v10_data(
         csv_path=args.csv,
         stride=args.window_stride,
@@ -1554,6 +1572,7 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         use_aux_o2_head=float(args.aux_o2_weight) > 0.0,
         af_gain_scale=float(args.af_gain_scale),
         kernel_order=int(args.kernel_order),
+        full_train=full_train,
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -1583,7 +1602,10 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     protocol = {
         "model_class": "CompactTCNScenarioForecaster",
-        "plan": "V10_PlanA",
+        "plan": "V10_1_Full" if full_train else "V10_PlanA",
+        "full_train": full_train,
+        "data_start": data["data_start"],
+        "data_end": data["data_end"],
         "trainable_params": int(n_params),
         "seed": SEED,
         "config": asdict(cfg),
@@ -1714,15 +1736,18 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         history.append(row)
         print("V10_PlanA", json.dumps(row, ensure_ascii=False), flush=True)
 
-        # 早停准则：纯反事实模式看 free_energy_score；混合模式联合兼顾自由轨迹与全自动闭环（无振幅拉扯惩罚）
-        sel_score = (
-            float(dev_m["free_energy_score"])
-            if cl_reg_w <= 0.0
-            else (0.4 * float(dev_m["free_energy_score"]) + 0.6 * float(dev_m["cl_auto_w_rmse"]))
-        )
-        if sel_score < best_score:
-            best_score = sel_score
+        # 早停准则：full_train 模式跑满预定余弦退火轮数直接锁模末轮；标准切分模式按验证集指标早停
+        if full_train:
             torch.save({"state_dict": model.state_dict(), "epoch": epoch, "config": asdict(cfg)}, out_dir / "best.pt")
+        else:
+            sel_score = (
+                float(dev_m["free_energy_score"])
+                if cl_reg_w <= 0.0
+                else (0.4 * float(dev_m["free_energy_score"]) + 0.6 * float(dev_m["cl_auto_w_rmse"]))
+            )
+            if sel_score < best_score:
+                best_score = sel_score
+                torch.save({"state_dict": model.state_dict(), "epoch": epoch, "config": asdict(cfg)}, out_dir / "best.pt")
 
     # 保存训练曲线
     if history:
@@ -1784,6 +1809,7 @@ def main() -> None:
     p.add_argument("--es-beta", type=float, default=1.0, help="Energy Score 多样性排斥系数（1.0 为严格固有评分规则）")
     p.add_argument("--af-gain-scale", type=float, default=0.55, help="替代燃料短期在途增益折算系数（默认 0.55）")
     p.add_argument("--kernel-order", type=int, default=2, choices=[1, 2], help="双燃料物理核阶数：2=二阶Erlang, 1=一阶FOPDT")
+    p.add_argument("--full-train", action="store_true", help="全量投产训练模式：合并全部历史与近期数据训练并锁模末轮")
     args = p.parse_args()
     train_v10_plan_a(args)
 
