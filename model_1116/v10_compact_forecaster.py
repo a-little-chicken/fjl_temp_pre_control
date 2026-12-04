@@ -1050,6 +1050,121 @@ class V10CompactDataset(Dataset):
         }
 
 
+def resolve_time_splits(
+    times: pd.DatetimeIndex,
+    origins: np.ndarray,
+    horizon_steps: int,
+    split_mode: str = "fixed",
+    train_end: str | None = None,
+    val_end: str | None = None,
+    blind_end: str | None = None,
+    dev_days: float = 14.0,
+    blind_days: float = 15.0,
+    post_blind_days: float = 20.0,
+    split_ratios: tuple[float, float, float, float] = (0.70, 0.10, 0.10, 0.10),
+    buffer_gap_minutes: float = 60.0,
+    full_train: bool = False,
+) -> dict[str, Any]:
+    """统一解析多子公司可配置防泄漏时序切分边界（严格时间序 + 相邻边界 >= buffer_gap 隔离带）。
+
+    支持 3 种模式 + 全量锁模模式：
+      1. `full_train=True`  : 合并全量窗口训练，近 `dev_days` 天仅作收敛自检切片；
+      2. `split_mode="fixed"`     : 按显式指定日期（未传时兼容兴业基准 2026-10-01/10-15/10-30）切分；
+      3. `split_mode="auto_days"` : 从数据实际末尾倒推 `post_blind_days / blind_days / dev_days` 自动切分；
+      4. `split_mode="auto_ratio"`: 按有效开窑完整 75m 窗口序位按比例（默认 70/10/10/10%）切分，
+                                    天然避开整段停窑大修空窗，推荐新子公司首选。
+
+    防泄漏硬约束（公式）:
+      Train     : t_end < cut_ts
+      Dev       : t_orig >= cut_ts + Δ_gap  且  t_end < val_end_ts
+      Blind     : t_orig >= val_end_ts + Δ_gap  且  t_end < blind_end_ts
+      PostBlind : t_orig >= blind_end_ts + Δ_gap
+      (Δ_gap 默认 60min，保证验证/盲测窗口的历史 60min 输入 0% 跨越前一段终点)
+    """
+    if len(origins) == 0:
+        raise ValueError(f"有效开窑完整 75min 窗口数为 0（数据范围 {times[0]} ~ {times[-1]}），请检查开窑筛选条件与时间轴！")
+
+    t_orig = times[origins]
+    t_end = times[origins + horizon_steps]
+    gap = pd.Timedelta(minutes=float(buffer_gap_minutes))
+
+    if full_train:
+        recent_cut = times[-1] - pd.Timedelta(days=float(dev_days))
+        val_ids = origins[t_orig >= recent_cut]
+        if len(val_ids) == 0:
+            # 若最后 dev_days 天刚好停窑，取末尾 10% 有效窗口作收敛自检
+            val_ids = origins[max(0, int(len(origins) * 0.90)) :]
+            recent_cut = times[val_ids[0]]
+        return {
+            "split_mode": "full_train",
+            "cut_ts": times[-1] + pd.Timedelta(seconds=1),
+            "val_end_ts": times[-1] + pd.Timedelta(seconds=1),
+            "blind_end_ts": times[-1] + pd.Timedelta(seconds=1),
+            "recent_cut_ts": recent_cut,
+            "buffer_gap_minutes": float(buffer_gap_minutes),
+            "train_ids": origins,
+            "val_ids": val_ids,
+            "blind_ids": np.array([], dtype=np.int64),
+            "post_blind_ids": np.array([], dtype=np.int64),
+        }
+
+    mode = str(split_mode).strip().lower()
+    if mode == "fixed":
+        cut_ts = pd.Timestamp(train_end) if train_end else CUT
+        val_end_ts = pd.Timestamp(val_end) if val_end else (cut_ts + pd.Timedelta(days=float(dev_days)) if train_end else VAL_END)
+        blind_end_ts = pd.Timestamp(blind_end) if blind_end else (val_end_ts + pd.Timedelta(days=float(blind_days)) if (train_end or val_end) else BLIND_END)
+    elif mode == "auto_days":
+        t_last = times[-1]
+        blind_end_ts = t_last - pd.Timedelta(days=float(post_blind_days)) if post_blind_days > 0 else (t_last + pd.Timedelta(seconds=1))
+        val_end_ts = blind_end_ts - pd.Timedelta(days=float(blind_days))
+        cut_ts = val_end_ts - pd.Timedelta(days=float(dev_days))
+    elif mode == "auto_ratio":
+        r_tr, r_dev, r_bl, r_pb = (float(x) for x in split_ratios)
+        r_sum = r_tr + r_dev + r_bl + r_pb
+        if r_tr <= 0.0 or r_dev <= 0.0 or abs(r_sum - 1.0) > 1e-3:
+            raise ValueError(f"非法 split_ratios={split_ratios}，须满足 train>0, dev>0 且总和为 1.0")
+        n_tot = len(origins)
+        i_tr = min(max(1, int(round(n_tot * r_tr))), n_tot - 2)
+        i_dev = min(max(i_tr + 1, int(round(n_tot * (r_tr + r_dev)))), n_tot - 1)
+        cut_ts = times[origins[i_tr] + horizon_steps]
+        val_end_ts = times[origins[i_dev] + horizon_steps]
+        if r_pb > 1e-6:
+            i_bl = min(max(i_dev + 1, int(round(n_tot * (r_tr + r_dev + r_bl)))), n_tot - 1)
+            blind_end_ts = times[origins[i_bl] + horizon_steps]
+        else:
+            blind_end_ts = times[-1] + pd.Timedelta(seconds=1)
+    else:
+        raise ValueError(f"不支持的 split_mode={split_mode!r}，可选: fixed / auto_days / auto_ratio")
+
+    if not (cut_ts < val_end_ts <= blind_end_ts):
+        raise ValueError(f"切分时间边界必须严格递增: cut={cut_ts}, val_end={val_end_ts}, blind_end={blind_end_ts}")
+
+    train_ids = origins[t_end < cut_ts]
+    val_ids = origins[(t_orig >= cut_ts + gap) & (t_end < val_end_ts)]
+    blind_ids = origins[(t_orig >= val_end_ts + gap) & (t_end < blind_end_ts)]
+    post_blind_ids = origins[t_orig >= blind_end_ts + gap]
+
+    if len(train_ids) == 0 or len(val_ids) == 0:
+        raise ValueError(
+            f"切分后训练集或验证集为空 (train={len(train_ids)}, dev={len(val_ids)})！"
+            f"数据范围=[{times[0]} ~ {times[-1]}]，当前切分边界=[cut={cut_ts}, val_end={val_end_ts}, blind_end={blind_end_ts}]。"
+            f"新子公司请使用 --split-mode auto_ratio（推荐）或 auto_days，或显式传入 --train-end/--val-end/--blind-end。"
+        )
+
+    return {
+        "split_mode": mode,
+        "cut_ts": cut_ts,
+        "val_end_ts": val_end_ts,
+        "blind_end_ts": blind_end_ts,
+        "recent_cut_ts": cut_ts,
+        "buffer_gap_minutes": float(buffer_gap_minutes),
+        "train_ids": train_ids,
+        "val_ids": val_ids,
+        "blind_ids": blind_ids,
+        "post_blind_ids": post_blind_ids,
+    }
+
+
 def load_v10_data(
     csv_path: str | Path,
     stride: int = 16,
@@ -1061,6 +1176,15 @@ def load_v10_data(
     af_gain_scale: float = 0.55,
     kernel_order: int = 2,
     full_train: bool = False,
+    split_mode: str = "fixed",
+    train_end: str | None = None,
+    val_end: str | None = None,
+    blind_end: str | None = None,
+    dev_days: float = 14.0,
+    blind_days: float = 15.0,
+    post_blind_days: float = 20.0,
+    split_ratios: tuple[float, float, float, float] = (0.70, 0.10, 0.10, 0.10),
+    buffer_gap_minutes: float = 60.0,
 ) -> dict[str, Any]:
     """加载源 5s CSV（与 V9 保持 100% 相同 15s 时间轴、切分边界与控制器标定，使用 V10 修正版 O2 清洗）。"""
     header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
@@ -1130,15 +1254,40 @@ def load_v10_data(
     ]).astype(np.float32)
 
     valid = np.isfinite(temp) & np.isfinite(coal) & np.isfinite(sat) & (temp > 800.0) & (sat > 800.0)
+    hist_steps, hor_steps = 240, 60
+    bad_prefix = np.r_[0, np.cumsum(~valid)]
+    first = hist_steps - 1
+    last = len(frame) - hor_steps - 1
+    origins = np.arange(first, last + 1, stride, dtype=np.int64)
+    keep = (bad_prefix[origins + hor_steps + 1] - bad_prefix[origins - hist_steps + 1]) == 0
+    origins = origins[keep]
+
+    sp_info = resolve_time_splits(
+        times=times,
+        origins=origins,
+        horizon_steps=hor_steps,
+        split_mode=split_mode,
+        train_end=train_end,
+        val_end=val_end,
+        blind_end=blind_end,
+        dev_days=dev_days,
+        blind_days=blind_days,
+        post_blind_days=post_blind_days,
+        split_ratios=split_ratios,
+        buffer_gap_minutes=buffer_gap_minutes,
+        full_train=full_train,
+    )
+    cut_ts = sp_info["cut_ts"]
+    val_end_ts = sp_info["val_end_ts"]
+    blind_end_ts = sp_info["blind_end_ts"]
     if full_train:
         train_mask = valid.copy()
-        recent_cut = times[-1] - pd.Timedelta(days=14)
-        val_mask = valid & np.asarray(times >= recent_cut, dtype=bool)
+        val_mask = valid & np.asarray(times >= sp_info["recent_cut_ts"], dtype=bool)
         blind_mask = val_mask
     else:
-        train_mask = valid & np.asarray(times < CUT, dtype=bool)
-        val_mask = valid & np.asarray((times >= CUT) & (times < VAL_END), dtype=bool)
-        blind_mask = valid & np.asarray((times >= VAL_END) & (times < BLIND_END), dtype=bool)
+        train_mask = valid & np.asarray(times < cut_ts, dtype=bool)
+        val_mask = valid & np.asarray((times >= cut_ts) & (times < val_end_ts), dtype=bool)
+        blind_mask = valid & np.asarray((times >= val_end_ts) & (times < blind_end_ts), dtype=bool)
 
     hb_beta = fit_steady_state_heat_balance(exog_11[train_mask, 0], af[train_mask], coal[train_mask])
     # 由训练集稳态热平衡替代率乘短期阻尼系数（默认 0.55）标定替代燃料在途增益 K_af（兼顾皮带称噪声与断料预警）
@@ -1155,6 +1304,8 @@ def load_v10_data(
     )
 
     cfg = CompactV10Config(
+        history_steps=hist_steps,
+        horizon_steps=hor_steps,
         af_gain_c_per_tph=af_gain,
         af_gain_scale=float(af_gain_scale),
         kernel_order=int(kernel_order),
@@ -1168,26 +1319,10 @@ def load_v10_data(
         coal_scale_tph=max(float(np.nanstd(coal[train_mask])), 1e-3),
     )
 
-    bad_prefix = np.r_[0, np.cumsum(~valid)]
-    first = cfg.history_steps - 1
-    last = len(frame) - cfg.horizon_steps - 1
-    origins = np.arange(first, last + 1, stride, dtype=np.int64)
-    keep = (bad_prefix[origins + cfg.horizon_steps + 1] - bad_prefix[origins - cfg.history_steps + 1]) == 0
-    origins = origins[keep]
-
-    t_orig = times[origins]
-    t_end = times[origins + cfg.horizon_steps]
-    if full_train:
-        train_ids = origins
-        recent_cut = times[-1] - pd.Timedelta(days=14)
-        val_ids = origins[t_orig >= recent_cut]
-        blind_ids = np.array([], dtype=np.int64)
-        post_blind_ids = np.array([], dtype=np.int64)
-    else:
-        train_ids = origins[t_end < CUT]
-        val_ids = origins[(t_orig >= CUT + pd.Timedelta(minutes=60)) & (t_end < VAL_END)]
-        blind_ids = origins[(t_orig >= VAL_END + pd.Timedelta(minutes=60)) & (t_end < BLIND_END)]
-        post_blind_ids = origins[t_orig >= BLIND_END + pd.Timedelta(minutes=60)]
+    train_ids = sp_info["train_ids"]
+    val_ids = sp_info["val_ids"]
+    blind_ids = sp_info["blind_ids"]
+    post_blind_ids = sp_info["post_blind_ids"]
 
     return {
         "temp": temp, "coal": coal, "af": af, "sp": sp, "exog_11": exog_11,
@@ -1197,10 +1332,17 @@ def load_v10_data(
         "data_start": str(times[0]),
         "data_end": str(times[-1]),
         "full_train": bool(full_train),
+        "split_config": {
+            "split_mode": sp_info["split_mode"],
+            "train_end": str(cut_ts),
+            "val_end": str(val_end_ts),
+            "blind_end": str(blind_end_ts),
+            "buffer_gap_minutes": sp_info["buffer_gap_minutes"],
+        },
         "c1_mask_diag": {
-            "train_kiln_on_mask_frac": round(float(c1_mask[train_mask].mean()), 5),
-            "dev_kiln_on_mask_frac": round(float(c1_mask[val_mask].mean()), 5),
-            "blind_kiln_on_mask_frac": round(float(c1_mask[blind_mask].mean()), 5),
+            "train_kiln_on_mask_frac": round(float(c1_mask[train_mask].mean()), 5) if train_mask.any() else 0.0,
+            "dev_kiln_on_mask_frac": round(float(c1_mask[val_mask].mean()), 5) if val_mask.any() else 0.0,
+            "blind_kiln_on_mask_frac": round(float(c1_mask[blind_mask].mean()), 5) if blind_mask.any() else 0.0,
         },
     }
 
@@ -1562,6 +1704,10 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
     set_seed(SEED)
     device = torch.device(args.device)
     full_train = bool(getattr(args, "full_train", False))
+    ratios_raw = str(getattr(args, "split_ratios", "0.70,0.10,0.10,0.10"))
+    split_ratios = tuple(float(x.strip()) for x in ratios_raw.split(","))
+    if len(split_ratios) != 4:
+        raise ValueError(f"--split-ratios 必须为 4 段逗号分隔小数 (train,dev,blind,post_blind)，实得: {ratios_raw}")
     data = load_v10_data(
         csv_path=args.csv,
         stride=args.window_stride,
@@ -1573,6 +1719,15 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         af_gain_scale=float(args.af_gain_scale),
         kernel_order=int(args.kernel_order),
         full_train=full_train,
+        split_mode=str(getattr(args, "split_mode", "fixed")),
+        train_end=getattr(args, "train_end", None),
+        val_end=getattr(args, "val_end", None),
+        blind_end=getattr(args, "blind_end", None),
+        dev_days=float(getattr(args, "dev_days", 14.0)),
+        blind_days=float(getattr(args, "blind_days", 15.0)),
+        post_blind_days=float(getattr(args, "post_blind_days", 20.0)),
+        split_ratios=split_ratios,
+        buffer_gap_minutes=float(getattr(args, "buffer_gap_minutes", 60.0)),
     )
     cfg = data["cfg"]
     ctrl_params = data["ctrl_params"]
@@ -1606,6 +1761,7 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         "full_train": full_train,
         "data_start": data["data_start"],
         "data_end": data["data_end"],
+        "split_config": data["split_config"],
         "trainable_params": int(n_params),
         "seed": SEED,
         "config": asdict(cfg),
@@ -1810,6 +1966,16 @@ def main() -> None:
     p.add_argument("--af-gain-scale", type=float, default=0.55, help="替代燃料短期在途增益折算系数（默认 0.55）")
     p.add_argument("--kernel-order", type=int, default=2, choices=[1, 2], help="双燃料物理核阶数：2=二阶Erlang, 1=一阶FOPDT")
     p.add_argument("--full-train", action="store_true", help="全量投产训练模式：合并全部历史与近期数据训练并锁模末轮")
+    p.add_argument("--split-mode", default="fixed", choices=["fixed", "auto_days", "auto_ratio"],
+                   help="时序切分模式：fixed=显式日期(默认兼容兴业基准)；auto_days=从末尾倒推天数；auto_ratio=按有效开窑窗口比例(新厂推荐)")
+    p.add_argument("--train-end", default=None, help="fixed 模式训练集截止时间 (YYYY-MM-DD[ HH:MM:SS])")
+    p.add_argument("--val-end", default=None, help="fixed 模式验证集 Dev 截止时间")
+    p.add_argument("--blind-end", default=None, help="fixed 模式盲测集 Blind 截止时间")
+    p.add_argument("--dev-days", type=float, default=14.0, help="auto_days/full_train 模式验证/自检窗口天数")
+    p.add_argument("--blind-days", type=float, default=15.0, help="auto_days 模式盲测集天数")
+    p.add_argument("--post-blind-days", type=float, default=20.0, help="auto_days 模式近期漂移考卷天数（设 0 可关闭）")
+    p.add_argument("--split-ratios", default="0.70,0.10,0.10,0.10", help="auto_ratio 模式 4 段有效窗口占比 (train,dev,blind,post_blind)")
+    p.add_argument("--buffer-gap-minutes", type=float, default=60.0, help="相邻切分边界防泄漏隔离带分钟数（默认 >=60min）")
     args = p.parse_args()
     train_v10_plan_a(args)
 

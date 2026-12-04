@@ -78,18 +78,23 @@ PYTHONPATH=.:model_1116 python3 -m pytest -v \
 
 ### 3.2 新厂先验辨识 + 标准切分基线训练
 1. **新厂物理先验辨识（可选但强烈推荐）**：运行 `model_1116/identify_kinetics_sp_step.py` 在外生 SP 阶跃事件上核验该厂尾煤 $(K_u, \tau_{u,0}, \theta_{u,0})$ 量级（如兴业 `15 / 200s / 30s`，鹰鹏 `8 / 280s / 45s`）。
-2. **标准防泄漏切分基线（评测版）**：
+2. **标准防泄漏切分基线（评测版，支持三种可配置时序切分）**：
+   - **新子公司默认首选 `--split-mode auto_ratio`**（按有效开窑窗口序位切分 `70/10/10/10%`，天然避开停窑大修空窗）；
+   - **需按日历天数倒推**用 `--split-mode auto_days --dev-days 14 --blind-days 15 --post-blind-days 20`；
+   - **复现历史基准或锁定特定月份考卷**用 `--split-mode fixed --train-end ... --val-end ... --blind-end ...`（不传日期时默认兴业基准 `2026-10-01 / 10-15 / 10-30`，若切出空验证集会自动报错防呆）；
+   - 所有模式均强制执行 **≥ 60 分钟防泄漏隔离带**（`--buffer-gap-minutes 60`），且热平衡先验/控制器标定/均值方差**严格只在 `Train` 段拟合**，实际边界自动写入 `protocol.json["split_config"]`。
    ```bash
    PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
      --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv \
      --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_eval \
      --device cuda:0 \
+     --split-mode auto_ratio --split-ratios 0.70,0.10,0.10,0.10 --buffer-gap-minutes 60 \
      --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
      --kernel-order 2 --af-gain-scale 0.55 \
      --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
      --aux-o2-weight 0.15 --cl-reg-weight 0.80
    ```
-   - 产出：`best.pt`、`all_splits_metrics.json`、`protocol.json`、`history.csv`。
+   - 产出：`best.pt`、`all_splits_metrics.json`、`protocol.json`（含 `split_config`）、`history.csv`。
 
 ### 3.3 诊断驱动调参（Tuning）与必交精度报告
 详见 [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md)。每次评测版训练完成后**必须按标准模板向用户输出完整精度与物理体检报告**，再决定是否调参或锁模：

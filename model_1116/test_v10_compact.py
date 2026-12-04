@@ -24,6 +24,7 @@ from v10_compact_forecaster import (
     TrajectoryEnergyScoreLoss,
     build_compact_aux_10ch,
     causal_clean_o2_v10,
+    resolve_time_splits,
     virtual_physics_audit,
 )
 
@@ -291,3 +292,55 @@ def test_v10_1_o2_burst_prior_sign_offline_zero_and_tight_kinetics_bounds():
         cfg,
     )
     assert abs(float(feat[-1, 4])) < 1e-6, f"反吹/离线时刻 o2_gap150 必须被 c1_valid 归零, got {feat[-1, 4]}"
+
+
+def test_configurable_time_splits_zero_leakage_and_overhaul_immunity():
+    """验证可配置时序切分（fixed / auto_days / auto_ratio / full_train）：
+    1. 所有切分模式相邻边界严格满足 >=60min 防泄漏隔离带（t_orig_next >= t_end_prev + 60m）；
+    2. auto_ratio 在中间含 15 天停窑大修空窗时，仍能自动保证 Train/Dev/Blind/PostBlind 四段均衡且非空；
+    3. 当日期完全错配导致 Dev 为空时必须立即报错（绝不静默跑废）。
+    """
+    import pandas as pd
+
+    # 构造 90 天 × 15s 时间轴（第 60~75 天模拟 15 天停窑大修，无有效窗口）
+    n_days = 90
+    steps_per_day = 24 * 240  # 15s 步长：5760 步/天
+    times = pd.date_range("2026-06-01 00:00:00", periods=n_days * steps_per_day, freq="15s")
+    valid = np.ones(len(times), dtype=bool)
+    valid[60 * steps_per_day : 75 * steps_per_day] = False  # 15 天停窑大修
+
+    hist_s, hor_s = 240, 60
+    bp = np.r_[0, np.cumsum(~valid)]
+    origins = np.arange(hist_s - 1, len(times) - hor_s - 1, 16, dtype=np.int64)
+    origins = origins[(bp[origins + hor_s + 1] - bp[origins - hist_s + 1]) == 0]
+
+    # 1. auto_ratio：天然避开停窑大修，四段全非空且严格 60min 零泄漏
+    r_ratio = resolve_time_splits(
+        times, origins, hor_s, split_mode="auto_ratio", split_ratios=(0.70, 0.10, 0.10, 0.10), buffer_gap_minutes=60.0
+    )
+    for k in ("train_ids", "val_ids", "blind_ids", "post_blind_ids"):
+        assert len(r_ratio[k]) > 1000, f"auto_ratio 下 {k} 样本不足: {len(r_ratio[k])}"
+    assert times[r_ratio["val_ids"][0]] >= times[r_ratio["train_ids"][-1] + hor_s] + pd.Timedelta(minutes=60)
+    assert times[r_ratio["blind_ids"][0]] >= times[r_ratio["val_ids"][-1] + hor_s] + pd.Timedelta(minutes=60)
+    assert times[r_ratio["post_blind_ids"][0]] >= times[r_ratio["blind_ids"][-1] + hor_s] + pd.Timedelta(minutes=60)
+
+    # 2. auto_days：从末尾倒推天数（如最后 10d post_blind, 10d blind, 10d dev）
+    r_days = resolve_time_splits(
+        times, origins, hor_s, split_mode="auto_days", dev_days=10.0, blind_days=20.0, post_blind_days=10.0
+    )
+    assert len(r_days["train_ids"]) > 5000 and len(r_days["val_ids"]) > 1000 and len(r_days["post_blind_ids"]) > 1000
+
+    # 3. fixed 显式自定义日期 + 默认兴业日期错配防呆报错
+    r_fix = resolve_time_splits(
+        times, origins, hor_s, split_mode="fixed",
+        train_end="2026-07-15 00:00:00", val_end="2026-07-25 00:00:00", blind_end="2026-08-20 00:00:00",
+    )
+    assert len(r_fix["train_ids"]) > 5000 and len(r_fix["val_ids"]) > 1000
+    with pytest.raises(ValueError, match="训练集或验证集为空"):
+        # 未改日期直接用默认兴业 2026-10-01 切分 6~8 月数据，必须报错阻止静默跑废
+        resolve_time_splits(times, origins, hor_s, split_mode="fixed")
+
+    # 4. full_train：合并全量训练且近 dev_days 作收敛自检
+    r_full = resolve_time_splits(times, origins, hor_s, full_train=True, dev_days=10.0)
+    assert len(r_full["train_ids"]) == len(origins)
+    assert len(r_full["val_ids"]) > 1000 and len(r_full["blind_ids"]) == 0
