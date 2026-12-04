@@ -344,3 +344,47 @@ def test_configurable_time_splits_zero_leakage_and_overhaul_immunity():
     r_full = resolve_time_splits(times, origins, hor_s, full_train=True, dev_days=10.0)
     assert len(r_full["train_ids"]) == len(origins)
     assert len(r_full["val_ids"]) > 1000 and len(r_full["blind_ids"]) == 0
+
+
+def test_custom_plant_step_response_priors_and_zero_af_mode():
+    """验证跨厂自定义双燃料阶跃先验（如鹰鹏 K_u=8, tau=280s, dead=45s）与无替代燃料模式 (af_gain=0)：
+    1. 自定义名义参数下，纯滞后前 3 步 (45s) 严格为 0，稳态渐近收敛至 K_u=8.0；
+    2. 无替代燃料模式 (af_gain=0.0) 下，即使 alt_fuel 剧烈阶跃，inflight_af_c 严格为 0；
+    3. 搭配 MPC 自适应阻尼参考基准同步更新后，在该厂名义工况下 move_gain_scale == 1.0。
+    """
+    from controller.mpc_controller import MPCConfig, V9ScenarioMPCController
+
+    cfg = CompactV10Config(
+        coal_gain_c_per_tph=8.0,
+        coal_tau_s=280.0,
+        coal_dead_s=45.0,
+        af_gain_c_per_tph=0.0,
+        af_gain_scale=0.0,
+        af_tau_s=180.0,
+        af_dead_s=90.0,
+        enable_kinetics_adapt=True,
+    )
+    phys = DualFuelKineticsPhysicsLayer(cfg)
+    L = cfg.history_steps
+    t_h = torch.full((1, L), 900.0)
+    u_h = torch.full((1, L), 12.0)
+    af_h = torch.full((1, L), 15.0)
+    af_h[:, -20:] = 0.0  # 替代燃料骤停，但 af_gain=0 应完全免疫
+    out = phys(t_h, u_h, af_h, torch.zeros(1))
+
+    sr = out["step_response_full"][0].numpy()
+    assert np.allclose(sr[:3], 0.0, atol=1e-6), f"dead=45s 应保证前 3 步 (45s) 严格为 0, got {sr[:4]}"
+    assert sr[3] > 0.0 and sr[-1] < 8.0 and sr[-1] > 6.5
+    assert out["inflight_af_c"].abs().max().item() < 1e-8
+
+    # MPC 参考基准同步设为该厂名义参数 (8 / 280 / 45) 时，名义工况 move_gain_scale 应精确居中于 1.0
+    mpc = V9ScenarioMPCController(
+        MPCConfig(
+            mode="scenario", dt_s=5.0, adapt_move_damping=True,
+            adapt_ref_gain_c_per_tph=8.0, adapt_ref_tau_s=280.0, adapt_ref_dead_s=45.0,
+        )
+    )
+    _, info = mpc.compute_action(
+        900.0, 12.0, np.full(60, 900.0), sr, np.zeros((5, 60)), np.full(5, 0.2), 2.0, 24.0
+    )
+    assert abs(info["move_gain_scale"] - 1.0) < 0.03, f"自定义厂名义核下 move_gain_scale 应约等于 1.0, got {info['move_gain_scale']}"

@@ -1173,7 +1173,13 @@ def load_v10_data(
     kinetics_alpha_o2: float = 0.22,
     kinetics_gamma_dead: float = 0.45,
     use_aux_o2_head: bool = True,
+    coal_gain_c_per_tph: float = 15.0,
+    coal_tau_s: float = 200.0,
+    coal_dead_s: float = 30.0,
     af_gain_scale: float = 0.55,
+    af_gain_override: float | None = None,
+    af_tau_s: float = 260.0,
+    af_dead_s: float = 180.0,
     kernel_order: int = 2,
     full_train: bool = False,
     split_mode: str = "fixed",
@@ -1290,8 +1296,15 @@ def load_v10_data(
         blind_mask = valid & np.asarray((times >= val_end_ts) & (times < blind_end_ts), dtype=bool)
 
     hb_beta = fit_steady_state_heat_balance(exog_11[train_mask, 0], af[train_mask], coal[train_mask])
-    # 由训练集稳态热平衡替代率乘短期阻尼系数（默认 0.55）标定替代燃料在途增益 K_af（兼顾皮带称噪声与断料预警）
-    af_gain = float(np.clip(abs(hb_beta[2]) * 15.0 * float(af_gain_scale), 3.0, 12.0))
+    # 公式: K_af = |β_2| * K_u * af_gain_scale（由该厂实测/辨识尾煤增益 K_u 与热平衡替代率 |β_2| 能量守恒推导）
+    # 若显式指定 af_gain_override 则直接采用；若无替代燃料（af_gain_scale <= 0）则自动置 0.0 关闭替代燃料物理核
+    k_u_nom = max(float(coal_gain_c_per_tph), 1.0)
+    if af_gain_override is not None:
+        af_gain = max(0.0, float(af_gain_override))
+    elif float(af_gain_scale) <= 0.0:
+        af_gain = 0.0
+    else:
+        af_gain = float(np.clip(abs(hb_beta[2]) * k_u_nom * float(af_gain_scale), 1.5, 0.9 * k_u_nom))
 
     times_ns = times.asi8
     ctrl_params = calibrate_controller_scale(
@@ -1306,8 +1319,13 @@ def load_v10_data(
     cfg = CompactV10Config(
         history_steps=hist_steps,
         horizon_steps=hor_steps,
+        coal_gain_c_per_tph=k_u_nom,
+        coal_tau_s=max(float(coal_tau_s), 30.0),
+        coal_dead_s=max(float(coal_dead_s), 15.0),
         af_gain_c_per_tph=af_gain,
         af_gain_scale=float(af_gain_scale),
+        af_tau_s=max(float(af_tau_s), 30.0),
+        af_dead_s=max(float(af_dead_s), 15.0),
         kernel_order=int(kernel_order),
         enable_kinetics_adapt=enable_kinetics_adapt,
         kinetics_alpha_temp=kinetics_alpha_temp,
@@ -1716,7 +1734,13 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         kinetics_alpha_o2=float(args.alpha_o2),
         kinetics_gamma_dead=float(args.gamma_dead),
         use_aux_o2_head=float(args.aux_o2_weight) > 0.0,
+        coal_gain_c_per_tph=float(getattr(args, "coal_gain", 15.0)),
+        coal_tau_s=float(getattr(args, "coal_tau", 200.0)),
+        coal_dead_s=float(getattr(args, "coal_dead", 30.0)),
         af_gain_scale=float(args.af_gain_scale),
+        af_gain_override=getattr(args, "af_gain", None),
+        af_tau_s=float(getattr(args, "af_tau", 260.0)),
+        af_dead_s=float(getattr(args, "af_dead", 180.0)),
         kernel_order=int(args.kernel_order),
         full_train=full_train,
         split_mode=str(getattr(args, "split_mode", "fixed")),
@@ -1963,7 +1987,13 @@ def main() -> None:
     p.add_argument("--aux-o2-weight", type=float, default=0.15, help="未来 15m C1_O2 锁相辅助损失权重")
     p.add_argument("--cl-reg-weight", type=float, default=0.0, help="可选全自动多情景闭环 EnergyScore 权重（默认 0.0）")
     p.add_argument("--es-beta", type=float, default=1.0, help="Energy Score 多样性排斥系数（1.0 为严格固有评分规则）")
-    p.add_argument("--af-gain-scale", type=float, default=0.55, help="替代燃料短期在途增益折算系数（默认 0.55）")
+    p.add_argument("--coal-gain", type=float, default=15.0, help="尾煤稳态增益 K_u (℃/(t/h))，由现场辨识或热平衡初估确定")
+    p.add_argument("--coal-tau", type=float, default=200.0, help="尾煤名义主时间常数 τ_u0 (s)")
+    p.add_argument("--coal-dead", type=float, default=30.0, help="尾煤名义纯滞后 θ_u0 (s，>=15s)")
+    p.add_argument("--af-gain-scale", type=float, default=0.55, help="替代燃料短期在途增益折算系数（K_af=|β2|*K_u*scale；无替代燃料设 0）")
+    p.add_argument("--af-gain", type=float, default=None, help="可选：显式覆盖替代燃料在途增益 K_af (℃/(t/h))")
+    p.add_argument("--af-tau", type=float, default=260.0, help="替代燃料名义主时间常数 τ_af0 (s)")
+    p.add_argument("--af-dead", type=float, default=180.0, help="替代燃料名义纯滞后 θ_af0 (s，直喷厂约 45~90s，阶梯炉约 120~240s)")
     p.add_argument("--kernel-order", type=int, default=2, choices=[1, 2], help="双燃料物理核阶数：2=二阶Erlang, 1=一阶FOPDT")
     p.add_argument("--full-train", action="store_true", help="全量投产训练模式：合并全部历史与近期数据训练并锁模末轮")
     p.add_argument("--split-mode", default="fixed", choices=["fixed", "auto_days", "auto_ratio"],

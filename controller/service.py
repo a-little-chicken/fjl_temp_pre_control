@@ -283,6 +283,15 @@ class V9ControlEngine:
             adapt_move_damping=bool(d.get("adapt_move_damping", self.model_arch == "v10_compact")),
             adapt_move_min_scale=float(d.get("adapt_move_min_scale", 0.45)),
             adapt_move_max_scale=float(d.get("adapt_move_max_scale", 1.60)),
+            adapt_ref_gain_c_per_tph=float(
+                d.get("adapt_ref_gain_c_per_tph", self.v10_cfg.coal_gain_c_per_tph if self.v10_cfg is not None else 15.0)
+            ),
+            adapt_ref_tau_s=float(
+                d.get("adapt_ref_tau_s", self.v10_cfg.coal_tau_s if self.v10_cfg is not None else 200.0)
+            ),
+            adapt_ref_dead_s=float(
+                d.get("adapt_ref_dead_s", self.v10_cfg.coal_dead_s if self.v10_cfg is not None else 30.0)
+            ),
         )
 
     def start(self, enable_backfill: bool | None = None, start_poller: bool = True) -> None:
