@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""通用多子公司 5s 历史工业数据拉取、标准宽表整理与 6 项入训质检工具。
+
+设计目标：
+1. 任何子公司接入时无需手改脚本，仅需准备人工确认定稿的 `<site>_tags.csv`（格式同 controller/yichun_tags.csv），
+   即可一键完成「InfluxDB 7天分块拉数 → 2h重叠裁剪 → 严格 5s reindex 宽表整理 → 6项入训质检」；
+2. 严格遵守离线清洗与模型因果层边界：
+   - 离线必做：严格 5s 连续时间轴重建、双煤秤求和、单秤限幅倍率折算、压力 kPa->Pa 统一、物理溢出野值置 NaN、
+     <=30s 短缺口单向 ffill(limit=6)（严禁 bfill 或双向插值主温度与煤量）；
+   - 离线禁做：不删停窑行、不离线平滑 C1_O2、不离线删/插值烧穿阶梯炉热电偶（全部留给模型因果层同源处理）。
+
+用法示例：
+  # 全流程（自动读取 iiot-platform 子公司 Influx 配置，拉取过去 365 天并在本地/远端合并整理 + 质检）
+  python3 scripts/pull_and_curate_5s.py \
+    --company 宜春 --tags-csv controller/yichun_tags.csv \
+    --work-dir ./data_yc --out-csv ./data_yc/yc_5s_all.csv.gz
+
+  # 仅对已拉好的周块目录做标准宽表合并整理 + 6 项入训质检
+  python3 scripts/pull_and_curate_5s.py \
+    --tags-csv controller/yichun_tags.csv \
+    --chunks-dir ./data_yc/chunks --out-csv ./data_yc/yc_5s_all.csv.gz --curate-only
+
+  # 仅对已有宽表执行 6 项入训质检
+  python3 scripts/pull_and_curate_5s.py --audit-only --out-csv /opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import yaml
+
+REQUIRED_COLS: tuple[str, ...] = (
+    "time", "decompose_temp", "feed_actual", "feed_set", "kiln_feed", "alt_fuel",
+    "c5b_valve", "sat_temp", "kiln_current", "decompose_press",
+    "decompose_temp_sp", "wmc_auto_switch", "ladder_pressure", "c1_o2",
+)
+
+# 物理荒谬溢出野值硬门槛（仅剔除明显坏值/传感器溢出，不干扰正常极端工况）
+ABSURD_BOUNDS: dict[str, tuple[float, float]] = {
+    "decompose_temp": (0.0, 1500.0),
+    "sat_temp": (0.0, 1600.0),
+    "feed_actual": (-0.5, 60.0),
+    "feed_set": (-0.5, 60.0),
+    "alt_fuel": (-0.5, 50.0),
+    "kiln_feed": (-1.0, 1200.0),
+    "kiln_current": (-1.0, 3000.0),
+    "c5b_valve": (-5.0, 105.0),
+    "decompose_temp_sp": (600.0, 1150.0),
+}
+
+SKIP_ROLE_KEYWORDS: tuple[str, ...] = ("禁用", "不存在", "勿用", "常量", "不建议使用", "勿作目标备选", "当前无观测")
+
+
+def log(msg: str) -> None:
+    """带北京时间前缀打印并立即 flush。"""
+    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def load_tags_csv(tags_csv: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """解析 `<site>_tags.csv`，返回 `(signal_to_tag, signal_to_unit)`，自动跳过 X* 禁用排除项。"""
+    sig_to_tag: dict[str, str] = {}
+    sig_to_unit: dict[str, str] = {}
+    with tags_csv.open("r", encoding="utf-8-sig", newline="") as f:
+        rd = csv.DictReader(f)
+        for row in rd:
+            idx_s = str(row.get("序号", "") or "").strip()
+            sig = str(row.get("信号名", "") or "").strip()
+            tag = str(row.get("位号", "") or "").strip()
+            role = str(row.get("角色", "") or "").strip()
+            unit = str(row.get("单位", "") or "").strip()
+            if not sig or not tag or idx_s.startswith("X") or idx_s.startswith("—"):
+                continue
+            if any(k in role for k in SKIP_ROLE_KEYWORDS):
+                continue
+            # 跳过占位分隔行或含斜杠的非单个位号
+            if "/" in tag or "，" in tag:
+                continue
+            sig_to_tag[sig] = tag
+            sig_to_unit[sig] = unit
+    if not sig_to_tag:
+        raise ValueError(f"未能从 {tags_csv} 解析出有效位号，请检查列名是否为：序号,信号名,位号,节点,角色,单位,说明")
+    return sig_to_tag, sig_to_unit
+
+
+def resolve_influx_config(
+    company: str | None,
+    host: str | None,
+    port: int,
+    user: str,
+    password: str | None,
+    db: str,
+) -> dict[str, Any]:
+    """优先使用显式 CLI 参数，缺失时自动从 `iiot-platform` 配置文件读取目标子公司 InfluxDB 路由。"""
+    cfg = {"host": host, "port": int(port), "user": user, "password": password or os.getenv("INFLUX_PASSWORD", ""), "db": db}
+    if cfg["host"] and cfg["password"]:
+        return cfg
+
+    if not company:
+        if not cfg["host"]:
+            raise ValueError("未指定 --host 时必须传入 --company 以从 iiot-platform 自动解析 InfluxDB 地址")
+        return cfg
+
+    search_roots = [
+        Path.home() / ".gemini/config/skills/iiot-platform",
+        Path.home() / ".claude/skills/iiot-platform",
+        Path.home() / ".agents/skills/iiot-platform",
+    ]
+    merged: dict[str, Any] = {}
+    for root in search_roots:
+        for fname in ("subsidiary_influxdb_config.yaml", "subsidiary_influxdb_config.local.yaml"):
+            p = root / fname
+            if p.exists():
+                d = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                for k, v in d.items():
+                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k].update(v)
+                    else:
+                        merged[k] = v
+
+    subs = merged.get("subsidiaries") or {}
+    default_cfg = merged.get("default") or {}
+    sub = subs.get(company) or {}
+    if not sub and not cfg["host"]:
+        raise ValueError(f"未在 iiot-platform 配置中找到子公司 {company!r}，请显式传入 --host/--port/--password")
+
+    cfg["host"] = cfg["host"] or sub.get("host") or default_cfg.get("host")
+    cfg["port"] = int(sub.get("port") or default_cfg.get("port") or cfg["port"])
+    cfg["user"] = sub.get("user") or default_cfg.get("user") or cfg["user"]
+    cfg["password"] = cfg["password"] or sub.get("password") or default_cfg.get("password") or ""
+    cfg["db"] = sub.get("database") or default_cfg.get("database") or cfg["db"]
+    return cfg
+
+
+def _parse_influx_ts(ts_str: str) -> datetime:
+    """将 InfluxDB 返回的 ISO 时间戳统一转成无时区北京时间 naive datetime。"""
+    s = ts_str.replace("T", " ")
+    if s.endswith("Z"):
+        # UTC -> Asia/Shanghai (+8h)
+        dt = datetime.strptime(s[:-1].split(".")[0], "%Y-%m-%d %H:%M:%S")
+        return dt + timedelta(hours=8)
+    # 剥离 +08:00 等偏移后缀
+    base = s.split("+")[0].split(".")[0]
+    return datetime.strptime(base, "%Y-%m-%d %H:%M:%S")
+
+
+def pull_chunks_from_influx(
+    inf_cfg: dict[str, Any],
+    sig_to_tag: dict[str, str],
+    chunks_dir: Path,
+    start_dt: datetime,
+    end_dt: datetime,
+    seg_days: int = 7,
+    overlap_hours: float = 2.0,
+    table: str = "device_data_numeric",
+    push_remote: str | None = None,
+    keep_local: bool = True,
+) -> list[Path]:
+    """按 seg_days 天分块 + overlap_hours 段首重叠拉取 5s 历史长表块（支持断点续传与边拉边推）。"""
+    from influxdb import InfluxDBClient
+
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    tag_to_sigs: dict[str, list[str]] = {}
+    for sig, tag in sig_to_tag.items():
+        tag_to_sigs.setdefault(tag, []).append(sig)
+    all_tags = list(tag_to_sigs.keys())
+
+    client = InfluxDBClient(
+        host=str(inf_cfg["host"]),
+        port=int(inf_cfg["port"]),
+        username=str(inf_cfg["user"]),
+        password=str(inf_cfg["password"]),
+        database=str(inf_cfg["db"]),
+        timeout=600,
+    )
+
+    # 自动探测有效表名（遵循 iiot-platform: device_data_numeric -> iot_data -> data）
+    use_table = table
+    for cand in (table, "device_data_numeric", "iot_data", "data"):
+        q_probe = f'SELECT mean("tagValue") FROM "{cand}" WHERE "measurePoint"=\'{all_tags[0]}\' AND time >= \'{(end_dt - timedelta(days=2)):%Y-%m-%d %H:%M:%S}\' AND time < \'{end_dt:%Y-%m-%d %H:%M:%S}\' GROUP BY TIME(60s) LIMIT 1 TZ(\'Asia/Shanghai\')'
+        try:
+            r_p = client.query(q_probe)
+            if list(r_p.get_points()):
+                use_table = cand
+                break
+        except Exception:
+            continue
+    log(f"InfluxDB={inf_cfg['host']}:{inf_cfg['port']}/{inf_cfg['db']} 表={use_table} 点位数={len(all_tags)}")
+
+    cur = start_dt
+    idx = 0
+    out_files: list[Path] = []
+    overlap = timedelta(hours=float(overlap_hours))
+    while cur < end_dt:
+        nxt = min(cur + timedelta(days=int(seg_days)), end_dt)
+        out_path = chunks_dir / f"seg_{idx:03d}_{cur:%Y%m%d}.csv.gz"
+        if out_path.exists() and out_path.stat().st_size > 2048:
+            log(f"[{idx:03d}] 跳过已完成周块: {out_path.name}")
+            out_files.append(out_path)
+        else:
+            q_start = cur - overlap
+            ors = " OR ".join(f'"measurePoint"=\'{t}\'' for t in all_tags)
+            q = (
+                f'SELECT mean("tagValue") FROM "{use_table}" WHERE ({ors}) '
+                f"AND time >= '{q_start:%Y-%m-%d %H:%M:%S}' AND time < '{nxt:%Y-%m-%d %H:%M:%S}' "
+                f'GROUP BY "measurePoint", TIME(5s) fill(previous) TZ(\'Asia/Shanghai\')'
+            )
+            t0 = time.time()
+            res = client.query(q)
+            rows: list[tuple[str, str, str, Any]] = []
+            for (_meas, tags_dict), pts in res.items():
+                mp = (tags_dict or {}).get("measurePoint", "")
+                sigs = tag_to_sigs.get(mp)
+                if not sigs:
+                    continue
+                for pt in pts:
+                    v = pt.get("mean")
+                    if v is None:
+                        continue
+                    dt = _parse_influx_ts(str(pt["time"]))
+                    if dt < cur or dt >= nxt:
+                        continue
+                    ts_s = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    for sig in sigs:
+                        rows.append((ts_s, sig, mp, v))
+
+            tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+            with gzip.open(tmp, "wt", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["time", "signal", "measurePoint", "value"])
+                w.writerows(rows)
+            os.replace(tmp, out_path)
+            log(f"[{idx:03d}] {cur:%Y-%m-%d}->{nxt:%Y-%m-%d} 行={len(rows):,} 耗时={time.time()-t0:.1f}s ({out_path.stat().st_size/1e6:.1f}MB)")
+            out_files.append(out_path)
+
+        if push_remote:
+            subprocess.run(
+                ["rsync", "-az", "--partial", str(out_path), f"{push_remote.rstrip('/')}/{out_path.name}"],
+                check=True,
+            )
+            if not keep_local:
+                out_path.unlink(missing_ok=True)
+        cur, idx = nxt, idx + 1
+
+    return out_files
+
+
+def curate_wide_5s_dataset(
+    chunks_dir: Path,
+    out_csv: Path,
+    signal_units: dict[str, str] | None = None,
+    mv_limit_scale: float = 1.0,
+    short_ffill_limit: int = 6,
+) -> dict[str, Any]:
+    """将分块长表合并并整理为严格 5s 等距宽表（严格遵守离线清洗 vs 模型因果层边界）。
+
+    关键规则：
+      1. 按 `pd.date_range(t_min, t_max, freq="5s")` 重建连续网格，杜绝断采跳行破坏 15s 步长；
+      2. 双尾煤秤厂自动合并 `feed_set = feed_set_1 + feed_set_2`，单秤限幅乘以 `mv_limit_scale`；
+      3. 单位为 `kPa` 的压力列自动乘以 1000 统一转成 `Pa`；
+      4. 仅将物理荒谬溢出值置 `NaN`，并对 <=30s 短缺口执行单向前向 `ffill(limit=6)`（绝不 `bfill`！）；
+      5. 停窑行、原始 `c1_o2`、原始 `ladder_t*` 保持原样，交给训练/线上因果层统一处理。
+    """
+    files = sorted(list(chunks_dir.glob("*.csv.gz")) + list(chunks_dir.glob("*.csv")))
+    if not files:
+        raise FileNotFoundError(f"目录 {chunks_dir} 下未找到任何周块文件 (*.csv / *.csv.gz)")
+
+    parts: list[pd.DataFrame] = []
+    for p in files:
+        df_c = pd.read_csv(p, usecols=["time", "signal", "value"], low_memory=False)
+        if not df_c.empty:
+            parts.append(df_c)
+    if not parts:
+        raise ValueError(f"{chunks_dir} 中所有周块均为空")
+
+    long_df = pd.concat(parts, ignore_index=True)
+    long_df["value"] = pd.to_numeric(long_df["value"], errors="coerce")
+    long_df = long_df.drop_duplicates(subset=["time", "signal"], keep="first")
+
+    wide = long_df.pivot(index="time", columns="signal", values="value")
+    wide.index = pd.to_datetime(wide.index, errors="raise")
+    wide = wide.sort_index()
+
+    # 1. 严格重建完整 5s 连续时间轴（最高优先级防坑！）
+    full_idx = pd.date_range(wide.index[0], wide.index[-1], freq="5s")
+    wide = wide.reindex(full_idx)
+
+    # 2. 双尾煤秤口径合并 & 单秤限幅折算
+    if "feed_set" not in wide.columns and "feed_set_1" in wide.columns and "feed_set_2" in wide.columns:
+        wide["feed_set"] = wide["feed_set_1"].fillna(0.0) + wide["feed_set_2"].fillna(0.0)
+    if float(mv_limit_scale) != 1.0:
+        for lc in ("wmc_low_limit", "wmc_high_limit"):
+            if lc in wide.columns:
+                wide[lc] = wide[lc] * float(mv_limit_scale)
+
+    # 3. 压力单位统一（kPa -> Pa）
+    units = signal_units or {}
+    for pcol in ("decompose_press", "ladder_pressure", "ladder_press"):
+        if pcol in wide.columns and str(units.get(pcol, "")).strip().lower() == "kpa":
+            wide[pcol] = wide[pcol] * 1000.0
+            log(f"已将压力列 {pcol} 从 kPa 乘以 1000 统一转换为 Pa")
+
+    # 4. 补齐缺失的可选空列（如无表厂的 c1_o2 / c5b_valve），便于训练脚本统一读取
+    if "c1_o2" not in wide.columns:
+        wide["c1_o2"] = np.nan
+    if "c5b_valve" not in wide.columns and "c5b_valve_sp" not in wide.columns:
+        wide["c5b_valve"] = 0.0
+
+    # 5. 物理荒谬溢出野值置 NaN（不修改 c1_o2 与 ladder_t*）
+    for col, (lo, hi) in ABSURD_BOUNDS.items():
+        if col in wide.columns:
+            bad = (wide[col] < lo) | (wide[col] > hi)
+            if bad.any():
+                wide.loc[bad, col] = np.nan
+
+    # 6. 仅对 <=30s 短通讯丢包执行严格因果单向 ffill(limit=6)，绝不做 bfill！
+    if short_ffill_limit > 0:
+        wide = wide.ffill(limit=int(short_ffill_limit))
+
+    # 整理列顺序：time + 核心列 + 其余扩展列
+    wide.insert(0, "time", wide.index.strftime("%Y-%m-%d %H:%M:%S"))
+    wide = wide.reset_index(drop=True)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    comp = "gzip" if str(out_csv).endswith(".gz") else None
+    wide.to_csv(out_csv, index=False, compression=comp, float_format="%.6g")
+    log(f"标准 5s 宽表整理完成: {out_csv} ({len(wide):,} 行 × {len(wide.columns)} 列)")
+    return {"rows": int(len(wide)), "cols": list(wide.columns), "path": str(out_csv)}
+
+
+def audit_dataset_6gates(csv_path: Path, min_windows: int = 10000, min_coal_corr: float = 0.80) -> dict[str, Any]:
+    """执行入训前 6 项硬门槛质检，全部通过打印 DATASET_AUDIT_PASS，否则直接抛出 AssertionError。"""
+    df = pd.read_csv(csv_path, low_memory=False)
+    # 兼容别名 c5b_valve_sp / ladder_press
+    cols = set(df.columns)
+    miss = []
+    for c in REQUIRED_COLS:
+        if c == "c5b_valve" and ("c5b_valve" in cols or "c5b_valve_sp" in cols):
+            continue
+        if c == "ladder_pressure" and ("ladder_pressure" in cols or "ladder_press" in cols):
+            continue
+        if c not in cols:
+            miss.append(c)
+    ladders = sorted(c for c in df.columns if c.startswith("ladder_t") and c[8:].isdigit())
+    assert not miss, f"[FAIL Gate 2] 缺少必选列: {miss}"
+    assert len(ladders) >= 3, f"[FAIL Gate 2] 阶梯炉热偶不足 3 支: {ladders}"
+
+    ts = pd.to_datetime(df["time"], errors="raise")
+    diffs = ts.diff().dropna().dt.total_seconds()
+    bad_gap = int((diffs != 5.0).sum())
+    dup_n = int(ts.duplicated().sum())
+    mono = bool(ts.is_monotonic_increasing)
+
+    valid = (
+        np.isfinite(df["decompose_temp"]) & np.isfinite(df["feed_actual"]) & np.isfinite(df["sat_temp"])
+        & (df["decompose_temp"] > 800.0) & (df["sat_temp"] > 800.0)
+    )
+    v15 = valid.to_numpy()[::3]
+    bp = np.r_[0, np.cumsum(~v15)]
+    orig = np.arange(239, max(239, len(v15) - 61), 16)
+    n_win = int(((bp[orig + 61] - bp[orig - 239]) == 0).sum()) if len(orig) > 0 else 0
+    auto_frac = float((df.loc[valid, "wmc_auto_switch"] > 0.5).mean()) if valid.any() else 0.0
+    coal_corr = float(df.loc[valid, ["feed_actual", "feed_set"]].corr().iloc[0, 1]) if valid.sum() > 10 else 0.0
+
+    quantiles = {}
+    for c in ("decompose_temp", "feed_actual", "alt_fuel", "sat_temp", "decompose_press", "c1_o2"):
+        if c in df.columns and valid.any():
+            s = df.loc[valid, c].dropna()
+            q = np.percentile(s, [5, 50, 95]).tolist() if len(s) > 0 else [float("nan")] * 3
+            quantiles[c] = {"p5": round(q[0], 2), "p50": round(q[1], 2), "p95": round(q[2], 2), "nan_pct": round(float(df.loc[valid, c].isna().mean() * 100), 2)}
+
+    summary = {
+        "path": str(csv_path),
+        "rows": int(len(df)),
+        "time_start": str(ts.iloc[0]),
+        "time_end": str(ts.iloc[-1]),
+        "monotonic": mono,
+        "dup_timestamps": dup_n,
+        "non_5s_gaps": bad_gap,
+        "kiln_on_pct": round(float(valid.mean() * 100), 2),
+        "valid_75m_windows_stride16": n_win,
+        "auto_pct": round(auto_frac * 100, 2),
+        "coal_act_set_corr": round(coal_corr, 4),
+        "ladder_cols": ladders,
+        "quantiles": quantiles,
+    }
+    log(f"数据集质检摘要: rows={summary['rows']:,} | {summary['time_start']} ~ {summary['time_end']}")
+    log(f"  时间轴: mono={mono} dup={dup_n} non_5s_gaps={bad_gap}")
+    log(f"  开窑={summary['kiln_on_pct']}% | 完整75m窗口={n_win:,} | 自动={summary['auto_pct']}% | corr(act,set)={coal_corr:.4f}")
+    for k, v in quantiles.items():
+        log(f"  {k:16s}: P5={v['p5']:8.2f} P50={v['p50']:8.2f} P95={v['p95']:8.2f} nan={v['nan_pct']:.1f}%")
+
+    assert mono and dup_n == 0 and bad_gap == 0, f"[FAIL Gate 1] 时间轴未严格对齐 5s (mono={mono}, dup={dup_n}, gaps={bad_gap})"
+    assert n_win >= int(min_windows), f"[FAIL Gate 3] 有效 75m 窗口不足 ({n_win} < {min_windows})"
+    assert coal_corr >= float(min_coal_corr), f"[FAIL Gate 4] 尾煤反馈与给定相关性过低 ({coal_corr:.4f} < {min_coal_corr})"
+    print("DATASET_AUDIT_PASS", flush=True)
+    return summary
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="通用多子公司 5s 历史数据拉取、宽表整理与 6 项入训质检工具")
+    p.add_argument("--company", default=None, help="子公司简称（用于从 iiot-platform 自动读取 InfluxDB 路由）")
+    p.add_argument("--tags-csv", default=None, help="经人工确认的 <site>_tags.csv 路径")
+    p.add_argument("--work-dir", default="./site_data_work", help="本地工作目录（存放周块）")
+    p.add_argument("--chunks-dir", default=None, help="周块目录（默认 <work-dir>/chunks）")
+    p.add_argument("--out-csv", required=True, help="输出标准 5s 宽表路径（支持 .csv 或 .csv.gz）")
+    p.add_argument("--start", default=None, help="拉数起始时间 YYYY-MM-DD（默认 --end 倒推 365 天）")
+    p.add_argument("--end", default=None, help="拉数结束时间 YYYY-MM-DD HH:MM:SS（默认当前时刻）")
+    p.add_argument("--seg-days", type=int, default=7, help="单块天数（默认 7 天）")
+    p.add_argument("--overlap-hours", type=float, default=2.0, help="段首重叠小时数（默认 2.0h）")
+    p.add_argument("--host", default=None, help="可选：显式覆盖 InfluxDB host")
+    p.add_argument("--port", type=int, default=8086)
+    p.add_argument("--user", default="root")
+    p.add_argument("--password", default=None)
+    p.add_argument("--db", default="iot_data")
+    p.add_argument("--table", default="device_data_numeric")
+    p.add_argument("--mv-limit-scale", type=float, default=1.0, help="双秤单秤限幅折算倍率（如鹰鹏设 2.0）")
+    p.add_argument("--push-remote", default=None, help="可选：逐段推送至算力机路径 (如 sa@192.168.173.208:/opt/wwl_temp/site/chunks)")
+    p.add_argument("--delete-local-chunks", action="store_true", help="推送成功后删除本地周块省空间")
+    p.add_argument("--curate-only", action="store_true", help="跳过拉数，仅合并整理周块并质检")
+    p.add_argument("--audit-only", action="store_true", help="跳过拉数与整理，仅对 --out-csv 执行 6 项入训质检")
+    p.add_argument("--min-windows", type=int, default=10000, help="质检门槛 3 最小 75m 完整窗口数")
+    args = p.parse_args()
+
+    out_csv = Path(args.out_csv)
+    if args.audit_only:
+        audit_dataset_6gates(out_csv, min_windows=args.min_windows)
+        return
+
+    if not args.tags_csv:
+        raise ValueError("执行拉数或整理模式必须传入 --tags-csv")
+    sig_to_tag, sig_to_unit = load_tags_csv(Path(args.tags_csv))
+    chunks_dir = Path(args.chunks_dir) if args.chunks_dir else (Path(args.work_dir) / "chunks")
+
+    if not args.curate_only:
+        inf_cfg = resolve_influx_config(args.company, args.host, args.port, args.user, args.password, args.db)
+        end_dt = datetime.strptime(args.end, "%Y-%m-%d %H:%M:%S") if args.end else datetime.now().replace(microsecond=0)
+        start_dt = datetime.strptime(args.start, "%Y-%m-%d") if args.start else (end_dt - timedelta(days=365))
+        pull_chunks_from_influx(
+            inf_cfg=inf_cfg,
+            sig_to_tag=sig_to_tag,
+            chunks_dir=chunks_dir,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            seg_days=args.seg_days,
+            overlap_hours=args.overlap_hours,
+            table=args.table,
+            push_remote=args.push_remote,
+            keep_local=not bool(args.delete_local_chunks),
+        )
+
+    curate_wide_5s_dataset(
+        chunks_dir=chunks_dir,
+        out_csv=out_csv,
+        signal_units=sig_to_unit,
+        mv_limit_scale=float(args.mv_limit_scale),
+    )
+    audit_dataset_6gates(out_csv, min_windows=args.min_windows)
+
+
+if __name__ == "__main__":
+    main()

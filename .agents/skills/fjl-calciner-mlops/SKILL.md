@@ -41,28 +41,33 @@ description: >-
 ### 2.2 强制闸门：首次点位人机交互确认（Human-in-the-Loop）
 **首次整理点位严禁自行猜点或默认取第一条候选！** 凡存在多候选歧义、单/双煤秤与限幅倍率（如 `mv_limit_scale: 2.0`）、压力 `Pa/kPa` 或 CO `%/ppm` 单位歧义、冻结/烧穿热偶、`SP` 与 `RTO Min/Max` 交叉或 `C1_O2` 坏表，**必须暂停并向现场/用户逐条确认定稿 `<site>_tags.csv` 后方可拉数**。
 
-### 2.3 全年 5s 分块拉取与数据集标准化质检（必须输出 `DATASET_AUDIT_PASS`）
-1. 参照 `scripts/pull_yc_year.py`：按 **7 天/段 + 段首重叠 2 小时（`[cur, nxt)` 闭开裁剪）** 查询 `device_data_numeric`，本地 `gzip` 后 `rsync` 推至 `sa@192.168.173.208` 并合并宽表。
-2. 严格按 [数据集整理与质检标准](./references/dataset_curation_standard.md) 整理并执行一键 6 项质检：
-   - 对齐 14 个必选列名 + `ladder_t*` 列，按 `pd.date_range(..., freq="5s")` **严格 `reindex` 补齐连续网格**（防止跳行破坏 15s 步长），统一双秤/双电机/Pa 口径；
-   - **清洗边界**：仅将物理溢出野值置 `NaN`、≤30s 丢包单向 `ffill(limit=6)`（严禁 `bfill` 主温度与煤量）；**不删停窑行、不离线平滑 `C1_O2`、不离线删坏阶梯炉偶**；
-   - 确认 `non_5s_gaps == 0`、`dup == 0`、完整 75m 开窑窗口 `>= 10,000`、`corr(feed_actual, feed_set) > 0.85` 并打印 **`DATASET_AUDIT_PASS`**。
+### 2.3 全年 5s 分块拉取、标准化宽表整理与 6 项质检（一键 CLI，必须输出 `DATASET_AUDIT_PASS`）
+确认 `<site>_tags.csv` 定稿后，直接运行仓库通用工具 `scripts/pull_and_curate_5s.py`（自动读取 `iiot-platform` 配置、7 天分块 + 2h 重叠裁剪、严格 `pd.date_range(..., freq="5s")` 重建连续网格、双秤/kPa 单位统一、≤30s 单向 `ffill` 并自动执行 6 项入训质检）：
+```bash
+python3 scripts/pull_and_curate_5s.py \
+  --company <子公司简称> --tags-csv controller/<site>_tags.csv \
+  --work-dir ./data_<site> --out-csv ./data_<site>/<site>_5s_all.csv.gz \
+  --mv-limit-scale 1.0 \
+  --push-remote sa@192.168.173.208:/opt/wwl_temp/<site>_fjl/chunks
+```
+- 双尾煤秤单秤限幅厂（如鹰鹏）传 `--mv-limit-scale 2.0`；
+- 已有周块或已有宽表时，可用 `--curate-only` 或 `--audit-only` 单独执行整理与质检（详细标准见 [数据集整理与质检标准](./references/dataset_curation_standard.md)）；
+- 必须确认 `non_5s_gaps == 0`、`dup == 0`、完整 75m 开窑窗口 `>= 10,000`、`corr(feed_actual, feed_set) > 0.85` 并打印 **`DATASET_AUDIT_PASS`**。
 
 ---
 
 ## 3. Stage 2：尾煤与替代燃料阶跃响应获取与先验定标（新厂必做）
 
-**严禁把兴业默认核（`15 / 200s / 30s`、`260s / 180s`）直接硬套到未知规模的新子公司！** 详细算法与可执行脚本见 [尾煤与替代燃料阶跃响应获取与辨识手册](./references/step_response_identification.md)。
+**严禁把兴业默认核（`15 / 200s / 30s`、`260s / 180s`）直接硬套到未知规模的新子公司！** 详细算法见 [尾煤与替代燃料阶跃响应获取与辨识手册](./references/step_response_identification.md)。
 
-1. **尾煤二阶 Erlang 阶跃响应 $(K_u,\ \tau_{u,0},\ \theta_{u,0})$ 四级交叉获取**：
-   - **Tier 1（金标准）**：优先调阅该厂既有 APC/DMC 项目传递函数，或现场开环小幅阶跃试验（`±0.5~1.0 t/h` 维持 15~20m），或提取双秤厂「手动秤独立阶跃」事件（如鹰鹏 2# 手动秤直接得 `K=8, τ=280s, θ=45s`）；
-   - **Tier 2（历史因果辨识）**：提取历史手动段（`wmc_auto_switch < 0.5`）开环阶跃拟合 + 运行 `model_1116/identify_kinetics_sp_step.py` 做全自动段外生 SP 阶跃 IV 检验（注意防操作员反应式调 SP 导致的上限过拟合）；
-   - **Tier 3（热力学锚定 + 剥离平滑扫描）**：按窑投料量反比初估合理区间 $K_{u,\text{est}} \approx 15 \times (400 / \overline{F}_{\text{kiln}})$，并在连续高波动段网格扫描前端剥离残差 $d_{\text{cal}}$ 的 `15m_diff_std` 与过剥离锯齿；
-   - **Tier 4（人工确认锁定）**：汇总辨识结果给工艺工程师确认，锁定 `--coal-gain`、`--coal-tau`、`--coal-dead`。
-2. **替代燃料二阶 Erlang 阶跃响应 $(K_{\text{af}},\ \tau_{\text{af},0},\ \theta_{\text{af},0})$ 三步标定**：
-   - 无替代燃料厂直接置 `--af-gain-scale 0.0` 自动关闭替代燃料核；
-   - 稳态增益由 `Train` 段热平衡替代率 $|\beta_2|$ 与该厂实际 $K_u$ 按能量守恒自动推导：$K_{\text{af}} = |\beta_2| \cdot K_u \cdot \text{af\_gain\_scale}$（也可用 `--af-gain` 显式覆盖）；
-   - 用手册中的**历史断料/突停事件对齐脚本**（扣除尾煤救火温升后露出纯断料降温曲线）拟合纯滞后 `--af-dead`（直喷约 `45~90s`，经阶梯炉约 `120~240s`）与时间常数 `--af-tau`（约 `180~340s`）。
+1. **一键运行四路双燃料辨识 CLI**（零硬编码日期，自动仅在训练集前 70% 开窑数据上运行，同时覆盖热力学投料量反比先验 + 手动段开环阶跃拟合 + 连续高波动段剥离网格扫描 + 替代燃料突停对齐 + SP 阶跃高低氧温动力学检验）：
+   ```bash
+   PYTHONPATH=.:model_1116 python3 model_1116/identify_plant_step_response.py \
+     --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv.gz \
+     --output /opt/wwl_temp/<site_dir>/step_id_out
+   ```
+   - 产出：`step_response_id.json`、`step_response_id_demo.png`（四联中文诊断图）及直接可复用的 `--coal-gain / --coal-tau / --coal-dead / --af-gain-scale / --af-tau / --af-dead` CLI 参数串。
+2. **结合现场先验人工确认**：优先与该厂既有 APC/DMC 传递函数或现场开环小幅阶跃试验（`±0.5~1.0 t/h` 维持 15~20m）交叉印证，将最终锁定的 6 个物理参数汇报工艺工程师确认后进入 Stage 3。
 
 ---
 
@@ -70,12 +75,17 @@ description: >-
 
 所有重度 GPU 训练在算力服务器 **`sa@192.168.173.208`**（`sa-208`，内网主地址；Tailscale 备选 `sa@100.80.232.116` / `sa@100.64.0.11`）执行；简单单测、回放与绘报告可在本地 CPU 执行。
 
-### 4.1 训练前必跑单元测试
+### 4.1 同步代码至 `sa-208` 并跑通本地与远端单元测试
 ```bash
+# 1) 本地回归（41+ 单元测试必须 100% 通过）
 PYTHONPATH=.:model_1116 python3 -m pytest -v \
-  model_1116/test_v10_compact.py \
-  controller/test_controller.py \
-  controller/test_service.py
+  model_1116/test_v10_compact.py controller/test_controller.py controller/test_service.py
+
+# 2) 同步最新模型依赖至算力机工作区并验证远端导入无误
+ssh sa@192.168.173.208 "mkdir -p /opt/wwl_temp/fjl_v10_compact"
+scp model_1116/{v10_compact_forecaster.py,control_forecast.py,loss_and_metrics.py,identify_plant_step_response.py,test_v10_compact.py} \
+    sa@192.168.173.208:/opt/wwl_temp/fjl_v10_compact/
+ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. python3 -m pytest -q test_v10_compact.py"
 ```
 
 ### 4.2 标准防泄漏切分基线训练（评测版，可配置时序切分）
@@ -84,8 +94,8 @@ PYTHONPATH=.:model_1116 python3 -m pytest -v \
 - **复现历史基准或锁定特定月份考卷**用 `--split-mode fixed --train-end ... --val-end ... --blind-end ...`（不传日期默认兴业基准，空验证集自动报错防呆）；
 - 所有模式强制 **≥ 60 分钟防泄漏隔离带**（`--buffer-gap-minutes 60`），热平衡/旧控标定/煤量统计量严格只在 `Train` 拟合，实际切分写入 `protocol.json["split_config"]`。
 ```bash
-PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
-  --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv \
+ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONUNBUFFERED=1 python3 -u v10_compact_forecaster.py \
+  --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv.gz \
   --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_eval \
   --device cuda:0 \
   --split-mode auto_ratio --split-ratios 0.70,0.10,0.10,0.10 --buffer-gap-minutes 60 \
@@ -93,24 +103,32 @@ PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
   --af-gain-scale 0.55 --af-tau <tau_af0> --af-dead <theta_af0> \
   --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
   --kernel-order 2 --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
-  --aux-o2-weight 0.15 --cl-reg-weight 0.80
+  --aux-o2-weight 0.15 --cl-reg-weight 0.80"
 ```
 - 产出：`best.pt`、`all_splits_metrics.json`、`protocol.json`、`history.csv`。
 
-### 4.3 诊断驱动调参（Tuning）与必交精度报告
+### 4.3 一键闭环验收报告与诊断驱动调参（Tuning）
+评测版拉回本地后，**直接运行仓库通用验收 CLI**，一键生成三段汇总 + 突发事件回放 + 纯 CPU 延迟 + 6h 三对象闭环 MPC 压测 + 四联中文验收图：
+```bash
+PYTHONPATH=.:model_1116 python3 controller/eval_v10_acceptance.py \
+  --ckpt model_1116/<run_eval>/best.pt \
+  --csv /path/to/<site>_5s_all.csv.gz \
+  --out-dir model_1116/<run_eval> \
+  --baseline-metrics model_1116/<baseline_run>/all_splits_metrics.json
+```
 详见 [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md)。每次评测版训练完成后**必须按模板向用户输出 4 项完整验收结果**，再拍板继续 Tuning 或进入 Full 锁模：
 1. **三段样本外精度总表**（`Dev / Blind / Post-Blind` + 加权汇总：`cl_w_rmse`、`cl_auto_w_rmse`、`cl_rmse_15m`、`free_w_rmse`、`map_scenario_rmse_c`、`scenario_prob_entropy`、`|Δ²u|`、`nan_count`）；
 2. **三项虚拟物理阶跃体检结果**（`coal_kinetics_check` / `altfuel_stop_check` / `o2_step_check`）；
 3. **近期真实突发工况回放 + 纯 CPU P50/P95 延迟**；
-4. **6h 强波动三对象闭环 MPC 压测表**（`Nominal / FastHarsh / SlowLow`）+ 四联验收图 `acceptance_report.png`。
+4. **6h 强波动三对象闭环 MPC 压测表**（`Nominal / FastHarsh / SlowLow`）+ 四联验收图 `v10_acceptance_report.png`。
 
 **高频 Tuning 速查**：`C1_O2` 坏表/掩码率 `>40%` → `--alpha-o2 0.0 --aux-o2-weight 0.0`；`free_w_rmse` 偏高/过粘旧控 → 下调 `--cl-reg-weight`；替代燃料皮带称噪大/预警弱 → 调 `--af-gain-scale (0.35~0.75)`；短周期厂样本偏少 → `--window-stride 8`；闭环走廊偏置 → 保持模型无偏，改调 MPC `w_low / w_high / w_move`。
 
 ### 4.4 全量锁模版训练（`--full-train`）
 **仅当评测版通过 Stage 4 全部硬门槛且精度报告获确认后**，带同一组已验证的物理核与超参执行全量锁模：
 ```bash
-PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
-  --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv \
+ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONUNBUFFERED=1 python3 -u v10_compact_forecaster.py \
+  --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv.gz \
   --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_full_<YYYYMMDD> \
   --device cuda:0 \
   --coal-gain <K_u> --coal-tau <tau_u0> --coal-dead <theta_u0> \
@@ -118,7 +136,7 @@ PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
   --epochs 10 --lr 1e-3 --batch-size 256 --workers 4 \
   --kernel-order 2 --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
   --aux-o2-weight 0.15 --cl-reg-weight 0.80 \
-  --full-train
+  --full-train"
 ```
 
 ---

@@ -4,6 +4,58 @@
 
 ---
 
+## 0. 全新 RTO 工控机首次冷启动环境搭建（空白服务器必做）
+
+若目标子公司为**首次部署**（`/opt/fjl_pre_controller` 尚不存在），先按以下 4 步初始化生产运行环境；已有现役服务热更新请直接跳至第 1 节。
+
+### 0.1 创建目录与 Python 虚拟环境（纯 CPU 版依赖）
+```bash
+TARGET="root@<RTO_IP>"
+APP_DIR="/opt/fjl_pre_controller"
+
+ssh "$TARGET" "
+  mkdir -p $APP_DIR/{controller,model_1116,logs}
+  python3 -m venv $APP_DIR/venv
+  $APP_DIR/venv/bin/pip install --upgrade pip
+  $APP_DIR/venv/bin/pip install \
+    torch --index-url https://download.pytorch.org/whl/cpu
+  $APP_DIR/venv/bin/pip install \
+    numpy pandas scipy pyyaml starlette uvicorn pydantic requests influxdb
+"
+```
+> 若现场工控机无外网，可先从兴业或其他已部署 RTO 打包 `/opt/fjl_pre_controller/venv` 或离线 wheelhouse 拷贝安装。
+
+### 0.2 配置 `supervisord` 托管与 `INFLUX_PASSWORD` 环境变量
+在远端写入 `/etc/supervisord.d/fjl_pre_controller.ini`（Ubuntu/Debian 路径通常为 `/etc/supervisor/conf.d/fjl_pre_controller.conf`）：
+```ini
+[program:fjl_pre_controller]
+directory=/opt/fjl_pre_controller
+command=/opt/fjl_pre_controller/venv/bin/python -u controller/service.py --config controller/service_config.yaml --port 8091
+user=root
+autostart=true
+autorestart=true
+startsecs=5
+stopasgroup=true
+killasgroup=true
+environment=INFLUX_PASSWORD="<现场InfluxDB密码>",PYTHONPATH="/opt/fjl_pre_controller:/opt/fjl_pre_controller/model_1116"
+stdout_logfile=/opt/fjl_pre_controller/logs/supervisor.stdout.log
+stderr_logfile=/opt/fjl_pre_controller/logs/supervisor.stderr.log
+stdout_logfile_maxbytes=20MB
+stderr_logfile_maxbytes=20MB
+stdout_logfile_backups=3
+stderr_logfile_backups=3
+```
+加载配置并确认进程注册成功：
+```bash
+ssh "$TARGET" "supervisorctl reread && supervisorctl update && supervisorctl status fjl_pre_controller"
+```
+
+### 0.3 APC 平台侧接口契约（`controller/script_file_fjl_control.py`）
+- APC 平台每 5s 调用 `POST http://<RTO_IP>:8091/v1/control`（请求体传入 `mv_low / mv_high / dmv_max / temp_low / temp_high / sp / mv_current`，不传项自动取 IoT 实时值或 YAML 默认值）；
+- 将回包 JSON 作为 `control_response` 喂入 APC 校验节点 `controller/script_file_fjl_control.py`（同时传入旧控备用目标 `fallback_mv_target`），节点自动校验 `ok / ready / stale_warning / 限幅 / |dmv| <= dmv_max` 后输出 `mv_target` 与 `mpc_valid (0/1)`，通讯异常时毫秒级无扰切回旧控。
+
+---
+
 ## 1. 部署前现役状态探查
 
 ```bash
