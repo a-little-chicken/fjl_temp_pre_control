@@ -110,6 +110,10 @@ class V9ControlEngine:
         svc = cfg_dict.get("service", {})
         meta = cfg_dict.get("model_meta", {})
         self.def_mpc = cfg_dict.get("default_mpc", {})
+        iiot_cfg = cfg_dict.get("iiot", {}) or {}
+        self.company = str(svc.get("company") or iiot_cfg.get("company") or "未配置子公司").strip()
+        self.line_name = str(svc.get("line_name", "") or "").strip()
+        self.site_label = f"{self.company} · {self.line_name}" if self.line_name else self.company
         self.max_data_age_s = float(svc.get("max_data_age_seconds", 30.0))
         self.control_step_s = float(svc.get("control_step_seconds", svc.get("poll_seconds", 5.0)))
         self.min_control_interval_s = float(svc.get("min_control_interval_seconds", 0.5 * self.control_step_s))
@@ -742,8 +746,12 @@ class V9ControlEngine:
             "ui_version": _get_dashboard_ui_version(),
             "health": {
                 "status": "ok",
+                "company": self.company,
+                "line_name": self.line_name,
+                "site_label": self.site_label,
                 "model_version": self.model_version,
                 "model_arch": self.model_arch,
+                "ladder_total": len(self.ladder_fields),
                 "control_step_s": self.control_step_s,
                 "device": str(self.device),
                 **{k: v for k, v in st.items() if k != "latest"},
@@ -801,8 +809,12 @@ def create_app(
         return JSONResponse(
             {
                 "status": "ok",
+                "company": engine.company,
+                "line_name": engine.line_name,
+                "site_label": engine.site_label,
                 "model_version": engine.model_version,
                 "model_arch": engine.model_arch,
+                "ladder_total": len(engine.ladder_fields),
                 "control_step_s": engine.control_step_s,
                 "device": str(engine.device),
                 "ready": st["ready"],

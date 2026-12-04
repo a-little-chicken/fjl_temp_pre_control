@@ -201,7 +201,7 @@ def test_dual_coordinate_bias_decoupling_dedup_and_dashboard():
 
         # 3. 监控看板页面与只读快照接口验证（绝不推进控制状态）
         page = client.get("/")
-        assert page.status_code == 200 and "分解炉尾煤 V9 预测控制实时监控看板" in page.text
+        assert page.status_code == 200 and "分解炉尾煤预测控制实时监控看板" in page.text and 'id="siteBadge"' in page.text
 
         snap = client.get("/v1/dashboard/snapshot").json()
         assert snap["health"]["ready"] is True
@@ -271,6 +271,10 @@ def test_yingpeng_dual_scale_and_5_ladders():
         assert resp["diagnostics"]["healthy_ladder_count"] == 5
         assert resp["applied_config"]["mv_low"] == 6.0
         assert resp["applied_config"]["mv_high"] == 16.0
+        h_yp = client.get("/health").json()
+        assert h_yp["company"] == "鹰鹏"
+        assert h_yp["site_label"] == "鹰鹏"
+        assert h_yp["ladder_total"] == 5
 
 
 def test_service_v10_compact_end_to_end_and_apc_script_contract(tmp_path):
@@ -312,6 +316,7 @@ def test_service_v10_compact_end_to_end_and_apc_script_contract(tmp_path):
         h = client.get("/health").json()
         assert h["status"] == "ok" and h["ready"] is True
         assert h["model_arch"] == "v10_compact"
+        assert h["company"] == "兴业" and h["site_label"] == "兴业"
         assert "V10.1" in h["model_version"]
 
         resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 4.0, "mv_high": 22.0, "dmv_max": 0.30}).json()
