@@ -23,7 +23,7 @@ description: >-
 
 | 场景 | 起点 | 必读参考文档 |
 |---|---|---|
-| **A. 新子公司 / 新窑线首次接入** | 从 **Stage 1** 开始（必须先过「人工点位确认闸门」） | [测点梳理、IIoT 拉数与人机确认手册](./references/subsidiary_onboarding_checklist.md) |
+| **A. 新子公司 / 新窑线首次接入** | 从 **Stage 1** 开始（必须过「人工点位确认」+「数据集质检」两道闸门） | [测点梳理、IIoT 拉数与人机确认手册](./references/subsidiary_onboarding_checklist.md)、[数据集整理与质检标准](./references/dataset_curation_standard.md) |
 | **B. 已有子公司调参迭代 / 重训 Full** | 从 **Stage 2** 开始（先标准切分 Tuning 并输出报告，再 `--full-train`） | [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md) |
 | **C. 验收评估与硬门槛复核** | 执行 **Stage 3** 五维一票否决体检 | [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md) |
 | **D. 锁模权重热更新上线 / 紧急回滚** | 核验 Stage 3 绿灯后执行 **Stage 4** | [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md) |
@@ -49,10 +49,18 @@ description: >-
 
 > **硬约束：存在任何未澄清的疑问点位时，必须暂停并与人交互确认，获得明确答复定稿 `<site>_tags.csv` 后，方可开始拉数！**
 
-### 2.3 全年 5s 数据分块拉取与入库（参考 `scripts/pull_yc_year.py`）
+### 2.3 全年 5s 数据分块拉取与宽表合并（参考 `scripts/pull_yc_year.py`）
 1. **分块策略**：以最新有效时间为终点倒推 365 天，按 **7 天/段（`SEG_DAYS=7`）+ 向前重叠 2 小时（`OVERLAP=2h`）** 查询 `device_data_numeric`（按 `mean("tagValue") GROUP BY "measurePoint", TIME(5s) fill(previous) TZ('Asia/Shanghai')`），落地后按 `[cur, nxt)` 闭开裁剪消除段首缺口。
-2. **网络与磁盘策略**：若算力机无子公司内网路由，则在本地逐段拉取 → `gzip` 压缩 → `rsync` 推至 `sa@192.168.173.208` 后立即删除本地中转（支持断点续传）；最后在算力机合并为严格 5s 等距宽表 `<site>_5s_all.csv`。
-3. **开窑与数据质量体检**：核验零重复时间戳、零倒序，统计开窑筛选（`decompose_temp > 800 & sat_temp > 800`）有效率及 `C1_O2` 掩码率，确认无异常后再进入 Stage 2。
+2. **网络与磁盘策略**：若算力机无子公司内网路由，则在本地逐段拉取 → `gzip` 压缩 → `rsync` 推至 `sa@192.168.173.208` 后立即删除本地中转（支持断点续传）。
+
+### 2.4 数据集整理标准与入训前 6 项质检（必须输出 `DATASET_AUDIT_PASS`）
+拉数合并后，必须严格按 [数据集整理与质检标准](./references/dataset_curation_standard.md) 完成标准化整理并通过一键质检脚本，**未通过质检禁止进入 Stage 2 训练**：
+1. **标准 Schema 与时间轴重建**：对齐 14 个必选列名与 `ladder_t*` 列；按 `pd.date_range(start, end, freq="5s")` **严格 `reindex` 补齐 5s 连续网格**（杜绝断采跳行破坏 15s 步长）；统一单位与秤台口径（双秤 `feed_set_1+feed_set_2`、单秤限幅乘 `mv_limit_scale`、双电机电流求和、压力 `kPa→Pa`）。
+2. **清洗边界铁律（防泄漏 + 训练/线上同源）**：
+   - **离线必做**：仅将物理不可能的传感器溢出错值置 `NaN`；短丢包（`≤30s`）仅限单向前向 `ffill(limit=6)`，**严禁对主温度/煤量做 `bfill` 或双向插值**；
+   - **离线禁做**：**不删停窑行**（由训练侧 `decompose_temp > 800 & sat_temp > 800` 过滤）、**不离线平滑 `C1_O2`**（交由 `causal_clean_o2_v10`）、**不离线删/插值烧穿阶梯炉偶**（交由 `aggregate_healthy_ladder_temps`）。
+3. **防泄漏时间切分**：严格按时间顺序切分 `Train / Dev / Blind / Post-Blind`（相邻边界强制留出 **≥ 60 分钟隔离带**，避开停窑大修段，每验证段 ≥ 1,500 窗口；短周期厂按 `70/10/10/10%` 并密化 `--window-stride 8`）。
+4. **运行一键 6 项质检**：确认 `non_5s_gaps == 0`、`dup == 0`、完整 75min 开窑窗口 `>= 10,000`、`corr(feed_actual, feed_set) > 0.85`、各列分位数物理合理并打印 `DATASET_AUDIT_PASS`。
 
 ---
 
