@@ -1,6 +1,6 @@
 # 生产部署、实时闭环验收与 10 秒回滚手册
 
-适用于所有部署在现场 RTO 工控机（如兴业 `root@192.168.172.224:/opt/fjl_pre_controller/`、鹰鹏 `root@192.168.165.16:/opt/fjl_pre_controller/`）的 `supervisord` 托管预测控制子服务。
+适用于所有部署在现场 RTO 工控机（如兴业 `root@192.168.172.224:/opt/fjl_pre_controller/`、鹰鹏 `root@192.168.165.16:/opt/fjl_pre_controller/`）的 `supervisord` 托管预测控制子服务；重度 GPU 训练统一在算力服务器 `sa@192.168.173.208`（备选 `sa@100.80.232.116`）完成后拉回权重再上传至现场 RTO。
 
 ---
 

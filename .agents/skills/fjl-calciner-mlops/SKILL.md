@@ -1,26 +1,21 @@
 ---
 name: fjl-calciner-mlops
 description: >-
-  水泥厂分解炉尾煤预测模型（V10.1 73K 双燃料燃烧动力学 TCN + 光滑基多情景 + 5s 自适应阻尼 Robust MPC）的端到端训练、多维度精度与物理验收、以及零停机生产部署标准作业流程（SOP）。
-  当用户要求：为新子公司/新窑线拉数并训练分解炉温度预测模型、重训全量锁模权重（Full）、验证预测精度/物理阶跃体检/6h 闭环 MPC 压测、更新生产配置或部署/回滚 RTO 线上预测控制服务时触发。
-  采用跨 Harness 通用规范编写（纯 Shell/Python/YAML 工作流，无特定 Agent 工具依赖），原生适配 Antigravity、Claude Code、Codex、Cursor、Gemini CLI、OpenCode。
+  水泥厂分解炉尾煤预测与控制（V10.1 TCN + 5s MPC）的端到端交付 SOP：覆盖新子公司测点梳理与数据拉取、模型训练与调参、精度及物理验收、以及线上 RTO 部署与回滚。当需要为子公司接入、重训或上线分解炉尾煤预测控制服务时触发。
 ---
 
 # 分解炉尾煤预测控制全生命周期 SOP (`fjl-calciner-mlops`)
 
-本 Skill 定义从「历史数据体检 → 模型训练（评测版 + 全量版）→ 五维硬门槛验收 → 线上备份、干跑、热切换与回滚」的完整工业闭环。
+本 Skill 规范「测点核对与拉数 → 模型训练与 Tuning → 精度/物理验收汇报 → 生产备份、干跑、热切换与回滚」全流程，采用纯 Shell/Python/YAML 工作流，无特定 Agent 工具依赖，原生适配 Antigravity、Claude Code、Codex、Cursor、Gemini CLI、OpenCode。
 
-## 0. 跨 Harness 适配约定
-
-- 本 Skill **不绑定任何特定 Agent 工具名**，全部步骤通过标准本地/SSH Shell、Python、pytest、YAML 与 HTTP `curl` 执行。
-- 如需将本 Skill 同步到其他 Harness（Claude Code / Codex / Cursor / Gemini CLI / Antigravity），执行：
+- 同步安装到其他 Harness：
   ```bash
   bash .agents/skills/fjl-calciner-mlops/scripts/install_skill.sh --all
   ```
-- **核心架构约束（默认使用 V10.1 极简方案，不再回退至 686K Transformer）**：
-  - 预测模型：`model_1116/v10_compact_forecaster.py`（`CompactTCNScenarioForecaster`，`~73K` 参数，`~509 KB` 权重，二阶 Erlang 状态自适应双燃料物理核 + 10 维光滑基 `K=5` 多情景 + 单标量非负 `C1_O2` 爆燃前馈）
-  - 控制器：`controller/mpc_controller.py`（5s 多速率平滑 Move Blocking + 双侧 Huber 走廊 + 动态矩阵增益自适应阻尼 `adapt_move_damping: true`）
-  - 在线服务：`controller/service.py`（`model_arch: "v10_compact"` 自动从 `best.pt["config"]` 还原参数，零 `model_meta` 手工漂移）
+- **默认生产技术栈（V10.1 极简方案，不再回退至 686K Transformer）**：
+  - 预测模型：`model_1116/v10_compact_forecaster.py`（`73K` 参数，`~509 KB` 权重，二阶 Erlang 双燃料状态自适应物理核 + 10 维光滑基 `K=5` 多情景 + 单标量非负 `C1_O2` 爆燃前馈）
+  - 控制器：`controller/mpc_controller.py`（5s 多速率 Move Blocking + 双侧 Huber 走廊 + 动态矩阵自适应阻尼 `adapt_move_damping: true`）
+  - 在线服务：`controller/service.py`（`model_arch: "v10_compact"` 自动从 `best.pt["config"]` 还原参数）
 
 ---
 
@@ -28,58 +23,86 @@ description: >-
 
 | 场景 | 起点 | 必读参考文档 |
 |---|---|---|
-| **A. 新子公司 / 新窑线从零接入** | 从 Stage 1 开始，逐项完成测点核对与标定 | [新子公司测点与工艺适配清单](./references/subsidiary_onboarding_checklist.md) |
-| **B. 已有子公司模型迭代 / 吃入最新数据重训 Full** | 从 Stage 2 开始（先标准切分 A/B，再 `--full-train`） | [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md) |
-| **C. 已有锁模权重直接热更新线上 / 回滚** | 核验 Stage 3 体检绿灯后直接执行 Stage 4 | [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md) |
+| **A. 新子公司 / 新窑线首次接入** | 从 **Stage 1** 开始（必须先过「人工点位确认闸门」） | [测点梳理、IIoT 拉数与人机确认手册](./references/subsidiary_onboarding_checklist.md) |
+| **B. 已有子公司调参迭代 / 重训 Full** | 从 **Stage 2** 开始（先标准切分 Tuning 并输出报告，再 `--full-train`） | [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md) |
+| **C. 验收评估与硬门槛复核** | 执行 **Stage 3** 五维一票否决体检 | [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md) |
+| **D. 锁模权重热更新上线 / 紧急回滚** | 核验 Stage 3 绿灯后执行 **Stage 4** | [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md) |
 
 ---
 
-## 2. Stage 1：数据拉取、开窑筛选与位号体检
+## 2. Stage 1：测点梳理、人机确认与全年 5s 数据拉取
 
-1. **拉取/对齐 5s 历史总表**（若为新子公司，优先用 `iiot-platform` 协议按周导出并合并）：
-   - 必须保证时间戳严格等距 5s、零重复、零倒序。
-   - **开窑硬筛选条件**：`decompose_temp > 800.0` AND `sat_temp > 800.0`（停窑与烘窑期严禁进入训练集）。
-2. **核对四类高危现场差异**（详见 [新子公司测点与工艺适配清单](./references/subsidiary_onboarding_checklist.md)）：
-   - 尾煤给煤秤：单秤 vs 双秤（如鹰鹏需 `feed_set_1 + feed_set_2` 与 `mv_limit_scale: 2.0`）；
-   - `nodeCode`：确认实际节点名（如兴业 `feed_actual`/`alt_fuel` 在 `JXJLCS2`，其余在 `DCS`），**必须用现场 `/iot/api/measure-point/read/latest` 实测非空且时效 `<5s`**；
-   - 阶梯炉热电偶：统计健康支数与烧穿上限（5~8 支均可，`aggregate_healthy_ladder_temps` 自动抗断偶）；
-   - `C1_O2` 氧量分析仪：检查是否在线、是否有压缩空气反吹与长期冻结；**若全段彻底损坏/无表**，在训练参数中置 `--alpha-o2 0.0 --aux-o2-weight 0.0`（或使用无气版配置），切勿喂入坏表假数。
-3. **验证 InfluxDB 60min 冷启动回填**：实测 `device_data_numeric` 中所有配置位号（含 `c1_o2`）均可按 `"measurePoint"` 查出连续序列。
+详细脚本范式、字段核查表与排查规则见 [测点梳理、IIoT 拉数与人机确认手册](./references/subsidiary_onboarding_checklist.md)。
+
+### 2.1 整合 `iiot-platform` 定位数据源与候选位号
+1. 先查阅 `iiot-platform` 资产（`subsidiary_influxdb_config.yaml` + `measure_points_registry.json` + `iiot_client.py`）：
+   - 确认目标子公司是否已配 InfluxDB / IoT 路由（`list_companies()`）及词典覆盖状态（`registry_companies()`）；
+   - 通过 `search_points()` / `resolve_measure_point()` / `list_iot_nodes()` 检索 15+ 核心工艺信号的候选位号，并用 `read_mp_value()` 实测实时值与 `nodeCode`（注意 `feed_actual`/`alt_fuel` 常位于计量节点而非 `DCS`）；
+   - 若词典未覆盖，明确告知用户“可连库但缺词典”，请现场直接提供位号表或仅在 `DCS` 节点辅助搜索。
+2. 对所有候选位号执行 **7 天 + 90 天双窗统计体检**（`P1 / P50 / P99 / min / max / 唯一值数 / 冻结占比 / 同类点相关系数 r`），整理为 `controller/<site>_tags.csv`（参照 `controller/yichun_tags.csv` 范式，含推荐位号、禁用排除项 `X1..Xk` 与异常批注）。
+
+### 2.2 强制闸门：首次点位人机交互确认（Human-in-the-Loop）
+**首次为新子公司整理点位时，严禁模型自行猜测或默认取第一个候选！** 必须向用户/现场工程师展示 `<site>_tags.csv` 并逐条确认所有存疑点位，包括但不限于：
+- **多候选/歧义点**：如多个分解炉温度偶相关性低、两个压力取压点存在恒定压差、`SP` 与 `RTO Min/Max` 交叉时以谁为准；
+- **秤台与量纲**：单尾煤秤 vs 双尾煤秤（是否需 `feed_set_1 + feed_set_2` 及 `mv_limit_scale: 2.0`）、主电机单台还是双台电流之和、压力单位 `Pa` vs `kPa`、CO `%` vs `ppm`；
+- **表计异常与冻结**：疑似常量/烧穿的阶梯炉热电偶、二次风温饱和封顶、`wmc_auto_switch` 非纯 `0/1` 过渡值、`C1_O2` 分析仪是否健康或长期失效。
+
+> **硬约束：存在任何未澄清的疑问点位时，必须暂停并与人交互确认，获得明确答复定稿 `<site>_tags.csv` 后，方可开始拉数！**
+
+### 2.3 全年 5s 数据分块拉取与入库（参考 `scripts/pull_yc_year.py`）
+1. **分块策略**：以最新有效时间为终点倒推 365 天，按 **7 天/段（`SEG_DAYS=7`）+ 向前重叠 2 小时（`OVERLAP=2h`）** 查询 `device_data_numeric`（按 `mean("tagValue") GROUP BY "measurePoint", TIME(5s) fill(previous) TZ('Asia/Shanghai')`），落地后按 `[cur, nxt)` 闭开裁剪消除段首缺口。
+2. **网络与磁盘策略**：若算力机无子公司内网路由，则在本地逐段拉取 → `gzip` 压缩 → `rsync` 推至 `sa@192.168.173.208` 后立即删除本地中转（支持断点续传）；最后在算力机合并为严格 5s 等距宽表 `<site>_5s_all.csv`。
+3. **开窑与数据质量体检**：核验零重复时间戳、零倒序，统计开窑筛选（`decompose_temp > 800 & sat_temp > 800`）有效率及 `C1_O2` 掩码率，确认无异常后再进入 Stage 2。
 
 ---
 
-## 3. Stage 2：模型训练（先评测版 → 后 Full 锁模版）
+## 3. Stage 2：模型训练、调参（Tuning）与精度报告输出
 
-所有重度 GPU 训练在算力服务器（如 `sa-208`，`sa@100.80.232.116`）执行；简单单测与推理回放可在本地 CPU 执行。
+所有重度 GPU 训练在算力服务器 **`sa@192.168.173.208`**（`sa-208`，内网主地址；Tailscale 备选 `sa@100.80.232.116` / `sa@100.64.0.11`）执行；简单单测、回放与绘报告可在本地 CPU 执行。
 
-### 3.1 本地与远端单元测试（训练前必跑）
+### 3.1 训练前必跑单元测试
 ```bash
 PYTHONPATH=.:model_1116 python3 -m pytest -v \
   model_1116/test_v10_compact.py \
   controller/test_controller.py \
   controller/test_service.py
 ```
-**硬门槛**：必须 100% 通过（验证零代数环、前后端同源恒等式 `<5e-4℃`、燃烧动力学单调性、O2 反吹切除/燃尽放行、自适应阻尼与 APC 脚本契约）。
 
-### 3.2 第一轮：严格防泄漏标准切分评测版（用于 A/B 对比与选型）
+### 3.2 新厂先验辨识 + 标准切分基线训练
+1. **新厂物理先验辨识（可选但强烈推荐）**：运行 `model_1116/identify_kinetics_sp_step.py` 在外生 SP 阶跃事件上核验该厂尾煤 $(K_u, \tau_{u,0}, \theta_{u,0})$ 量级（如兴业 `15 / 200s / 30s`，鹰鹏 `8 / 280s / 45s`）。
+2. **标准防泄漏切分基线（评测版）**：
+   ```bash
+   PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
+     --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv \
+     --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_eval \
+     --device cuda:0 \
+     --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
+     --kernel-order 2 --af-gain-scale 0.55 \
+     --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
+     --aux-o2-weight 0.15 --cl-reg-weight 0.80
+   ```
+   - 产出：`best.pt`、`all_splits_metrics.json`、`protocol.json`、`history.csv`。
+
+### 3.3 诊断驱动调参（Tuning）与必交精度报告
+详见 [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md)。每次评测版训练完成后**必须按标准模板向用户输出完整精度与物理体检报告**，再决定是否调参或锁模：
+- **必交 4 项结果**：
+  1. **三段样本外精度总表**（`Dev / Blind / Post-Blind` + 全窗口加权：`cl_w_rmse`、`cl_auto_w_rmse`、`cl_rmse_15m`、`free_w_rmse`、`map_scenario_rmse_c`、`scenario_prob_entropy`、煤量 `|Δ²u|`、`nan_count`，与基线/上轮并排对比）；
+  2. **三项虚拟物理阶跃体检结果**（`coal_kinetics_check` / `altfuel_stop_check` / `o2_step_check` PASS/FAIL 及具体数值）；
+  3. **真实突发工况回放 + 纯 CPU P50/P95 延迟**；
+  4. **6h 强波动闭环 MPC 压测表**（`Nominal / FastHarsh / SlowLow`）+ 四联验收图 `acceptance_report.png`。
+- **高频 Tuning 速查**（双卡可并行跑 A/B 对照）：
+  - `C1_O2` 坏表/掩码率 `> 40%` → 置 `--alpha-o2 0.0 --aux-o2-weight 0.0`；
+  - `free_w_rmse` 偏高 / 闭环过粘旧控 → 下调 `--cl-reg-weight`（`0.80 → 0.40/0.0`）；
+  - 替代燃料皮带称噪大或断料预警偏弱 → 调 `--af-gain-scale`（`0.35 ~ 0.75`）；
+  - 数据不足半年或样本偏少 → 密化 `--window-stride 8`，过拟合早反弹则降 `--epochs` / `--lr`；
+  - 闭环压测出现超温/欠温偏置 → **保持模型无偏，改调 MPC** `w_low / w_high / w_move`。
+
+### 3.4 全量锁模版训练（`--full-train`）
+**仅当评测版通过 Stage 3 全部硬门槛且精度报告获确认后**，执行全量锁模（吃满全部最新数据）：
 ```bash
 PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
-  --csv /path/to/<site>_5s_all.csv \
-  --output /path/to/run_<site>_v10_1_eval \
-  --device cuda:0 \
-  --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
-  --kernel-order 2 --af-gain-scale 0.55 \
-  --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
-  --aux-o2-weight 0.15 --cl-reg-weight 0.80
-```
-- 产出：`best.pt`（按 Dev 早停）、`all_splits_metrics.json`（Dev / Blind / Post-Blind 三段全指标 + `physics_audit`）、`protocol.json`、`history.csv`。
-- **只有评测版通过 Stage 3 全部硬门槛后，才允许进入 3.3 全量锁模！**
-
-### 3.3 第二轮：生产投产全量锁模版（`--full-train`）
-```bash
-PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
-  --csv /path/to/<site>_5s_all.csv \
-  --output /path/to/run_<site>_v10_1_full_<YYYYMMDD> \
+  --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv \
+  --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_full_<YYYYMMDD> \
   --device cuda:0 \
   --epochs 10 --lr 1e-3 --batch-size 256 --workers 4 \
   --kernel-order 2 --af-gain-scale 0.55 \
@@ -87,39 +110,26 @@ PYTHONUNBUFFERED=1 python3 -u model_1116/v10_compact_forecaster.py \
   --aux-o2-weight 0.15 --cl-reg-weight 0.80 \
   --full-train
 ```
-- `--full-train` 合并全部历史与近期有效数据，跑满 10 轮余弦退火后锁模末轮权重，并自动在近 14 天切片上做收敛自检与三项物理体检。
+锁模后同样核验 `V10_PhysicsAudit` 全绿 + 最近真实未见停料/波动回放 + 纯 CPU 延迟。
 
 ---
 
 ## 4. Stage 3：五维精度与物理硬门槛验收（一票否决制）
 
-在把权重拷上生产服务器前，**逐项核对以下 5 道闸门**（详细公式与基准线见 [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md)）：
-
-1. **三段样本外离线精度**：16,911 窗口（或目标厂等口径三段）加权 `cl_w_rmse`、`cl_rmse_15m`、`free_w_rmse`、`map_scenario_rmse_c` 不劣于现役基线，且 `nan_count == 0`、`scenario_prob_entropy > 1.3`（无情景坍缩）。
-2. **三项虚拟物理阶跃体检（`V10_PhysicsAudit`）**：
-   - `coal_kinetics_check`：`dead_15s_zero == true`、`monotone_ok == true`、`kinetics_order_ok == true`、`superposition_max_err_c < 1e-4`；
-   - `altfuel_stop_check`：`pass_altfuel_drop_sign == true`（断料 2m/5m 给出明确负向降温预警）；
-   - `o2_step_check`：若接入 `c1_o2`，确认短中期 `plunge` 升温 / `surge` 降温方向正确（目标 `pass_short_term_sign == true`）。
-3. **突发工况实测回放 + 纯 CPU 延迟**：截取该厂近期真实断料或大波动片段回放，确认自由/闭环预警方向与幅值物理合理，且纯 CPU 推理 P50 `< 20 ms`。
-4. **6h 强波动闭环 Robust MPC 失配压测**：在 `Nominal / FastHarsh (+33%增益快惯性) / SlowLow (-33%增益慢惯性)` 三组对象上，验证闭环零发散、煤量硬限幅零违背、`adapt_move_damping=True` 在 `FastHarsh` 有效抑振。
-5. **端到端服务与 APC 脚本契约单测**：将待上线 `best.pt` 与新 YAML 配置注入 `controller/service.py` 跑通 `pytest`，并把 `/v1/control` JSON 直接喂入 `controller/script_file_fjl_control.py::main()`，确认返回 `mpc_valid == 1`。
+详细数值标杆与公式见 [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md)，上线前必须全部通过：
+1. **三段样本外离线精度**不劣于现役冠军、`nan_count == 0`、`scenario_prob_entropy > 1.30`；
+2. **三项虚拟物理阶跃体检**（尾煤动力学单调/零代数环/叠加误差 `<1e-4℃`、替代燃料断料降温、`C1_O2` 爆燃/燃尽符号）；
+3. **近期真实突发工况回放**同向合理且纯 CPU 推理 `P50 < 20 ms`；
+4. **6h 强波动三对象闭环 MPC 压测**零发散、硬限幅零违背、`FastHarsh` 下 `adapt_move_damping=True` 有效抑振；
+5. **端到端服务与 APC 脚本契约回归**：`pytest` 全绿，且 `/v1/control` JSON 经 `controller/script_file_fjl_control.py::main()` 返回 `mpc_valid == 1`。
 
 ---
 
 ## 5. Stage 4：零停机生产部署、实时验收与回滚
 
-完整命令与排障清单见 [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md)。严格按以下 5 步执行，**禁止跳过备份与干跑**：
-
-1. **配置子公司标识与参数**：在 `controller/service_config_<site>.yaml` 中明确设置：
-   - `service.model_arch: "v10_compact"`、`service.model_checkpoint: "model_1116/<dir>/best.pt"`
-   - `iiot.company: "<子公司简称>"`（可选 `service.line_name: "1#窑"`，看板标题、高亮徽章与浏览器标签页自动渲染 `[兴业]` / `[鹰鹏]`）
-   - `tags.c1_o2`（如表计健康）与 `default_mpc.adapt_move_damping: true`
-2. **远端完整备份现役文件**：将现役 `service.py`、`mpc_controller.py`、`iot_buffer.py`、`dashboard.html`、`service_config.yaml`、`control_forecast.py` 备份至 `/opt/fjl_pre_controller/backup_<YYYYMMDD>/`。
-3. **同步文件并在生产 venv 内干跑（Dry-Run）**：用生产 Python 环境直接实例化 `V9ControlEngine(cfg)`，确认输出 `DRY_RUN_OK`、`model_arch == v10_compact`、`active_fields` 含全部所需位号，**零报错后再重启**。
-4. **平滑重启与实时闭环验收**：
-   - `supervisorctl restart fjl_pre_controller`
-   - 等待 `10~15s` 让 InfluxDB 60min 冷启动回填完成，核查：
-     - `GET /health`：`ready: true`、`company` 正确、`model_arch: "v10_compact"`、`poll_err_count: 0`、`missing_critical_tags: []`；
-     - `tail -n 5 logs/control_trace.jsonl`：`stale: false`、`miss: []`、`tau_s` 与 `r_scale` 随工况合理波动、`c1_o2` 数值合理、`ms < 50ms`；
-     - 打开 `http://<RTO_IP>:8091/dashboard` 肉眼核验顶部子公司徽章、5 条情景曲线与未来决策轨。
-5. **收尾归档**：将本轮代码、配置与轻量指标报告（`.json / .csv / .png`，**严禁提交 `.pt` 与 GB 级 CSV**）提交 `git` 并推送。
+完整命令与排障手册见 [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md)，严禁跳过备份与干跑：
+1. **更新子公司配置**：在 `controller/service_config_<site>.yaml` 设置 `service.model_arch: "v10_compact"`、`service.model_checkpoint`、`iiot.company`（多窑线加 `service.line_name`）、已核验的 `tags:` 与 `default_mpc.adapt_move_damping: true`。
+2. **远端完整备份现役文件**至 `/opt/fjl_pre_controller/backup_<YYYYMMDD>/`。
+3. **同步代码、509 KB 权重与配置，并在生产 venv 内干跑（Dry-Run）**确认 `DRY_RUN_OK`。
+4. **`supervisorctl restart fjl_pre_controller` 平滑重启**，等待 `10~15s` 完成 60min InfluxDB 回填，核查 `/health`、`logs/control_trace.jsonl` 与 `http://<RTO_IP>:8091/dashboard` 顶部子公司徽章及实时曲线。
+5. **归档提交**：仅提交代码、配置与轻量报告（`.json / .csv / .png`，严禁提交 `.pt` 与大 CSV）至 `git`。
