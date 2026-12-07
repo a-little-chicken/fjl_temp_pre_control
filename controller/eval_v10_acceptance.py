@@ -427,9 +427,70 @@ def plot_4panel_report(
     plt.close(fig)
 
 
+@torch.no_grad()
+def evaluate_free_pk_tail(
+    model: CompactTCNScenarioForecaster,
+    cfg: CompactV10Config,
+    af_imp: np.ndarray,
+    df15: pd.DataFrame,
+    ex11: np.ndarray,
+    tail_days: float,
+    device: torch.device,
+    stride: int = 32,
+) -> dict[str, Any]:
+    """在最新末尾 tail_days 天开窑窗口上计算策略无关（policy-invariant）反事实自由演进误差，供 Champion vs Challenger 同卷公平 PK。"""
+    ts = pd.to_datetime(df15["time"])
+    temp = df15["decompose_temp"].to_numpy(np.float32)
+    sp = df15["decompose_temp_sp"].ffill().fillna(900.0).to_numpy(np.float32) if "decompose_temp_sp" in df15 else np.full_like(temp, 900.0)
+    u = df15["feed_actual"].to_numpy(np.float32)
+    sat = df15["sat_temp"].to_numpy(np.float32)
+
+    valid = np.isfinite(temp) & np.isfinite(u) & np.isfinite(sat) & (temp > 800.0) & (sat > 800.0)
+    bp = np.r_[0, np.cumsum(~valid)]
+    cutoff = ts.iloc[-1] - pd.Timedelta(days=float(tail_days))
+    start_idx = max(239, int(np.searchsorted(ts.to_numpy(), cutoff.to_datetime64())))
+    origins = np.arange(start_idx, len(df15) - 61, int(stride), dtype=np.int64)
+    origins = origins[(bp[origins + 61] - bp[origins - 239]) == 0]
+    if len(origins) == 0:
+        return {"windows": 0, "free_w_rmse": None, "free_rmse_15m": None, "map_free_rmse": None}
+
+    x = np.linspace(0.0, 1.0, cfg.horizon_steps)
+    w = 0.5 + 1.5 * x ** 2
+    w /= w.mean()
+
+    sq_w_list, sq_15m_list, sq_map_list = [], [], []
+    for o in origins:
+        t_h = temp[o - 239 : o + 1]
+        sp_h = sp[o - 239 : o + 1]
+        u_h = u[o - 239 : o + 1]
+        ex_h = ex11[o - 239 : o + 1]
+        fut_u = u[o + 1 : o + 61]
+        y_true = (temp[o + 1 : o + 61] - temp[o]).astype(np.float64)
+        res = infer_v10_step(model, cfg, af_imp, t_h, sp_h, u_h, ex_h, device, fut_u=fut_u)
+        forced = res["temp_delta"] - res["free_mean"]
+        y_free_obs = y_true - forced
+        err_mean = res["free_mean"] - y_free_obs
+        sq_w_list.append(float(np.sum(w * (err_mean ** 2))))
+        sq_15m_list.append(float(err_mean[-1] ** 2))
+        map_idx = int(np.argmax(res["probs"]))
+        err_map = res["free_scenarios"][map_idx] - y_free_obs
+        sq_map_list.append(float(np.sum(w * (err_map ** 2))))
+
+    return {
+        "windows": int(len(origins)),
+        "window_start": str(ts.iloc[int(origins[0])]),
+        "window_end": str(ts.iloc[int(origins[-1])]),
+        "free_w_rmse": round(float(np.sqrt(np.mean(sq_w_list))), 3),
+        "free_rmse_15m": round(float(np.sqrt(np.mean(sq_15m_list))), 3),
+        "map_free_rmse": round(float(np.sqrt(np.mean(sq_map_list))), 3),
+    }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="通用多子公司 V10.1 工程验收与 6h 闭环 MPC 压测 CLI")
-    p.add_argument("--ckpt", required=True, help="待验收 V10.1 best.pt 路径")
+    p.add_argument("--ckpt", required=True, help="待验收 V10.1 best.pt 路径（Challenger）")
+    p.add_argument("--champion-ckpt", default=None, help="可选：现役生产冠军 best.pt（启用定期重训同卷 Champion vs Challenger PK）")
+    p.add_argument("--pk-days", type=float, default=14.0, help="同卷 PK 抽取的末尾近期盲测天数（默认 14.0 天）")
     p.add_argument("--csv", required=True, help="标准 5s 宽表路径 (.csv / .csv.gz)")
     p.add_argument("--out-dir", required=True, help="验收 JSON 与四联图输出目录")
     p.add_argument("--metrics-json", default=None, help="可选：待验收模型 all_splits_metrics.json（默认取 ckpt 同目录）")
@@ -474,6 +535,52 @@ def main() -> None:
         idx0 = find_volatile_auto_segment(df15["decompose_temp"].to_numpy(np.float64), df15["sat_temp"].to_numpy(np.float64), auto_arr, n_steps=n_steps)
     cl_res, trajs = run_closed_loop_benchmark(model, cfg, af_imp, df15, ex11, idx0, n_steps, device)
 
+    # 可选：定期重训 Champion vs Challenger 同卷公平 PK（策略无关 free_w_rmse + 同段闭环 MPC 对决）
+    pk_report: dict[str, Any] | None = None
+    if args.champion_ckpt:
+        ch_path = Path(args.champion_ckpt)
+        ch_ckpt = torch.load(ch_path, map_location=device, weights_only=False)
+        ch_cfg = CompactV10Config(**ch_ckpt["config"])
+        ch_model = CompactTCNScenarioForecaster(ch_cfg).to(device)
+        ch_model.load_state_dict(ch_ckpt["state_dict"], strict=True)
+        ch_model.eval()
+        _, ch_af_imp = _build_fopdt_step_np(ch_cfg.kernel_steps, ch_cfg.dt_seconds, ch_cfg.af_tau_s, ch_cfg.af_dead_s, order=ch_cfg.kernel_order)
+
+        cand_pk = evaluate_free_pk_tail(model, cfg, af_imp, df15, ex11, args.pk_days, device)
+        champ_pk = evaluate_free_pk_tail(ch_model, ch_cfg, ch_af_imp, df15, ex11, args.pk_days, device)
+        ch_cl_res, _ = run_closed_loop_benchmark(ch_model, ch_cfg, ch_af_imp, df15, ex11, idx0, n_steps, device)
+
+        d_free = (
+            round(cand_pk["free_w_rmse"] - champ_pk["free_w_rmse"], 3)
+            if (cand_pk["free_w_rmse"] is not None and champ_pk["free_w_rmse"] is not None)
+            else None
+        )
+        d_cl_nom = round(
+            cl_res["V10_AdaptON"]["Nominal"]["rmse_sp"] - ch_cl_res["V10_AdaptON"]["Nominal"]["rmse_sp"], 3
+        )
+        d_cl_fh = round(
+            cl_res["V10_AdaptON"]["FastHarsh"]["rmse_sp"] - ch_cl_res["V10_AdaptON"]["FastHarsh"]["rmse_sp"], 3
+        )
+        # 晋级准则：近期盲测自由精度未恶化 (d_free <= +0.20℃) 且至少一项核心指标改善（自由误差或闭环 Nominal/FastHarsh 降低）
+        promote = (
+            (d_free is not None and d_free <= 0.20)
+            and (d_free < 0.0 or d_cl_nom < 0.0 or d_cl_fh < 0.0)
+            and d_cl_fh <= 0.50
+        )
+        pk_report = {
+            "champion_ckpt": str(ch_path),
+            "challenger_ckpt": str(ckpt_path),
+            "tail_days": float(args.pk_days),
+            "champion_tail_free": champ_pk,
+            "challenger_tail_free": cand_pk,
+            "delta_free_w_rmse_c": d_free,
+            "champion_cl_adapt_on": ch_cl_res["V10_AdaptON"],
+            "challenger_cl_adapt_on": cl_res["V10_AdaptON"],
+            "delta_cl_nominal_rmse_c": d_cl_nom,
+            "delta_cl_fastharsh_rmse_c": d_cl_fh,
+            "verdict": "PROMOTE_CHALLENGER" if promote else "HOLD_CHAMPION",
+        }
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     plot_4panel_report(cand_off, base_off, replay, cl_res, trajs, out_dir / "v10_acceptance_report.png")
@@ -485,6 +592,7 @@ def main() -> None:
         "baseline": base_off,
         "event_replay": replay_clean,
         "closed_loop": cl_res,
+        "champion_vs_challenger": pk_report,
     }
     (out_dir / "v10_acceptance_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -493,6 +601,14 @@ def main() -> None:
     if cand_off:
         print(f"离线加权 ({cand_off['total_windows']} 窗): CL={cand_off['weighted_cl']}℃ | Auto={cand_off['weighted_auto']}℃ | "
               f"15m={cand_off['weighted_15m']}℃ | Free={cand_off['weighted_free']}℃ | MAP={cand_off['weighted_map']}℃", flush=True)
+    if pk_report:
+        print(
+            f"同卷 PK ({pk_report['challenger_tail_free']['windows']} 窗 / 近{args.pk_days:g}天): "
+            f"Free={pk_report['challenger_tail_free']['free_w_rmse']} vs 现役 {pk_report['champion_tail_free']['free_w_rmse']} "
+            f"(Δ={pk_report['delta_free_w_rmse_c']:+.3f}℃) | 闭环 Nom Δ={pk_report['delta_cl_nominal_rmse_c']:+.3f}℃ | "
+            f"FastHarsh Δ={pk_report['delta_cl_fastharsh_rmse_c']:+.3f}℃ => 判定: {pk_report['verdict']}",
+            flush=True,
+        )
     print(f"突发回放 ({replay_clean['anchor_ts']}, +{replay_clean['horizon_min']}m): 实测={replay_clean['actual_delta_c']:+.2f}℃ | "
           f"闭环={replay_clean['v10_cl_delta_c']:+.2f}℃ | 自由={replay_clean['v10_free_delta_c']:+.2f}℃ | "
           f"CPU P50={replay_clean['cpu_p50_ms']}ms / P95={replay_clean['cpu_p95_ms']}ms", flush=True)

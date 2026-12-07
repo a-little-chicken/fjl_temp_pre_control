@@ -22,6 +22,12 @@
 
   # 仅对已有宽表执行 6 项入训质检
   python3 scripts/pull_and_curate_5s.py --audit-only --out-csv /opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv
+
+  # 已上线后定期增量更新（仅拉取旧宽表末尾至当前的新增时段，合并并按滚动 365 天保留）
+  python3 scripts/pull_and_curate_5s.py \
+    --company 兴业 --tags-csv controller/xingye_tags.csv \
+    --append-to ./data_xy/xy_5s_all.csv.gz --retain-days 365 \
+    --work-dir ./data_xy_inc --out-csv ./data_xy/xy_5s_all.csv.gz
 """
 
 from __future__ import annotations
@@ -327,6 +333,15 @@ def pull_chunks_from_influx(
     return out_files
 
 
+def _get_existing_csv_last_timestamp(csv_path: Path) -> datetime:
+    """读取既有标准 5s 宽表的最后一个时间戳，供增量拉数自动定位起点。"""
+    ts_s = pd.read_csv(csv_path, usecols=["time"], low_memory=False)["time"]
+    if ts_s.empty:
+        raise ValueError(f"既有宽表为空，无法执行增量追加: {csv_path}")
+    last_ts = pd.to_datetime(ts_s.iloc[-1], errors="raise")
+    return last_ts.to_pydatetime().replace(tzinfo=None)
+
+
 def curate_wide_5s_dataset(
     chunks_dir: Path,
     out_csv: Path,
@@ -334,6 +349,8 @@ def curate_wide_5s_dataset(
     signal_scales: dict[str, float] | None = None,
     mv_limit_scale: float = 1.0,
     short_ffill_limit: int = 6,
+    append_to: Path | None = None,
+    retain_days: float | None = None,
 ) -> dict[str, Any]:
     """将分块长表合并并整理为严格 5s 等距宽表（严格遵守离线清洗 vs 模型因果层边界）。
 
@@ -410,14 +427,54 @@ def curate_wide_5s_dataset(
     if short_ffill_limit > 0:
         wide = wide.ffill(limit=int(short_ffill_limit))
 
-    # 整理列顺序：time + 核心列 + 其余扩展列
+    # 7. 若为增量追加模式：与既有标准宽表合并、对比新旧分布漂移、按需执行滚动天数裁剪
+    drift_summary: dict[str, Any] = {}
+    if append_to is not None:
+        if not append_to.exists():
+            raise FileNotFoundError(f"--append-to 指定的既有宽表不存在: {append_to}")
+        old_df = pd.read_csv(append_to, low_memory=False)
+        old_df["time"] = pd.to_datetime(old_df["time"], errors="raise")
+        old_df = old_df.set_index("time").sort_index()
+        old_last_ts = old_df.index[-1]
+        new_only = wide.loc[wide.index > old_last_ts]
+        for chk_col in ("decompose_temp", "feed_actual", "alt_fuel", "c1_o2"):
+            if chk_col in old_df.columns and chk_col in new_only.columns and len(new_only) > 0:
+                old_v = old_df[chk_col].dropna()
+                new_v = new_only[chk_col].dropna()
+                if len(old_v) > 0 and len(new_v) > 0:
+                    drift_summary[chk_col] = {
+                        "old_p50": round(float(old_v.median()), 2),
+                        "new_p50": round(float(new_v.median()), 2),
+                        "delta_p50": round(float(new_v.median() - old_v.median()), 2),
+                    }
+        merged = pd.concat([old_df, wide], axis=0)
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        merged = merged.reindex(pd.date_range(merged.index[0], merged.index[-1], freq="5s"))
+        log(
+            f"增量合并完成: 既有 {len(old_df):,} 行 (~{old_last_ts}) + 新增 {len(new_only):,} 行 "
+            f"=> 合并 {len(merged):,} 行 (~{merged.index[-1]})"
+        )
+        if drift_summary:
+            log(f"新旧分布漂移对比 (P50): {drift_summary}")
+        wide = merged
+
+    if retain_days is not None and float(retain_days) > 0.0:
+        cutoff = wide.index[-1] - pd.Timedelta(days=float(retain_days))
+        before_n = len(wide)
+        wide = wide.loc[wide.index >= cutoff]
+        if len(wide) < before_n:
+            log(f"滚动窗口裁剪 (--retain-days {retain_days:g}): {before_n:,} -> {len(wide):,} 行 (起点 {wide.index[0]})")
+
+    # 整理列顺序并原子落盘（支持 --out-csv 与 --append-to 指向同一文件原地安全更新）
     wide.insert(0, "time", wide.index.strftime("%Y-%m-%d %H:%M:%S"))
     wide = wide.reset_index(drop=True)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     comp = "gzip" if str(out_csv).endswith(".gz") else None
-    wide.to_csv(out_csv, index=False, compression=comp, float_format="%.6g")
+    tmp_out = out_csv.with_name(out_csv.name + ".tmp")
+    wide.to_csv(tmp_out, index=False, compression=comp, float_format="%.6g")
+    os.replace(tmp_out, out_csv)
     log(f"标准 5s 宽表整理完成: {out_csv} ({len(wide):,} 行 × {len(wide.columns)} 列)")
-    return {"rows": int(len(wide)), "cols": list(wide.columns), "path": str(out_csv)}
+    return {"rows": int(len(wide)), "cols": list(wide.columns), "path": str(out_csv), "drift_summary": drift_summary}
 
 
 def audit_dataset_6gates(csv_path: Path, min_windows: int = 10000, min_coal_corr: float = 0.80) -> dict[str, Any]:
@@ -518,6 +575,8 @@ def main() -> None:
     p.add_argument("--mv-limit-scale", type=float, default=1.0, help="双秤单秤限幅折算倍率（如鹰鹏设 2.0）")
     p.add_argument("--push-remote", default=None, help="可选：逐段推送至算力机路径 (如 sa@192.168.173.208:/opt/wwl_temp/site/chunks)")
     p.add_argument("--delete-local-chunks", action="store_true", help="推送成功后删除本地周块省空间")
+    p.add_argument("--append-to", default=None, help="增量更新模式：既有标准 5s 宽表路径（自动从其末时刻向后增量拉取并合并）")
+    p.add_argument("--retain-days", type=float, default=None, help="可选：滚动窗口保留天数（如 365，仅保留末尾 N 天防文件无限膨胀）")
     p.add_argument("--curate-only", action="store_true", help="跳过拉数，仅合并整理周块并质检")
     p.add_argument("--audit-only", action="store_true", help="跳过拉数与整理，仅对 --out-csv 执行 6 项入训质检")
     p.add_argument("--min-windows", type=int, default=10000, help="质检门槛 3 最小 75m 完整窗口数")
@@ -532,11 +591,22 @@ def main() -> None:
         raise ValueError("执行拉数或整理模式必须传入 --tags-csv")
     sig_to_tag, sig_to_unit, sig_to_scale = load_tags_csv(Path(args.tags_csv))
     chunks_dir = Path(args.chunks_dir) if args.chunks_dir else (Path(args.work_dir) / "chunks")
+    append_path = Path(args.append_to) if args.append_to else None
 
     if not args.curate_only:
         inf_cfg = resolve_influx_config(args.company, args.host, args.port, args.user, args.password, args.db)
         end_dt = datetime.strptime(args.end, "%Y-%m-%d %H:%M:%S") if args.end else datetime.now().replace(microsecond=0)
-        start_dt = datetime.strptime(args.start, "%Y-%m-%d") if args.start else (end_dt - timedelta(days=365))
+        if args.start:
+            start_dt = datetime.strptime(args.start, "%Y-%m-%d")
+        elif append_path is not None:
+            start_dt = _get_existing_csv_last_timestamp(append_path)
+            log(f"增量更新模式：自动衔接既有宽表末时刻 {start_dt:%Y-%m-%d %H:%M:%S} -> {end_dt:%Y-%m-%d %H:%M:%S}")
+        else:
+            start_dt = end_dt - timedelta(days=365)
+        if start_dt >= end_dt:
+            log(f"既有宽表已最新 ({start_dt} >= {end_dt})，无需拉取新数据，直接执行质检。")
+            audit_dataset_6gates(append_path if append_path else out_csv, min_windows=args.min_windows)
+            return
         pull_chunks_from_influx(
             inf_cfg=inf_cfg,
             sig_to_tag=sig_to_tag,
@@ -556,6 +626,8 @@ def main() -> None:
         signal_units=sig_to_unit,
         signal_scales=sig_to_scale,
         mv_limit_scale=float(args.mv_limit_scale),
+        append_to=append_path,
+        retain_days=args.retain_days,
     )
     audit_dataset_6gates(out_csv, min_windows=args.min_windows)
 

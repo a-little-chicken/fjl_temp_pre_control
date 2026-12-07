@@ -1,12 +1,12 @@
 ---
 name: fjl-calciner-mlops
 description: >-
-  水泥厂分解炉尾煤预测与控制（V10.1 TCN + 5s MPC）的端到端交付 SOP：覆盖新子公司测点梳理与数据拉取、双燃料阶跃响应辨识、模型训练与调参、精度及物理验收、以及线上 RTO 部署与回滚。当需要为子公司接入、重训或上线分解炉尾煤预测控制服务时触发。
+  水泥厂分解炉尾煤预测与控制（V10.1 TCN + 5s MPC）的端到端交付与持续运维 SOP：覆盖新子公司测点梳理与数据拉取、双燃料阶跃响应辨识、有/无 O2 双模式训练与调参、精度及物理验收、线上 RTO 部署与回滚、以及上线后的定期增量数据更新与模型滚动重训。当需要为子公司接入、重训、上线或定期迭代更新分解炉尾煤预测控制服务时触发。
 ---
 
 # 分解炉尾煤预测控制全生命周期 SOP (`fjl-calciner-mlops`)
 
-本 Skill 规范「测点核对与数据集整理 → 双燃料阶跃响应获取 → 模型训练与 Tuning → 五维精度/物理验收汇报 → 生产备份、干跑、热切换与回滚」五阶段闭环，采用纯 Shell/Python/YAML 工作流，原生适配 Antigravity、Claude Code、Codex、Cursor、Gemini CLI、OpenCode。
+本 Skill 规范「测点核对与数据集整理 → 双燃料阶跃响应获取 → 模型训练与 Tuning → 五维精度/物理验收汇报 → 生产备份、干跑、热切换与回滚 → 线上漂移监测、定期增量更新与滚动重训」六阶段闭环，采用纯 Shell/Python/YAML 工作流，原生适配 Antigravity、Claude Code、Codex、Cursor、Gemini CLI、OpenCode。
 
 - 同步安装到其他 Harness：
   ```bash
@@ -27,6 +27,7 @@ description: >-
 | **B. 已有子公司调参迭代 / 重训 Full** | 复用已定标阶跃核，从 **Stage 3** 开始（先标准切分 Tuning 并输出报告，再 `--full-train`） | [模型调参（Tuning）与标准精度报告规范](./references/tuning_and_reporting_playbook.md) |
 | **C. 验收评估与硬门槛复核** | 执行 **Stage 4** 五维一票否决体检 | [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md) |
 | **D. 锁模权重热更新上线 / 紧急回滚** | 核验 Stage 4 绿灯后执行 **Stage 5** | [生产部署、验证与 10 秒回滚手册](./references/production_deploy_runbook.md) |
+| **E. 已上线定期更新数据与滚动重训** | 执行 **Stage 6**（漂移体检 → 增量拉数 → 冠军/挑战者同卷 PK → 达标热切） | [定期数据更新、漂移监测与滚动重训手册](./references/periodic_retraining_runbook.md) |
 
 ---
 
@@ -167,3 +168,30 @@ ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONU
 3. **同步代码、509 KB 权重与配置，并在生产 venv 内干跑（Dry-Run）**确认 `DRY_RUN_OK`。
 4. **`supervisorctl restart fjl_pre_controller` 平滑重启**，等待 `10~15s` 完成 60min InfluxDB 回填，核查 `/health`、`logs/control_trace.jsonl` 与 `http://<RTO_IP>:8091/dashboard` 顶部子公司徽章及实时曲线。
 5. **归档提交**：仅提交代码、配置与轻量报告（`.json / .csv / .png`，严禁提交 `.pt` 与大 CSV）至 `git`。
+
+---
+
+## 7. Stage 6：已上线后的定期数据集更新、漂移监测与滚动重训
+
+详细触发阈值、控制论防偏规则与完整命令见 [定期数据更新、漂移监测与滚动重训手册](./references/periodic_retraining_runbook.md)。
+
+1. **触发条件**：每 **30~60 天**（或大修开窑稳定 14 天后）定期执行；若线上连续 7 天 `|imc_off|` 中位数 `> 12℃`、`innov_rms_c` 较基线恶化 `> 25%`，或发生换煤/破碎机变更/O2 探头变更，立即提前触发。
+2. **增量拉数与滚动 365 天维护**（不重拉全年，自动衔接既有宽表末尾并输出新旧 P50 漂移）：
+   ```bash
+   python3 scripts/pull_and_curate_5s.py \
+     --company <子公司简称> --tags-csv controller/<site>_tags.csv \
+     --append-to ./data_<site>/<site>_5s_all.csv.gz --retain-days 365 \
+     --work-dir ./data_<site>_inc --out-csv ./data_<site>/<site>_5s_all.csv.gz
+   ```
+3. **防“已上线 MPC 闭环偏置”重训规则**：
+   - 若发生大修/换煤/破碎机变更，先重跑 Stage 2 `identify_plant_step_response.py` 复核 6 个物理核参数与 `--o2-mode`；
+   - 检查训练日志 `ctrl_params["val_du_corr"]`：一旦线上长期跑 V10.1 MPC 导致旧线性控拟合度下降（`< 0.70`），**必须下调 `--cl-reg-weight` 至 `0.0 ~ 0.30`**（主损失反事实自由轨迹 `l_es` 天然控制器无关，切忌用错误旧控闭环拉歪模型）。
+4. **冠军 vs 挑战者同卷公平 PK（禁止跨考卷盲目覆盖）**：
+   ```bash
+   PYTHONPATH=.:model_1116 python3 controller/eval_v10_acceptance.py \
+     --ckpt model_1116/<challenger_eval>/best.pt \
+     --champion-ckpt model_1116/<prod_champion>/best.pt \
+     --pk-days 14 --csv /path/to/<site>_5s_all.csv.gz \
+     --out-dir model_1116/<challenger_eval>
+   ```
+   - 仅当同卷 PK 判定 **`PROMOTE_CHALLENGER`** 且 Stage 4 五维硬门槛全绿灯，才用最新全量数据 `--full-train` 锁模并走 Stage 5 零停机热切换；若判定 **`HOLD_CHAMPION`**，保持现役生产模型不动。
