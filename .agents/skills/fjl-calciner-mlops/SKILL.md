@@ -34,15 +34,20 @@ description: >-
 
 详细操作见 [测点梳理、IIoT 拉数与人机确认手册](./references/subsidiary_onboarding_checklist.md) 与 [数据集整理与质检标准](./references/dataset_curation_standard.md)。
 
-### 2.1 整合 `iiot-platform` 定位数据源与双窗体检
-1. 通过 `iiot-platform`（`subsidiary_influxdb_config.yaml` + `measure_points_registry.json` + `iiot_client.py`）确认目标厂 InfluxDB / IoT 路由与词典覆盖状态，检索 15+ 核心工艺信号候选位号并实测实时值与 `nodeCode`（注意 `feed_actual`/`alt_fuel` 常在计量节点而非 `DCS`）。
-2. 对全部候选点拉取 **7 天（60s）+ 90 天（300s）双窗统计**，输出 `controller/<site>_tags.csv`（参照 `controller/yichun_tags.csv`，含推荐位号、禁用项 `X1..Xk` 与异常批注）。
+### 2.1 双源协同定位点位与数据源（`hongshi-cement` 查点表 + `iiot-platform` 读配置拉数）
+| 分工阶段 | 主力工具 | 具体职责与跨 Harness 降级策略 |
+|---|---|---|
+| **① 产线拓扑 & 核心点位获取** | **`hongshi-cement` MCP**（优先） | 调用 `mes.v2_catalog`、`knowledge_search`、`iiot.v2_catalog` 获取工厂窑线拓扑、Wiki 阶梯炉/窑点表，以及**已核实**核心主测点的 `tag / nodeCode / unit / scaleFactor / instance`（如分解炉出口温、尾煤反馈、二次风温、窑电流、氧量等）；并用 `iiot.v2_metric_query(interval_seconds=3600)` 2 秒粗探近 90 天开停窑日历（含 `shutdownEvidence`）。<br>*无 MCP 的 Harness 自动降级为直接走 `iiot-platform` 词典检索。* |
+| **② 定制/控制点位补齐** | **`iiot-platform`** | 补齐 `hongshi-cement` 标准目录未收录的定制与控制点位（尾煤给定 `feed_set`、`APC_WMC_*` 设定/投运/上下限、替代燃料 `alt_fuel`、分料阀 `c5b_valve`、阶梯炉负压及 `ladder_t1~t10`、分解炉出口压力/CO、`C1_O2`），并与 `hongshi-cement` 点表交叉校验。 |
+| **③ InfluxDB 配置读取 & 5s 全量拉数** | **`iiot-platform` + `scripts/pull_and_curate_5s.py`** | 从 `iiot-platform` 的 `subsidiary_influxdb_config.yaml`（及 `.local.yaml`）读取目标子公司 InfluxDB 连接配置（脚本自动将“兴业红狮/江西鹰鹏”映射为“兴业/鹰鹏”），直连子公司 InfluxDB 执行 7 天分块 5s 全量拉数（严禁通过 MCP 串行翻页拉全年百万行 5s 数据）。 |
+
+完成双源点位汇总后，对全部候选点拉取 **7 天（60s）+ 90 天（300s）双窗统计** 与实时值核验，输出 `controller/<site>_tags.csv`（参照 `controller/yichun_tags.csv`，含推荐位号、节点、单位、可选 `倍率` 列、禁用项 `X1..Xk` 与异常批注）。
 
 ### 2.2 强制闸门：首次点位人机交互确认（Human-in-the-Loop）
-**首次整理点位严禁自行猜点或默认取第一条候选！** 凡存在多候选歧义、单/双煤秤与限幅倍率（如 `mv_limit_scale: 2.0`）、压力 `Pa/kPa` 或 CO `%/ppm` 单位歧义、冻结/烧穿热偶、`SP` 与 `RTO Min/Max` 交叉或 `C1_O2` 坏表，**必须暂停并向现场/用户逐条确认定稿 `<site>_tags.csv` 后方可拉数**。
+**首次整理点位严禁自行猜点或默认取第一条候选！** 凡存在 `hongshi-cement` 标为“代理口径/歧义待定”、多候选相关性 `< 0.99`、单/双煤秤与限幅倍率（如 `mv_limit_scale: 2.0`）、压力 `Pa/kPa` 或 `scaleFactor` 单位换算、冻结/烧穿热偶、`SP` 与 `RTO Min/Max` 交叉或 `C1_O2` 坏表，**必须暂停并向现场/用户逐条确认定稿 `<site>_tags.csv` 后方可拉数**。
 
 ### 2.3 全年 5s 分块拉取、标准化宽表整理与 6 项质检（一键 CLI，必须输出 `DATASET_AUDIT_PASS`）
-确认 `<site>_tags.csv` 定稿后，直接运行仓库通用工具 `scripts/pull_and_curate_5s.py`（自动读取 `iiot-platform` 配置、7 天分块 + 2h 重叠裁剪、严格 `pd.date_range(..., freq="5s")` 重建连续网格、双秤/kPa 单位统一、≤30s 单向 `ffill` 并自动执行 6 项入训质检）：
+确认 `<site>_tags.csv` 定稿后，直接运行仓库通用工具 `scripts/pull_and_curate_5s.py`（自动读取 `iiot-platform` 的 InfluxDB 配置、7 天分块 + 2h 重叠裁剪、严格 `pd.date_range(..., freq="5s")` 重建连续网格、自动应用点表 `倍率`/双秤求和/`kPa→Pa` 统一、≤30s 单向 `ffill` 并自动执行 6 项入训质检）：
 ```bash
 python3 scripts/pull_and_curate_5s.py \
   --company <子公司简称> --tags-csv controller/<site>_tags.csv \

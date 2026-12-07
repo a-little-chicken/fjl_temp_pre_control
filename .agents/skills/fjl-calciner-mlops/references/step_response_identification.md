@@ -120,6 +120,7 @@ for m in (1, 2, 3, 5, 10, 15):
 ### 第 3 步：工艺机理合理性交叉复核
 - **无阶梯炉直喷式替代燃料**：通常 $\theta_{\text{af},0} \approx 45 \sim 90\text{ s}$，$\tau_{\text{af},0} \approx 160 \sim 240\text{ s}$；
 - **经阶梯炉缓慢气化热解再入分解炉（如兴业）**：存在床层蓄热与气化传质滞后，通常 $\theta_{\text{af},0} \approx 120 \sim 240\text{ s}$（兴业 `180s`），$\tau_{\text{af},0} \approx 220 \sim 340\text{ s}$（兴业 `260s`）；
+- **可选跨系统佐证（已配 `hongshi-cement` MCP 时）**：若发现某段 $K_u$ 或 $|\beta_2|$ 明显漂移，可调用 `mes.v2_metric_query` / `lims.v2_metric_query` 核查入炉煤粉热值/水分/灰分变化，或用 `hshb_base.warehouse_order_query` 核对近期替代燃料/固废入库品类切换，避免把煤质/废料结构变化误判为动力学参数错误；
 - 将辨识结果作为 `--af-tau <tau_af0> --af-dead <theta_af0>`（及按剥离残差微调后的 `--af-gain-scale`）传入训练，并用至少 1 次未见真实断料事件回放验证。
 
 ---

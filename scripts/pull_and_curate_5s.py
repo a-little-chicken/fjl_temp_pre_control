@@ -68,10 +68,14 @@ def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
-def load_tags_csv(tags_csv: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """解析 `<site>_tags.csv`，返回 `(signal_to_tag, signal_to_unit)`，自动跳过 X* 禁用排除项。"""
+def load_tags_csv(tags_csv: Path) -> tuple[dict[str, str], dict[str, str], dict[str, float]]:
+    """解析 `<site>_tags.csv`，返回 `(signal_to_tag, signal_to_unit, signal_to_scale)`，自动跳过 X* 禁用排除项。
+
+    兼容 `hongshi-cement:iiot.v2_catalog` 导出的可选 `倍率` / `换算倍率` / `scale_factor` / `scaleFactor` 列（缺省为 1.0）。
+    """
     sig_to_tag: dict[str, str] = {}
     sig_to_unit: dict[str, str] = {}
+    sig_to_scale: dict[str, float] = {}
     with tags_csv.open("r", encoding="utf-8-sig", newline="") as f:
         rd = csv.DictReader(f)
         for row in rd:
@@ -87,11 +91,44 @@ def load_tags_csv(tags_csv: Path) -> tuple[dict[str, str], dict[str, str]]:
             # 跳过占位分隔行或含斜杠的非单个位号
             if "/" in tag or "，" in tag:
                 continue
+            raw_scale = ""
+            for sk in ("倍率", "换算倍率", "scale_factor", "scaleFactor"):
+                val_s = str(row.get(sk, "") or "").strip()
+                if val_s:
+                    raw_scale = val_s
+                    break
+            scale = 1.0
+            if raw_scale:
+                try:
+                    scale = float(raw_scale)
+                except ValueError as exc:
+                    raise ValueError(f"测点 {sig}({tag}) 的换算倍率非法: {raw_scale!r}") from exc
             sig_to_tag[sig] = tag
             sig_to_unit[sig] = unit
+            sig_to_scale[sig] = scale
     if not sig_to_tag:
         raise ValueError(f"未能从 {tags_csv} 解析出有效位号，请检查列名是否为：序号,信号名,位号,节点,角色,单位,说明")
-    return sig_to_tag, sig_to_unit
+    return sig_to_tag, sig_to_unit, sig_to_scale
+
+
+def _match_subsidiary_key(company: str, subs: dict[str, Any]) -> str | None:
+    """将 hongshi-cement 规范公司名（如“兴业红狮”“江西鹰鹏”）无歧义映射至 iiot-platform 配置简称（如“兴业”“鹰鹏”）。"""
+    if company in subs:
+        return company
+    cleaned = company.strip()
+    for suffix in ("水泥有限公司", "环保科技有限公司", "有限公司", "红狮", "水泥"):
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            cand = cleaned[: -len(suffix)]
+            if cand in subs:
+                return cand
+    # 仅在最长子串唯一命中时自动回退（避免“漳平”与“漳平一线/二线/三期”歧义）
+    hits = [k for k in subs.keys() if k and k in cleaned]
+    if hits:
+        max_len = max(len(k) for k in hits)
+        top = [k for k in hits if len(k) == max_len]
+        if len(top) == 1:
+            return top[0]
+    return None
 
 
 def resolve_influx_config(
@@ -131,9 +168,12 @@ def resolve_influx_config(
 
     subs = merged.get("subsidiaries") or {}
     default_cfg = merged.get("default") or {}
-    sub = subs.get(company) or {}
+    matched_key = _match_subsidiary_key(company, subs)
+    sub = subs.get(matched_key, {}) if matched_key else {}
     if not sub and not cfg["host"]:
-        raise ValueError(f"未在 iiot-platform 配置中找到子公司 {company!r}，请显式传入 --host/--port/--password")
+        raise ValueError(f"未在 iiot-platform 配置中找到子公司 {company!r}（已尝试简称映射），请显式传入 --host/--port/--password")
+    if matched_key and matched_key != company:
+        log(f"子公司名映射: {company!r} -> iiot-platform 配置键 {matched_key!r}")
 
     cfg["host"] = cfg["host"] or sub.get("host") or default_cfg.get("host")
     cfg["port"] = int(sub.get("port") or default_cfg.get("port") or cfg["port"])
@@ -260,6 +300,7 @@ def curate_wide_5s_dataset(
     chunks_dir: Path,
     out_csv: Path,
     signal_units: dict[str, str] | None = None,
+    signal_scales: dict[str, float] | None = None,
     mv_limit_scale: float = 1.0,
     short_ffill_limit: int = 6,
 ) -> dict[str, Any]:
@@ -304,10 +345,17 @@ def curate_wide_5s_dataset(
             if lc in wide.columns:
                 wide[lc] = wide[lc] * float(mv_limit_scale)
 
-    # 3. 压力单位统一（kPa -> Pa）
+    # 3. 按点表显式倍率（如 hongshi-cement scaleFactor）及压力单位统一（kPa -> Pa）
+    scales = signal_scales or {}
+    for scol, factor in scales.items():
+        if scol in wide.columns and float(factor) != 1.0:
+            wide[scol] = wide[scol] * float(factor)
+            log(f"已按点表换算倍率将 {scol} 乘以 {factor:g}")
+
     units = signal_units or {}
     for pcol in ("decompose_press", "ladder_pressure", "ladder_press"):
-        if pcol in wide.columns and str(units.get(pcol, "")).strip().lower() == "kpa":
+        # 若该列已配置显式倍率，不再重复乘以 1000
+        if pcol in wide.columns and float(scales.get(pcol, 1.0)) == 1.0 and str(units.get(pcol, "")).strip().lower() == "kpa":
             wide[pcol] = wide[pcol] * 1000.0
             log(f"已将压力列 {pcol} 从 kPa 乘以 1000 统一转换为 Pa")
 
@@ -439,7 +487,7 @@ def main() -> None:
 
     if not args.tags_csv:
         raise ValueError("执行拉数或整理模式必须传入 --tags-csv")
-    sig_to_tag, sig_to_unit = load_tags_csv(Path(args.tags_csv))
+    sig_to_tag, sig_to_unit, sig_to_scale = load_tags_csv(Path(args.tags_csv))
     chunks_dir = Path(args.chunks_dir) if args.chunks_dir else (Path(args.work_dir) / "chunks")
 
     if not args.curate_only:
@@ -463,6 +511,7 @@ def main() -> None:
         chunks_dir=chunks_dir,
         out_csv=out_csv,
         signal_units=sig_to_unit,
+        signal_scales=sig_to_scale,
         mv_limit_scale=float(args.mv_limit_scale),
     )
     audit_dataset_6gates(out_csv, min_windows=args.min_windows)
