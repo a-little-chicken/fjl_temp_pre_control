@@ -222,11 +222,22 @@ class V9ControlEngine:
         self.ladder_fields: tuple[str, ...] = tuple(cfg_ladders) if cfg_ladders else LADDER_FIELDS
         extra_gas_fields: tuple[str, ...] = ()
         self._co_field: str = "decomp_co"
+        self.v10_use_o2: bool = bool(getattr(self.v10_cfg, "use_o2_sensor", True)) if self.v10_cfg is not None else False
+        self._v10_o2_field: str | None = None
         if self.model_arch == "v10_compact":
-            extra_gas_fields = ("c1_o2",)
+            if self.v10_use_o2:
+                self._v10_o2_field = "c1_o2" if "c1_o2" in tags_cfg else ("decomp_o2" if "decomp_o2" in tags_cfg else "c1_o2")
+                extra_gas_fields = (self._v10_o2_field,)
+            else:
+                extra_gas_fields = ()
         elif self.fcfg is not None and self.fcfg.use_gas_features:
             self._co_field = "decomp_co" if "decomp_co" in tags_cfg else ("c1_co" if "c1_co" in tags_cfg else "decomp_co")
             extra_gas_fields = ("c1_o2", "decomp_o2", self._co_field)
+        self.o2_mode: str = (
+            ("on" if self.v10_use_o2 else "off")
+            if self.model_arch == "v10_compact"
+            else ("on" if (self.fcfg is not None and self.fcfg.use_gas_features) else "off")
+        )
         active_fields = tuple(dict.fromkeys([
             *(f for f in CORE_FIELDS if not f.startswith("ladder_t")),
             *self.ladder_fields,
@@ -404,13 +415,21 @@ class V9ControlEngine:
 
         if self.model_arch == "v10_compact":
             assert self.v10_cfg is not None
-            c1_raw = arrs["c1_o2"].astype(np.float64) if "c1_o2" in arrs else np.full(len(t_hist), 3.0, dtype=np.float64)
-            c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
-            c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
-            c1_max_norm = 15.0 if c1_med > 6.0 else 9.0
-            c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
-            c1_o2_now = float(c1_clean[-1])
-            c1_o2_masked = bool(c1_mask[-1] > 0.5)
+            if self.v10_use_o2:
+                o2_key = self._v10_o2_field or "c1_o2"
+                c1_raw = arrs[o2_key].astype(np.float64) if o2_key in arrs else np.full(len(t_hist), 3.0, dtype=np.float64)
+                c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
+                c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
+                c1_max_norm = 15.0 if c1_med > 6.0 else 9.0
+                c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
+                c1_o2_now = float(c1_clean[-1])
+                c1_o2_masked = bool(c1_mask[-1] > 0.5)
+            else:
+                # 无 O2 传感器模式：不读取也不伪造实时 O2 读数，特征层严格归零
+                c1_clean = np.full(len(t_hist), 2.5, dtype=np.float32)
+                c1_mask = np.ones(len(t_hist), dtype=np.float32)
+                c1_o2_now = None
+                c1_o2_masked = False
 
             af_hist = np.clip(np.nan_to_num(arrs["alt_fuel"].astype(np.float32), nan=0.0), 0.0, 40.0)
             exog_11 = np.column_stack([
@@ -633,6 +652,7 @@ class V9ControlEngine:
             },
             "diagnostics": {
                 "model_arch": self.model_arch,
+                "o2_mode": self.o2_mode,
                 "current_temp_c": round(cur_temp, 2),
                 "sp_c": round(cur_sp, 2),
                 "feed_actual_tph": round(cur_coal_v9, 4),
@@ -760,6 +780,7 @@ class V9ControlEngine:
                 "site_label": self.site_label,
                 "model_version": self.model_version,
                 "model_arch": self.model_arch,
+                "o2_mode": self.o2_mode,
                 "ladder_total": len(self.ladder_fields),
                 "control_step_s": self.control_step_s,
                 "device": str(self.device),
@@ -823,6 +844,7 @@ def create_app(
                 "site_label": engine.site_label,
                 "model_version": engine.model_version,
                 "model_arch": engine.model_arch,
+                "o2_mode": engine.o2_mode,
                 "ladder_total": len(engine.ladder_fields),
                 "control_step_s": engine.control_step_s,
                 "device": str(engine.device),

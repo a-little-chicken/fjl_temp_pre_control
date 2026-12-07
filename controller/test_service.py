@@ -316,6 +316,7 @@ def test_service_v10_compact_end_to_end_and_apc_script_contract(tmp_path):
         h = client.get("/health").json()
         assert h["status"] == "ok" and h["ready"] is True
         assert h["model_arch"] == "v10_compact"
+        assert h["o2_mode"] == "on"
         assert h["company"] == "兴业" and h["site_label"] == "兴业"
         assert "V10.1" in h["model_version"]
 
@@ -339,3 +340,57 @@ def test_service_v10_compact_end_to_end_and_apc_script_contract(tmp_path):
         snap = client.get("/v1/dashboard/snapshot").json()
         assert snap["health"]["model_arch"] == "v10_compact"
         assert snap["decision"]["ok"] is True
+
+
+def test_service_v10_compact_no_o2_sensor_mode(tmp_path):
+    """验证无 O2 传感器子公司部署 V10.1 (use_o2_sensor=False)：
+    1. 配置 tags 中无需配置 c1_o2 / decomp_o2，后台采集不轮询 O2、零缺失告警；
+    2. /health 与 /v1/control 明确回报 o2_mode='off' 且 c1_o2_pct=None（绝不伪造 3.00%）。
+    """
+    from dataclasses import asdict
+    from pathlib import Path
+    import torch
+    import yaml
+    from model_1116.v10_compact_forecaster import CompactTCNScenarioForecaster, CompactV10Config
+
+    cfg_no_o2 = CompactV10Config(
+        use_o2_sensor=False,
+        enable_kinetics_adapt=True,
+        kinetics_alpha_temp=0.20,
+        kinetics_alpha_o2=0.0,
+        enable_o2_burst_prior=False,
+        use_aux_o2_head=False,
+    )
+    model_no_o2 = CompactTCNScenarioForecaster(cfg_no_o2).eval()
+    ckpt_file = tmp_path / "v10_no_o2_best.pt"
+    torch.save({"state_dict": model_no_o2.state_dict(), "epoch": 1, "config": asdict(cfg_no_o2)}, ckpt_file)
+
+    base_cfg = yaml.safe_load((Path(__file__).resolve().parent / "service_config.yaml").read_text(encoding="utf-8"))
+    base_cfg["service"]["model_arch"] = "v10_compact"
+    base_cfg["service"]["model_checkpoint"] = str(ckpt_file)
+    base_cfg["tags"].pop("c1_o2", None)
+    base_cfg["tags"].pop("decomp_o2", None)
+    cfg_file = tmp_path / "service_v10_no_o2.yaml"
+    cfg_file.write_text(yaml.safe_dump(base_cfg, allow_unicode=True), encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_file,
+        provider=MockIIoTProvider(history_len=720, base_temp=910.0, trend_c=8.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        assert "c1_o2" not in app.state.engine.buffer.active_fields
+        assert "decomp_o2" not in app.state.engine.buffer.active_fields
+        h = client.get("/health").json()
+        assert h["status"] == "ok" and h["ready"] is True
+        assert h["model_arch"] == "v10_compact"
+        assert h["o2_mode"] == "off"
+        assert h["missing_critical_tags"] == []
+
+        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 4.0, "mv_high": 22.0, "dmv_max": 0.30}).json()
+        assert resp["ok"] is True and resp["ready"] is True
+        diag = resp["diagnostics"]
+        assert diag["o2_mode"] == "off"
+        assert diag["c1_o2_pct"] is None
+        assert diag["c1_o2_masked"] is False

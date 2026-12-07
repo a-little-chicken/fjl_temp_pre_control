@@ -44,8 +44,10 @@ import yaml
 REQUIRED_COLS: tuple[str, ...] = (
     "time", "decompose_temp", "feed_actual", "feed_set", "kiln_feed", "alt_fuel",
     "c5b_valve", "sat_temp", "kiln_current", "decompose_press",
-    "decompose_temp_sp", "wmc_auto_switch", "ladder_pressure", "c1_o2",
+    "decompose_temp_sp", "wmc_auto_switch", "ladder_pressure",
 )
+# O2 传感器为可选列（支持无 C1/分解炉出口 O2 传感器的子公司）
+OPTIONAL_O2_COLS: tuple[str, ...] = ("c1_o2", "decomp_o2")
 
 # 物理荒谬溢出野值硬门槛（仅剔除明显坏值/传感器溢出，不干扰正常极端工况）
 ABSURD_BOUNDS: dict[str, tuple[float, float]] = {
@@ -162,11 +164,27 @@ def resolve_influx_config(
                 d = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
                 for k, v in d.items():
                     if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                        merged[k].update(v)
+                        # 二级深合并：local 覆盖文件只写 password 时，不能整体替换掉子公司的 host
+                        for k2, v2 in v.items():
+                            if isinstance(v2, dict) and isinstance(merged[k].get(k2), dict):
+                                merged[k][k2].update(v2)
+                            else:
+                                merged[k][k2] = v2
                     else:
                         merged[k] = v
 
     subs = merged.get("subsidiaries") or {}
+    if not subs:
+        # 兜底：配置键结构不同（如 iiot-platform 新版）时，改用其运行时 get_company_db_config
+        try:
+            sys.path.insert(0, str(Path.home() / ".claude/skills/iiot-platform"))
+            from iiot_platform_runtime.shared import get_company_db_config  # type: ignore
+            rc = get_company_db_config(company)
+            cfg.update({"host": cfg["host"] or rc["host"], "port": int(rc["port"]), "user": rc["user"],
+                        "password": cfg["password"] or rc["password"], "db": rc["database"]})
+            return cfg
+        except Exception as exc:  # noqa: BLE001
+            log(f"iiot-platform 运行时配置兜底失败: {exc}")
     default_cfg = merged.get("default") or {}
     matched_key = _match_subsidiary_key(company, subs)
     sub = subs.get(matched_key, {}) if matched_key else {}
@@ -206,6 +224,7 @@ def pull_chunks_from_influx(
     table: str = "device_data_numeric",
     push_remote: str | None = None,
     keep_local: bool = True,
+    tag_batch: int = 6,
 ) -> list[Path]:
     """按 seg_days 天分块 + overlap_hours 段首重叠拉取 5s 历史长表块（支持断点续传与边拉边推）。"""
     from influxdb import InfluxDBClient
@@ -250,30 +269,42 @@ def pull_chunks_from_influx(
             out_files.append(out_path)
         else:
             q_start = cur - overlap
-            ors = " OR ".join(f'"measurePoint"=\'{t}\'' for t in all_tags)
-            q = (
-                f'SELECT mean("tagValue") FROM "{use_table}" WHERE ({ors}) '
-                f"AND time >= '{q_start:%Y-%m-%d %H:%M:%S}' AND time < '{nxt:%Y-%m-%d %H:%M:%S}' "
-                f'GROUP BY "measurePoint", TIME(5s) fill(previous) TZ(\'Asia/Shanghai\')'
-            )
-            t0 = time.time()
-            res = client.query(q)
             rows: list[tuple[str, str, str, Any]] = []
-            for (_meas, tags_dict), pts in res.items():
-                mp = (tags_dict or {}).get("measurePoint", "")
-                sigs = tag_to_sigs.get(mp)
-                if not sigs:
-                    continue
-                for pt in pts:
-                    v = pt.get("mean")
-                    if v is None:
+            t0 = time.time()
+            # 小批量位号分批查询（部分厂 InfluxDB 对多位号 5s 长窗查询会返回空体 500），每批最多重试 3 次
+            for bi in range(0, len(all_tags), int(tag_batch)):
+                part = all_tags[bi : bi + int(tag_batch)]
+                ors = " OR ".join(f'"measurePoint"=\'{t}\'' for t in part)
+                q = (
+                    f'SELECT mean("tagValue") FROM "{use_table}" WHERE ({ors}) '
+                    f"AND time >= '{q_start:%Y-%m-%d %H:%M:%S}' AND time < '{nxt:%Y-%m-%d %H:%M:%S}' "
+                    f'GROUP BY "measurePoint", TIME(5s) fill(previous) TZ(\'Asia/Shanghai\')'
+                )
+                res = None
+                for attempt in range(3):
+                    try:
+                        res = client.query(q)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[{idx:03d}] 批{bi // int(tag_batch)} 重试{attempt + 1}: {str(exc)[:80]}")
+                        time.sleep(5 * (attempt + 1))
+                if res is None:
+                    raise RuntimeError(f"周块 {idx:03d} 位号批次 {part} 连续 3 次失败，已中止（断点续传可重跑）")
+                for (_meas, tags_dict), pts in res.items():
+                    mp = (tags_dict or {}).get("measurePoint", "")
+                    sigs = tag_to_sigs.get(mp)
+                    if not sigs:
                         continue
-                    dt = _parse_influx_ts(str(pt["time"]))
-                    if dt < cur or dt >= nxt:
-                        continue
-                    ts_s = dt.strftime("%Y-%m-%d %H:%M:%S")
-                    for sig in sigs:
-                        rows.append((ts_s, sig, mp, v))
+                    for pt in pts:
+                        v = pt.get("mean")
+                        if v is None:
+                            continue
+                        dt = _parse_influx_ts(str(pt["time"]))
+                        if dt < cur or dt >= nxt:
+                            continue
+                        ts_s = dt.strftime("%Y-%m-%d %H:%M:%S")
+                        for sig in sigs:
+                            rows.append((ts_s, sig, mp, v))
 
             tmp = out_path.with_suffix(out_path.suffix + ".tmp")
             with gzip.open(tmp, "wt", newline="", encoding="utf-8") as fh:
@@ -340,6 +371,9 @@ def curate_wide_5s_dataset(
     # 2. 双尾煤秤口径合并 & 单秤限幅折算
     if "feed_set" not in wide.columns and "feed_set_1" in wide.columns and "feed_set_2" in wide.columns:
         wide["feed_set"] = wide["feed_set_1"].fillna(0.0) + wide["feed_set_2"].fillna(0.0)
+    # 公式: feed_actual[t/h] = feed_actual_1 + feed_actual_2（双秤反馈求和，与 feed_set 口径一致）
+    if "feed_actual" not in wide.columns and "feed_actual_1" in wide.columns and "feed_actual_2" in wide.columns:
+        wide["feed_actual"] = wide["feed_actual_1"].fillna(0.0) + wide["feed_actual_2"].fillna(0.0)
     if float(mv_limit_scale) != 1.0:
         for lc in ("wmc_low_limit", "wmc_high_limit"):
             if lc in wide.columns:
@@ -421,11 +455,16 @@ def audit_dataset_6gates(csv_path: Path, min_windows: int = 10000, min_coal_corr
     coal_corr = float(df.loc[valid, ["feed_actual", "feed_set"]].corr().iloc[0, 1]) if valid.sum() > 10 else 0.0
 
     quantiles = {}
-    for c in ("decompose_temp", "feed_actual", "alt_fuel", "sat_temp", "decompose_press", "c1_o2"):
+    for c in ("decompose_temp", "feed_actual", "alt_fuel", "sat_temp", "decompose_press", "c1_o2", "decomp_o2"):
         if c in df.columns and valid.any():
             s = df.loc[valid, c].dropna()
             q = np.percentile(s, [5, 50, 95]).tolist() if len(s) > 0 else [float("nan")] * 3
             quantiles[c] = {"p5": round(q[0], 2), "p50": round(q[1], 2), "p95": round(q[2], 2), "nan_pct": round(float(df.loc[valid, c].isna().mean() * 100), 2)}
+
+    # 自动判定该厂 O2 传感器可用状态（供 Stage 2/3 选择 --o2-mode on / off）
+    o2_col = "c1_o2" if "c1_o2" in df.columns else ("decomp_o2" if "decomp_o2" in df.columns else None)
+    o2_finite_pct = round(float(np.isfinite(df.loc[valid, o2_col]).mean() * 100), 2) if (o2_col and valid.any()) else 0.0
+    o2_rec_mode = "on" if o2_finite_pct >= 50.0 else "off"
 
     summary = {
         "path": str(csv_path),
@@ -440,11 +479,15 @@ def audit_dataset_6gates(csv_path: Path, min_windows: int = 10000, min_coal_corr
         "auto_pct": round(auto_frac * 100, 2),
         "coal_act_set_corr": round(coal_corr, 4),
         "ladder_cols": ladders,
+        "o2_col": o2_col or "none",
+        "o2_kiln_on_finite_pct": o2_finite_pct,
+        "recommended_o2_mode": o2_rec_mode,
         "quantiles": quantiles,
     }
     log(f"数据集质检摘要: rows={summary['rows']:,} | {summary['time_start']} ~ {summary['time_end']}")
     log(f"  时间轴: mono={mono} dup={dup_n} non_5s_gaps={bad_gap}")
     log(f"  开窑={summary['kiln_on_pct']}% | 完整75m窗口={n_win:,} | 自动={summary['auto_pct']}% | corr(act,set)={coal_corr:.4f}")
+    log(f"  O2 传感器: col={summary['o2_col']} | 开窑有效率={o2_finite_pct:.1f}% => 推荐 --o2-mode {o2_rec_mode}")
     for k, v in quantiles.items():
         log(f"  {k:16s}: P5={v['p5']:8.2f} P50={v['p50']:8.2f} P95={v['p95']:8.2f} nan={v['nan_pct']:.1f}%")
 

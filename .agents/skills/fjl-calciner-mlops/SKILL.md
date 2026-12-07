@@ -13,9 +13,9 @@ description: >-
   bash .agents/skills/fjl-calciner-mlops/scripts/install_skill.sh --all
   ```
 - **默认生产技术栈（V10.1 极简方案，不再回退至 686K Transformer）**：
-  - 预测模型：`model_1116/v10_compact_forecaster.py`（`73K` 参数，`~509 KB` 权重，二阶 Erlang 双燃料状态自适应物理核 + 10 维光滑基 `K=5` 多情景 + 单标量非负 `C1_O2` 爆燃前馈）
+  - 预测模型：`model_1116/v10_compact_forecaster.py`（`73K` 参数，`~509 KB` 权重，二阶 Erlang 双燃料状态自适应物理核 + 10 维光滑基 `K=5` 多情景；**原生支持「有 O2 传感器 / 无 O2 传感器」双模式** `--o2-mode auto|on|off`，有表厂自动启用 C1/分解炉出口 O2 燃烧动力学与单标量爆燃前馈，无表厂自动切为纯温度 Arrhenius 动力学且零 O2 参数泄露）
   - 控制器：`controller/mpc_controller.py`（5s 多速率 Move Blocking + 双侧 Huber 走廊 + 动态矩阵自适应阻尼 `adapt_move_damping: true`）
-  - 在线服务：`controller/service.py`（`model_arch: "v10_compact"` 自动从 `best.pt["config"]` 还原物理核与 MPC 参考锚点）
+  - 在线服务：`controller/service.py`（`model_arch: "v10_compact"` 自动从 `best.pt["config"]` 还原物理核、`use_o2_sensor` 采集模式与 MPC 参考锚点）
 
 ---
 
@@ -104,6 +104,7 @@ ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONU
   --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_eval \
   --device cuda:0 \
   --split-mode auto_ratio --split-ratios 0.70,0.10,0.10,0.10 --buffer-gap-minutes 60 \
+  --o2-mode auto \
   --coal-gain <K_u> --coal-tau <tau_u0> --coal-dead <theta_u0> \
   --af-gain-scale 0.55 --af-tau <tau_af0> --af-dead <theta_af0> \
   --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
@@ -127,15 +128,16 @@ PYTHONPATH=.:model_1116 python3 controller/eval_v10_acceptance.py \
 3. **近期真实突发工况回放 + 纯 CPU P50/P95 延迟**；
 4. **6h 强波动三对象闭环 MPC 压测表**（`Nominal / FastHarsh / SlowLow`）+ 四联验收图 `v10_acceptance_report.png`。
 
-**高频 Tuning 速查**：`C1_O2` 坏表/掩码率 `>40%` → `--alpha-o2 0.0 --aux-o2-weight 0.0`；`free_w_rmse` 偏高/过粘旧控 → 下调 `--cl-reg-weight`；替代燃料皮带称噪大/预警弱 → 调 `--af-gain-scale (0.35~0.75)`；短周期厂样本偏少 → `--window-stride 8`；闭环走廊偏置 → 保持模型无偏，改调 MPC `w_low / w_high / w_move`。
+**高频 Tuning 速查**：无 C1/分解炉 O2 传感器或坏表掩码率 `>=40%` → 传 `--o2-mode off`（或默认 `--o2-mode auto` 自动切为无 O2 纯温度动力学模式，自动关闭 `alpha_o2`、爆燃前馈与辅助 O2 头）；`free_w_rmse` 偏高/过粘旧控 → 下调 `--cl-reg-weight`；替代燃料皮带称噪大/预警弱 → 调 `--af-gain-scale (0.35~0.75)`；短周期厂样本偏少 → `--window-stride 8`；闭环走廊偏置 → 保持模型无偏，改调 MPC `w_low / w_high / w_move`。
 
 ### 4.4 全量锁模版训练（`--full-train`）
-**仅当评测版通过 Stage 4 全部硬门槛且精度报告获确认后**，带同一组已验证的物理核与超参执行全量锁模：
+**仅当评测版通过 Stage 4 全部硬门槛且精度报告获确认后**，带同一组已验证的物理核、`--o2-mode` 与超参执行全量锁模：
 ```bash
 ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONUNBUFFERED=1 python3 -u v10_compact_forecaster.py \
   --csv /opt/wwl_temp/<site_dir>/<site>_5s_all.csv.gz \
   --output /opt/wwl_temp/<site_dir>/run_<site>_v10_1_full_<YYYYMMDD> \
   --device cuda:0 \
+  --o2-mode <on|off> \
   --coal-gain <K_u> --coal-tau <tau_u0> --coal-dead <theta_u0> \
   --af-gain-scale 0.55 --af-tau <tau_af0> --af-dead <theta_af0> \
   --epochs 10 --lr 1e-3 --batch-size 256 --workers 4 \
@@ -150,7 +152,7 @@ ssh sa@192.168.173.208 "cd /opt/wwl_temp/fjl_v10_compact && PYTHONPATH=. PYTHONU
 
 详细数值标杆与公式见 [五维精度与物理验收硬门槛](./references/verification_gates_and_metrics.md)，上线前必须全部通过：
 1. **三段样本外离线精度**不劣于现役冠军、`nan_count == 0`、`scenario_prob_entropy > 1.30`；
-2. **三项虚拟物理阶跃体检**（尾煤动力学单调/零代数环/叠加误差 `<1e-4℃`、替代燃料断料降温、`C1_O2` 爆燃/燃尽符号）；
+2. **三项虚拟物理阶跃体检**（尾煤动力学单调/零代数环/叠加误差 `<1e-4℃`、替代燃料断料降温；有 O2 模式验 `C1_O2` 爆燃/燃尽符号，无 O2 模式验 O2 扰动零泄露不变性 `max_diff < 1e-5℃`）；
 3. **近期真实突发工况回放**同向合理且纯 CPU 推理 `P50 < 20 ms`；
 4. **6h 强波动三对象闭环 MPC 压测**零发散、硬限幅零违背、`FastHarsh` 下 `adapt_move_damping=True` 有效抑振；
 5. **端到端服务与 APC 脚本契约回归**：`pytest` 全绿，且 `/v1/control` JSON 经 `controller/script_file_fjl_control.py::main()` 返回 `mpc_valid == 1`。

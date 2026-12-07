@@ -61,7 +61,7 @@ python3 model_1116/identify_kinetics_sp_step.py \
 ### ② 三项物理虚拟阶跃体检表（`V10_PhysicsAudit`）
 - **尾煤燃烧动力学**：`dead_15s_zero` / `monotone_ok` / `kinetics_order_ok` / `superposition_max_err_c` / `tau_fast / norm / slow (s)` / `sr_3m` / `sr_5m`
 - **替代燃料断料**：`stop_2m` 与 `stop_5m` 在 `3m / 5m / 10m / 15m` 的降温幅值（℃）及 `pass_altfuel_drop_sign`
-- **`C1_O2` 单变量阶跃**：`plunge_1m`、`plunge_2m`、`surge_2m` 在 `+1m / +3m` 的响应（℃）、`learned_o2_burst_gain_c_per_pct` 及 `pass_short_term_sign`
+- **`C1_O2` 单变量阶跃（区分有/无 O2 模式）**：有 O2 模式报告 `plunge_1m`、`plunge_2m`、`surge_2m` 在 `+1m / +3m` 的响应（℃）、`learned_o2_burst_gain_c_per_pct` 及 `pass_short_term_sign`；无 O2 模式报告 `mode="no_o2_sensor"`、`max_o2_perturbation_diff_c` 及 `o2_invariance_ok`
 
 ### ③ 真实突发工况回放 + 纯 CPU 延迟
 - 指定具体时间锚点（如断料后 +2m / +5m）：实测温变 vs 自由演进预测 vs 闭环预测（℃）；

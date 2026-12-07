@@ -31,8 +31,9 @@
    - `kinetics_order_ok == true`（高氧高温 $\tau_{\text{fast}} < \tau_{\text{norm}} < \tau_{\text{slow}}$，且 3m/5m 放热严格单调）。
 2. **`altfuel_stop_check`（替代燃料突停）**：
    - `pass_altfuel_drop_sign == true`（18→0 t/h 停料 2m/5m 后，3m/5m/10m/15m 均给出明确负向降温预警）。
-3. **`o2_step_check`（`C1_O2` 单变量方向）**：
-   - 若启用 `c1_o2`：核验 `plunge_1m` / `plunge_2m` 在 `+1m / +3m` 为正（缺氧爆燃升温）、`surge_2m` 为负（富氧燃尽降温），Full 版要求 `pass_short_term_sign == true` 且 `learned_o2_burst_gain_c_per_pct >= 2.5`。
+3. **`o2_step_check`（有/无 O2 双模式体检）**：
+   - **有 O2 传感器模式（`use_o2_sensor=True`）**：核验 `plunge_1m` / `plunge_2m` 在 `+1m / +3m` 为正（缺氧爆燃升温）、`surge_2m` 为负（富氧燃尽降温），Full 版要求 `pass_short_term_sign == true` 且 `learned_o2_burst_gain_c_per_pct >= 2.5`；
+   - **无 O2 传感器模式（`use_o2_sensor=False`）**：自动转为零泄露不变性核验，要求 `mode == "no_o2_sensor"`、`o2_invariance_ok == true`（注入任意假 O2 阶跃对预测轨迹最大影响 `< 1e-5℃`）且 `pass_short_term_sign == true`，同时 `coal_kinetics_check` 仍通过纯温度 Arrhenius 动力学检验（`940℃` 快于 `900℃` 快于 `860℃`）。
 
 ---
 

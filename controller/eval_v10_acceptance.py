@@ -68,7 +68,8 @@ def build_exog_11_from_df15(df15: pd.DataFrame) -> np.ndarray:
     lad_cols = sorted(c for c in df15.columns if c.startswith("ladder_t") and c[8:].isdigit())
     lad_med, lad_hot, _ = aggregate_healthy_ladder_temps(df15[lad_cols].to_numpy(dtype=np.float64))
 
-    c1_raw = df15["c1_o2"].to_numpy(dtype=np.float64) if "c1_o2" in df15.columns else np.full(n, np.nan)
+    o2_col = "c1_o2" if "c1_o2" in df15.columns else ("decomp_o2" if "decomp_o2" in df15.columns else None)
+    c1_raw = df15[o2_col].to_numpy(dtype=np.float64) if o2_col is not None else np.full(n, np.nan)
     c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
     c1_max_norm = 15.0 if (len(c1_fin) > 0 and float(np.median(c1_fin)) > 6.0) else 9.0
     c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
@@ -477,10 +478,18 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     plot_4panel_report(cand_off, base_off, replay, cl_res, trajs, out_dir / "v10_acceptance_report.png")
     replay_clean = {k: v for k, v in replay.items() if k != "_plot"}
-    summary = {"checkpoint": str(ckpt_path), "offline": cand_off, "baseline": base_off, "event_replay": replay_clean, "closed_loop": cl_res}
+    summary = {
+        "checkpoint": str(ckpt_path),
+        "o2_mode": "on" if bool(getattr(cfg, "use_o2_sensor", True)) else "off",
+        "offline": cand_off,
+        "baseline": base_off,
+        "event_replay": replay_clean,
+        "closed_loop": cl_res,
+    }
     (out_dir / "v10_acceptance_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("\n=== 标准验收摘要（可直接贴入汇报） ===", flush=True)
+    print(f"模型模式 : V10.1 | O2 传感器={'启用 (on)' if bool(getattr(cfg, 'use_o2_sensor', True)) else '无传感器 (off)'}", flush=True)
     if cand_off:
         print(f"离线加权 ({cand_off['total_windows']} 窗): CL={cand_off['weighted_cl']}℃ | Auto={cand_off['weighted_auto']}℃ | "
               f"15m={cand_off['weighted_15m']}℃ | Free={cand_off['weighted_free']}℃ | MAP={cand_off['weighted_map']}℃", flush=True)

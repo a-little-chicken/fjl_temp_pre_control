@@ -8,7 +8,7 @@
 
 `model_1116/v10_compact_forecaster.py`（`load_v10_data()`）直接按以下列名读取，整理宽表时必须严格对齐：
 
-### 1.1 必选 14 列
+### 1.1 必选 13 列 + 可选 O2 传感器列
 | 列名 | 含义 | 强制单位 | 整理口径与校验要求 |
 |---|---|---|---|
 | `time` | 时间戳 | `YYYY-MM-DD HH:MM:SS` | 北京时间（`Asia/Shanghai`），**严格全表等距 5s**、零重复、零倒序 |
@@ -24,7 +24,7 @@
 | `decompose_temp_sp` | 分解炉温度设定值 | ℃ | 与现场 APC 实际设定一致，合理范围 `[750, 1050]` |
 | `wmc_auto_switch` | 尾煤自动投运开关 | 0/1 | 允许含 `0~1` 过渡值，训练侧以 `> 0.5` 判自动 |
 | `ladder_pressure` | 阶梯炉顶部负压 | Pa | 允许别名 `ladder_press`；若原表为 `kPa` 须 ×1000 转 `Pa` |
-| `c1_o2` | C1 出口氧量 | % | 保留原始值（含反吹）；若该厂彻底无表/全坏，保留列填 `NaN` 并在训练时置 `--alpha-o2 0.0 --aux-o2-weight 0.0` |
+| `c1_o2`（或 `decomp_o2`，**可选**） | C1 / 分解炉出口氧量 | % | **支持有/无 O2 双模式**：有表时保留原始值（含反吹）并自动启用有 O2 模式；若该厂 C1 与分解炉出口均无传感器，可省略该列或填 `NaN`，训练与质检自动识别并切换为无 O2 模式（`--o2-mode off` / `auto`） |
 
 ### 1.2 阶梯炉温度列与强烈推荐列
 - **阶梯炉温度列（至少 3 支健康偶）**：统一命名为 `ladder_t<数字>`（如 `ladder_t1, ladder_t5..t10` 或 `ladder_t06..t10`），训练侧自动识别全部 `ladder_t*` 列并执行抗断偶中位聚合。
@@ -89,8 +89,8 @@ path = sys.argv[1]
 req = [
     "time", "decompose_temp", "feed_actual", "feed_set", "kiln_feed", "alt_fuel",
     "c5b_valve", "sat_temp", "kiln_current", "decompose_press",
-    "decompose_temp_sp", "wmc_auto_switch", "ladder_pressure", "c1_o2",
-]
+    "decompose_temp_sp", "wmc_auto_switch", "ladder_pressure",
+]  # c1_o2 / decomp_o2 为可选列，无表厂自动识别为 --o2-mode off
 df = pd.read_csv(path, low_memory=False)
 miss = [c for c in req if c not in df.columns]
 ladders = sorted(c for c in df.columns if c.startswith("ladder_t") and c[8:].isdigit())

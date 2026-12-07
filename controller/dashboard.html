@@ -1260,7 +1260,9 @@
       const ladTot = h.ladder_total ?? 7;
       $("kpiImc").textContent = `α=${fmt(diag.alpha_eff, 3)} | 偏=${fmt(diag.imc_offset_c, 1)}℃`;
       if (h.model_arch === "v10_compact" && diag.tau_t_s != null) {
-        const o2Str = diag.c1_o2_pct != null ? `${fmt(diag.c1_o2_pct, 2)}%${diag.c1_o2_masked ? "(掩)" : ""}` : "--";
+        const o2Str = (diag.o2_mode === "off" || h.o2_mode === "off")
+          ? "无传感器"
+          : (diag.c1_o2_pct != null ? `${fmt(diag.c1_o2_pct, 2)}%${diag.c1_o2_masked ? "(掩)" : ""}` : "--");
         $("kpiImcSub").textContent = `τ=${fmt(diag.tau_t_s, 0)}s | R×${fmt(diag.move_gain_scale ?? 1, 2)} | O2=${o2Str} | 热偶 ${diag.healthy_ladder_count}/${ladTot}`;
       } else {
         $("kpiImcSub").textContent = `5m创新RMS: ${fmt(diag.innov_rms_c, 1)}℃ | 健康热偶: ${diag.healthy_ladder_count}/${ladTot} 支`;

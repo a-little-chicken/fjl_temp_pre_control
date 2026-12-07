@@ -138,9 +138,11 @@ ssh "$TARGET" "
 ### 线上验收 6 条绿灯标准
 1. `supervisorctl status` 为 `RUNNING` 且无反复重启；
 2. `supervisor.stderr.log` 打印 `InfluxDB 60min 冷启动回填完成: 720 / 240 步` 与 `Application startup complete`；
-3. `/health` 返回：`status: "ok"`、`ready: true`、`company` 与 `site_label` 正确、`model_arch: "v10_compact"`、`poll_err_count: 0`、`missing_critical_tags: []`；
-4. `control_trace.jsonl` 最新数拍显示：`stale: false`、`miss: []`、`tau_s` 在 `[151, 265]` 内随温度/氧量合理波动、`r_scale` 在 `[0.45, 1.60]` 内、`ms < 50`；
-5. 若接入 `c1_o2`，确认 `c1_o2` 非空且在正常区间（若现场正巧反吹，确认自动屏蔽且不产生异常煤量跳变）；
+3. `/health` 返回：`status: "ok"`、`ready: true`、`company` 与 `site_label` 正确、`model_arch: "v10_compact"`、`o2_mode` 与该厂一致（`"on"` 或 `"off"`）、`poll_err_count: 0`、`missing_critical_tags: []`；
+4. `control_trace.jsonl` 最新数拍显示：`stale: false`、`miss: []`、`tau_s` 在 `[151, 265]` 内随工况合理波动、`r_scale` 在 `[0.45, 1.60]` 内、`ms < 50`；
+5. **O2 传感器双模式核验**：
+   - **有 O2 厂（`o2_mode == "on"`）**：确认 `tags:` 已配 `c1_o2`（或 `decomp_o2`）且实时值正常，反吹时自动屏蔽不产生煤量跳变；
+   - **无 O2 厂（`o2_mode == "off"`）**：`tags:` 无需配置 O2 位号，服务自动跳过 O2 采集（零缺测告警），`c1_o2_pct` 为 `null`，看板顶部清晰展示 `O2=无传感器`；
 6. 浏览器打开 `http://<RTO_IP>:8091/dashboard`（看板自动检测 `ui_version` 热刷新），核对顶部子公司徽章（如 `🏭 兴业`）与浏览器标签页 `[兴业] 分解炉尾煤预测控制看板 (V10.1 TCN动力学)`。
 7. **上线后工艺效果复盘（可选，已配 `hongshi-cement` MCP 时）**：稳定运行 7~14 天后，可结合 `hongshi-cement` 的 `mes.v2_metric_query`（熟料 `f-CaO` / 烧成台时）与 `industry_metrics.metric_query`（整点指标）对比上线前后炉温标准差、尾煤动作平稳度与熟料质量收益。
 

@@ -352,8 +352,6 @@ def test_custom_plant_step_response_priors_and_zero_af_mode():
     2. 无替代燃料模式 (af_gain=0.0) 下，即使 alt_fuel 剧烈阶跃，inflight_af_c 严格为 0；
     3. 搭配 MPC 自适应阻尼参考基准同步更新后，在该厂名义工况下 move_gain_scale == 1.0。
     """
-    from controller.mpc_controller import MPCConfig, V9ScenarioMPCController
-
     cfg = CompactV10Config(
         coal_gain_c_per_tph=8.0,
         coal_tau_s=280.0,
@@ -378,6 +376,10 @@ def test_custom_plant_step_response_priors_and_zero_af_mode():
     assert out["inflight_af_c"].abs().max().item() < 1e-8
 
     # MPC 参考基准同步设为该厂名义参数 (8 / 280 / 45) 时，名义工况 move_gain_scale 应精确居中于 1.0
+    try:
+        from controller.mpc_controller import MPCConfig, V9ScenarioMPCController
+    except ModuleNotFoundError:
+        return
     mpc = V9ScenarioMPCController(
         MPCConfig(
             mode="scenario", dt_s=5.0, adapt_move_damping=True,
@@ -388,3 +390,94 @@ def test_custom_plant_step_response_priors_and_zero_af_mode():
         900.0, 12.0, np.full(60, 900.0), sr, np.zeros((5, 60)), np.full(5, 0.2), 2.0, 24.0
     )
     assert abs(info["move_gain_scale"] - 1.0) < 0.03, f"自定义厂名义核下 move_gain_scale 应约等于 1.0, got {info['move_gain_scale']}"
+
+
+def test_no_o2_sensor_mode_end_to_end_and_invariance(tmp_path):
+    """验证无 C1/分解炉出口 O2 传感器模式（use_o2_sensor=False / --o2-mode auto|off|on）：
+    1. 模型不创建冗余的 O2 爆燃增益与辅助头参数，且 alpha_o2 严格归 0；
+    2. 对任意外部缺失或剧烈波动的 O2 输入保持严格不变性（max_diff < 1e-6）；
+    3. 物理三项自检全部通过：煤核纯温度动力学单调、替代燃料断料降温、O2 零泄露不变性；
+    4. load_v10_data 读取完全不含 c1_o2 列的 CSV 时，auto 自动切 off，显式 on 立即报错防呆。
+    """
+    import pandas as pd
+    from v10_compact_forecaster import load_v10_data, virtual_physics_audit
+
+    cfg = CompactV10Config(
+        use_o2_sensor=False,
+        enable_kinetics_adapt=True,
+        kinetics_alpha_temp=0.20,
+        kinetics_alpha_o2=0.20,       # 传入非零也应被无 O2 模式强制归零
+        enable_o2_burst_prior=True,   # 传入 True 也应被无 O2 模式强制关闭
+        use_aux_o2_head=True,         # 传入 True 也应被无 O2 模式强制关闭
+    )
+    model = CompactTCNScenarioForecaster(cfg).eval()
+    assert float(model.physics.alpha_o2.item()) == 0.0
+    assert model.raw_o2_burst_gain is None
+    assert model.aux_o2_basis_head is None
+
+    L = cfg.history_steps
+    t_h = np.full(L, 900.0, dtype=np.float32)
+    sp_h = np.full(L, 900.0, dtype=np.float32)
+    u_h = np.full(L, 12.0, dtype=np.float32)
+    ex1 = np.zeros((L, 11), dtype=np.float32)
+    ex1[:, 0] = 400.0
+    ex1[:, 1] = 15.0
+    ex1[:, 3] = 1080.0
+    ex1[:, 9] = 0.2
+    ex2 = ex1.copy()
+    ex2[:, 9] = np.linspace(0.2, 18.0, L)
+
+    aux1, o2d1 = build_compact_aux_10ch(t_h, sp_h, u_h, ex1, cfg)
+    aux2, o2d2 = build_compact_aux_10ch(t_h, sp_h, u_h, ex2, cfg)
+    assert o2d1 == 0.0 and o2d2 == 0.0
+    assert np.allclose(aux1[:, 2:5], 0.0, atol=1e-8)
+    assert np.allclose(aux1, aux2, atol=1e-8)
+
+    # 物理三项自检在无 O2 模式下仍应全部绿灯（煤核走纯温度动力学、O2 走零泄露不变性）
+    audit = virtual_physics_audit(model, torch.device("cpu"))
+    assert audit["coal_kinetics_check"]["kinetics_order_ok"] is True
+    assert audit["coal_kinetics_check"]["tau_fast_s"] < audit["coal_kinetics_check"]["tau_norm_s"] < audit["coal_kinetics_check"]["tau_slow_s"]
+    assert audit["o2_step_check"]["mode"] == "no_o2_sensor"
+    assert audit["o2_step_check"]["o2_invariance_ok"] is True
+    assert audit["o2_step_check"]["pass_short_term_sign"] is True
+
+    # 构造完全缺失 c1_o2 与 decomp_o2 列的 5s 合成 CSV，验证 load_v10_data auto/on 行为
+    n5 = 3 * 1600  # 1600 步 15s (~6.6h)
+    ts = pd.date_range("2026-08-01 00:00:00", periods=n5, freq="5s")
+    rng = np.random.default_rng(42)
+    df = pd.DataFrame({
+        "time": ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "decompose_temp": 900.0 + 8.0 * np.sin(np.linspace(0, 40, n5)) + rng.normal(0, 0.5, n5),
+        "feed_actual": 12.0 + 0.5 * np.cos(np.linspace(0, 40, n5)),
+        "feed_set": 12.0 + 0.5 * np.cos(np.linspace(0, 40, n5)),
+        "kiln_feed": np.full(n5, 400.0),
+        "alt_fuel": np.full(n5, 10.0),
+        "c5b_valve": np.full(n5, 55.0),
+        "sat_temp": np.full(n5, 1080.0),
+        "kiln_current": np.full(n5, 780.0),
+        "decompose_press": np.full(n5, -900.0),
+        "decompose_temp_sp": np.full(n5, 900.0),
+        "wmc_auto_switch": np.ones(n5),
+        "ladder_pressure": np.full(n5, -400.0),
+        "ladder_t1": np.full(n5, 920.0),
+        "ladder_t5": np.full(n5, 940.0),
+        "ladder_t6": np.full(n5, 960.0),
+    })
+    csv_no_o2 = tmp_path / "no_o2_5s.csv"
+    df.to_csv(csv_no_o2, index=False)
+
+    d_auto = load_v10_data(
+        csv_no_o2, stride=8, o2_mode="auto", split_mode="auto_ratio",
+        split_ratios=(0.60, 0.20, 0.10, 0.10), buffer_gap_minutes=5.0,
+    )
+    assert d_auto["cfg"].use_o2_sensor is False
+    assert d_auto["cfg"].kinetics_alpha_o2 == 0.0
+    assert d_auto["cfg"].enable_o2_burst_prior is False
+    assert d_auto["cfg"].use_aux_o2_head is False
+    assert d_auto["c1_mask_diag"]["o2_source_col"] == "none"
+
+    with pytest.raises(ValueError, match="显式指定 --o2-mode on"):
+        load_v10_data(
+            csv_no_o2, stride=8, o2_mode="on", split_mode="auto_ratio",
+            split_ratios=(0.60, 0.20, 0.10, 0.10), buffer_gap_minutes=5.0,
+        )

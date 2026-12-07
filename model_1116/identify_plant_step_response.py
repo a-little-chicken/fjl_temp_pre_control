@@ -409,7 +409,7 @@ def plot_identification_summary(report: dict[str, Any], out_png: Path) -> None:
 
 def run_identification(csv_path: Path, out_dir: Path, train_end: str | None = None) -> dict[str, Any]:
     """执行完整四路双燃料阶跃响应辨识并输出 JSON + 诊断图 + 训练 CLI 参数建议。"""
-    cols = ["time", "decompose_temp", "feed_actual", "alt_fuel", "kiln_feed", "sat_temp", "decompose_temp_sp", "wmc_auto_switch", "c1_o2"]
+    cols = ["time", "decompose_temp", "feed_actual", "alt_fuel", "kiln_feed", "sat_temp", "decompose_temp_sp", "wmc_auto_switch", "c1_o2", "decomp_o2"]
     avail = set(pd.read_csv(csv_path, nrows=0).columns)
     usecols = [c for c in cols if c in avail]
     df = pd.read_csv(csv_path, usecols=usecols, low_memory=False).iloc[::3].reset_index(drop=True)
@@ -422,7 +422,8 @@ def run_identification(csv_path: Path, out_dir: Path, train_end: str | None = No
     sat = df["sat_temp"].to_numpy(np.float64)
     sp = df["decompose_temp_sp"].ffill().fillna(900.0).to_numpy(np.float64) if "decompose_temp_sp" in df else np.full_like(temp, 900.0)
     auto = np.nan_to_num(df["wmc_auto_switch"].to_numpy(np.float64), nan=0.0) if "wmc_auto_switch" in df else np.ones_like(temp)
-    c1_raw = df["c1_o2"].to_numpy(np.float64) if "c1_o2" in df else np.full_like(temp, np.nan)
+    o2_col = "c1_o2" if "c1_o2" in df else ("decomp_o2" if "decomp_o2" in df else None)
+    c1_raw = df[o2_col].to_numpy(np.float64) if o2_col is not None else np.full_like(temp, np.nan)
     c1_clean, c1_mask = causal_clean_o2_v10(c1_raw)
 
     valid_all = np.isfinite(temp) & np.isfinite(coal) & np.isfinite(sat) & (temp > 800.0) & (sat > 800.0)
@@ -464,9 +465,12 @@ def run_identification(csv_path: Path, out_dir: Path, train_end: str | None = No
     af_res = identify_altfuel_outages(temp[tr_sel], coal[tr_sel], af[tr_sel], valid[tr_sel], rec_ku, rec_tau, rec_dead, beta_af)
     sp_res = check_sp_step_kinetics(temp[tr_sel], coal[tr_sel], sp[tr_sel], auto[tr_sel], c1_clean[tr_sel], valid[tr_sel])
     o2_mask_frac = float(c1_mask[valid].mean()) if valid.any() else 1.0
-    o2_healthy = (o2_mask_frac < 0.40) and bool(np.isfinite(c1_raw[valid]).mean() > 0.50)
+    o2_finite_frac = float(np.isfinite(c1_raw[valid]).mean()) if valid.any() else 0.0
+    o2_healthy = (o2_col is not None) and (o2_mask_frac < 0.40) and (o2_finite_frac >= 0.50)
+    o2_mode = "on" if o2_healthy else "off"
 
     rec = {
+        "o2_mode": o2_mode,
         "coal_gain": rec_ku,
         "coal_tau": rec_tau,
         "coal_dead": rec_dead,
@@ -478,6 +482,7 @@ def run_identification(csv_path: Path, out_dir: Path, train_end: str | None = No
         "source": src,
     }
     cli_flags = (
+        f"--o2-mode {rec['o2_mode']} "
         f"--coal-gain {rec['coal_gain']} --coal-tau {rec['coal_tau']:.0f} --coal-dead {rec['coal_dead']:.0f} "
         f"--af-gain-scale {rec['af_gain_scale']} --af-tau {rec['af_tau']:.0f} --af-dead {rec['af_dead']:.0f} "
         f"--alpha-temp 0.20 --alpha-o2 {rec['alpha_o2']} --aux-o2-weight {rec['aux_o2_weight']}"
@@ -491,8 +496,11 @@ def run_identification(csv_path: Path, out_dir: Path, train_end: str | None = No
             "k_u_est_c_per_tph": round(k_est, 2),
             "heat_balance_beta": [round(float(x), 5) for x in hb_beta],
             "af_sub_ratio_abs_beta2": round(abs(beta_af), 4),
+            "o2_source_col": o2_col or "none",
+            "o2_finite_frac": round(o2_finite_frac, 4),
             "c1_o2_mask_frac": round(o2_mask_frac, 4),
             "c1_o2_healthy": o2_healthy,
+            "recommended_o2_mode": o2_mode,
         },
         "manual_coal_steps": man_res,
         "stripping_grid_scan": {k: v for k, v in scan_res.items() if k != "grid_all"},

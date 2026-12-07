@@ -106,12 +106,15 @@ class CompactV10Config:
     kernel_order: int = 2                # 物理核阶数：2=二阶 Erlang S 曲线（贴合真实炉膛），1=一阶 FOPDT
 
     # --- 3. 燃烧动力学状态自适应系数（高氧/高温释放快，低氧/低温释放慢）---
-    # 公式: speed = clamp(alpha_T * tanh((T0-900)/40) + alpha_O2 * tanh((O2_0 - EMA30m)/1.2), -max_log_shift, +max_log_shift)
-    #       tau_u(s0)   = tau_u0   * exp(-speed)
-    #       theta_u(s0) = clamp(theta_u0 * exp(-gamma_theta * speed), min=15.0)
+    # 公式:
+    #   有 O2 模式 (use_o2_sensor=True) : speed = clamp(alpha_T * tanh((T0-900)/40) + alpha_O2 * tanh((O2_0 - EMA30m)/1.2), -max_log_shift, +max_log_shift)
+    #   无 O2 模式 (use_o2_sensor=False): speed = clamp(alpha_T * tanh((T0-900)/40), -max_log_shift, +max_log_shift)
+    #   tau_u(s0)   = tau_u0   * exp(-speed)
+    #   theta_u(s0) = clamp(theta_u0 * exp(-gamma_theta * speed), min=15.0)
+    use_o2_sensor: bool = True           # 是否启用 C1/分解炉出口 O2 传感器通路（无表子公司自动设为 False）
     enable_kinetics_adapt: bool = True   # 是否启用高氧/高温快释放、低氧/低温慢释放的煤核状态自适应
     kinetics_alpha_temp: float = 0.20    # 温度动力学敏感系数 alpha_T >= 0
-    kinetics_alpha_o2: float = 0.20      # 氧量动力学敏感系数 alpha_O2 >= 0
+    kinetics_alpha_o2: float = 0.20      # 氧量动力学敏感系数 alpha_O2 >= 0（无 O2 模式强制归 0）
     kinetics_gamma_dead: float = 0.45    # 纯滞后随燃烧速率的联动指数 gamma_theta >= 0
     kinetics_af_tau_ratio: float = 0.35  # 替代燃料燃烧时间常数 tau_af 随炉温/氧量联动比例（输送纯滞后保持不变）
     kinetics_max_log_shift: float = 0.28 # V10.1 收紧速率对数边界（tau ∈ [151s, 265s]），兼顾预测与低温 MPC 响应力度
@@ -119,7 +122,7 @@ class CompactV10Config:
     temp_kinetics_scale_c: float = 40.0  # 温度动力学归一化尺度 (℃)
     o2_kinetics_scale_pct: float = 1.2   # 氧量动力学归一化尺度 (%)
     # --- 3b. C1_O2 短中期爆燃/燃尽单标量正向物理前馈（确保 +1~+3m 爆燃升温/燃尽降温 100% 正号）---
-    enable_o2_burst_prior: bool = True   # 是否启用 1 标量非负物理爆燃脉冲前馈
+    enable_o2_burst_prior: bool = True   # 是否启用 1 标量非负物理爆燃脉冲前馈（无 O2 模式强制关闭）
     o2_burst_gain_min: float = 2.5       # 非负物理前馈增益下限 (℃/%)，防闭环均值回归吞噬短中期爆燃正号
     o2_burst_gain_init: float = 5.0      # 物理前馈初始总增益 (℃/%)
 
@@ -349,13 +352,20 @@ def build_compact_aux_10ch(
     hb_imb = np.clip((r_lag - r_slow) / max(cfg.coal_scale_tph, 1.0), -6.0, 6.0)
 
     span30 = min(120, l_steps)
-    o2_ema30 = _causal_ema_1d(c1_o2, span_steps=span30).astype(np.float64)
-    o2_def = np.clip((o2_ema30 - c1_o2) / 1.0, -5.0, 5.0)
-    o2_dev_now = float(c1_o2[-1] - o2_ema30[-1])  # 正=富氧(快烧), 负=缺氧(慢烧)
-    o2_sl2m = np.clip(_causal_ols_slope_15s(c1_o2, win=8) / 1.0, -5.0, 5.0) * c1_valid
-    # 零延迟 150s 燃烧在途热势差（严格平移不变，乘 c1_valid 防探头反吹/掉线假脉冲，专抓 +1~+4m 爆燃与燃尽）
-    q_comb = -c1_o2
-    o2_gap150 = np.clip((q_comb - _causal_fopdt_1d(q_comb, tau_s=150.0, dt_s=cfg.dt_seconds)) / 1.0, -5.0, 5.0) * c1_valid
+    if bool(getattr(cfg, "use_o2_sensor", True)):
+        o2_ema30 = _causal_ema_1d(c1_o2, span_steps=span30).astype(np.float64)
+        o2_def = np.clip((o2_ema30 - c1_o2) / 1.0, -5.0, 5.0)
+        o2_dev_now = float(c1_o2[-1] - o2_ema30[-1])  # 正=富氧(快烧), 负=缺氧(慢烧)
+        o2_sl2m = np.clip(_causal_ols_slope_15s(c1_o2, win=8) / 1.0, -5.0, 5.0) * c1_valid
+        # 零延迟 150s 燃烧在途热势差（严格平移不变，乘 c1_valid 防探头反吹/掉线假脉冲，专抓 +1~+4m 爆燃与燃尽）
+        q_comb = -c1_o2
+        o2_gap150 = np.clip((q_comb - _causal_fopdt_1d(q_comb, tau_s=150.0, dt_s=cfg.dt_seconds)) / 1.0, -5.0, 5.0) * c1_valid
+    else:
+        # 无 O2 传感器模式：3 个氧量特征通道与当前氧量偏差严格归零，确保对外部缺失/噪声 O2 100% 不变
+        o2_def = np.zeros(l_steps, dtype=np.float64)
+        o2_sl2m = np.zeros(l_steps, dtype=np.float64)
+        o2_gap150 = np.zeros(l_steps, dtype=np.float64)
+        o2_dev_now = 0.0
 
     lp_dev = np.clip((lp - _causal_ema_1d(lp, span30)) / 150.0, -6.0, 6.0)
     lm_dev = np.clip((lmed - _causal_ema_1d(lmed, span30)) / 80.0, -6.0, 6.0)
@@ -429,7 +439,10 @@ class DualFuelKineticsPhysicsLayer(nn.Module):
         )
         self.register_buffer(
             "alpha_o2",
-            torch.tensor(float(cfg.kinetics_alpha_o2 if cfg.enable_kinetics_adapt else 0.0), dtype=torch.float32),
+            torch.tensor(
+                float(cfg.kinetics_alpha_o2 if (cfg.enable_kinetics_adapt and getattr(cfg, "use_o2_sensor", True)) else 0.0),
+                dtype=torch.float32,
+            ),
         )
         self.register_buffer(
             "gamma_dead",
@@ -711,7 +724,8 @@ class CompactTCNScenarioForecaster(nn.Module):
         self.register_buffer("psi_o2_burst", psi_burst)  # [H]
 
         # 单标量非负 C1_O2 短中期爆燃物理前馈增益 k_burst = gain_min + softplus(raw_o2_burst_gain) (℃/%)
-        if cfg.enable_o2_burst_prior:
+        # 无 O2 传感器模式下强制关闭，避免引入无意义的死参数
+        if cfg.enable_o2_burst_prior and getattr(cfg, "use_o2_sensor", True):
             delta_init = max(float(cfg.o2_burst_gain_init) - float(cfg.o2_burst_gain_min), 0.2)
             raw_init = math.log(math.expm1(delta_init))
             self.raw_o2_burst_gain = nn.Parameter(torch.tensor(raw_init, dtype=torch.float32))
@@ -764,8 +778,8 @@ class CompactTCNScenarioForecaster(nn.Module):
         nn.init.zeros_(self.spread_basis_head.weight)
         nn.init.constant_(self.spread_basis_head.bias, -1.5)
 
-        # 8. 训练期未来 15m C1_O2 锁相辅助头（推理零开销）
-        if cfg.use_aux_o2_head:
+        # 8. 训练期未来 15m C1_O2 锁相辅助头（推理零开销；无 O2 传感器模式下强制关闭）
+        if cfg.use_aux_o2_head and getattr(cfg, "use_o2_sensor", True):
             self.aux_o2_basis_head = nn.Linear(cond_dim, cfg.n_smooth_basis)
         else:
             self.aux_o2_basis_head = None
@@ -1168,6 +1182,7 @@ def resolve_time_splits(
 def load_v10_data(
     csv_path: str | Path,
     stride: int = 16,
+    o2_mode: str = "auto",
     enable_kinetics_adapt: bool = True,
     kinetics_alpha_temp: float = 0.22,
     kinetics_alpha_o2: float = 0.22,
@@ -1192,10 +1207,12 @@ def load_v10_data(
     split_ratios: tuple[float, float, float, float] = (0.70, 0.10, 0.10, 0.10),
     buffer_gap_minutes: float = 60.0,
 ) -> dict[str, Any]:
-    """加载源 5s CSV（与 V9 保持 100% 相同 15s 时间轴、切分边界与控制器标定，使用 V10 修正版 O2 清洗）。"""
+    """加载源 5s CSV（支持有 O2 传感器与无 O2 传感器双模式，15s 时间轴、可配置切分与控制器标定）。"""
     header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
     c5b_col = "c5b_valve" if "c5b_valve" in header_cols else "c5b_valve_sp"
     ladder_p_col = "ladder_pressure" if "ladder_pressure" in header_cols else "ladder_press"
+    # 支持 c1_o2（首选）或 decomp_o2（备用），均缺失时自动按无 O2 传感器处理，不再报错崩溃
+    o2_col: str | None = "c1_o2" if "c1_o2" in header_cols else ("decomp_o2" if "decomp_o2" in header_cols else None)
     ladder_tc_cols = (
         list(LADDER_HOT_TC_COLS)
         if all(c in header_cols for c in LADDER_HOT_TC_COLS)
@@ -1205,8 +1222,10 @@ def load_v10_data(
         "time", "decompose_temp", "feed_actual", "feed_set",
         "kiln_feed", "alt_fuel", c5b_col, "sat_temp", "kiln_current",
         "decompose_press", "decompose_temp_sp", "wmc_auto_switch",
-        ladder_p_col, "c1_o2", *ladder_tc_cols,
+        ladder_p_col, *ladder_tc_cols,
     ]
+    if o2_col is not None:
+        cols.append(o2_col)
     for lim_col in ("wmc_low_limit", "wmc_high_limit"):
         if lim_col in header_cols:
             cols.append(lim_col)
@@ -1239,11 +1258,16 @@ def load_v10_data(
     tc_mat = np.column_stack([frame[c].to_numpy(np.float32) for c in ladder_tc_cols])
     ladder_med, ladder_hot, _ = aggregate_healthy_ladder_temps(tc_mat)
 
-    c1_raw = frame["c1_o2"].to_numpy(np.float64)
-    c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
-    c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
-    c1_max_norm = 15.0 if c1_med > 6.0 else 9.0
-    c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
+    if o2_col is not None:
+        c1_raw = frame[o2_col].to_numpy(np.float64)
+        c1_fin = c1_raw[np.isfinite(c1_raw) & (c1_raw >= 0.0) & (c1_raw < 19.5)]
+        c1_med = float(np.median(c1_fin)) if len(c1_fin) > 0 else 3.0
+        c1_max_norm = 15.0 if c1_med > 6.0 else 9.0
+        c1_clean, c1_mask = causal_clean_o2_v10(c1_raw, max_normal_o2=c1_max_norm)
+    else:
+        c1_raw = np.full(len(frame), np.nan, dtype=np.float64)
+        c1_clean = np.full(len(frame), 2.5, dtype=np.float32)
+        c1_mask = np.ones(len(frame), dtype=np.float32)
 
     exog_11 = np.column_stack([
         frame["kiln_feed"].to_numpy(np.float32),
@@ -1316,6 +1340,28 @@ def load_v10_data(
         params=ctrl_params, time_ns=times_ns, u_min_arr=u_min_arr, u_max_arr=u_max_arr,
     )
 
+    # 解析有/无 O2 传感器模式：auto 按 Train 开窑段有效率与掩码率自动判定，on/off 显式锁定
+    o2_mode_norm = str(o2_mode).strip().lower()
+    if o2_mode_norm not in ("auto", "on", "off"):
+        raise ValueError(f"不支持的 o2_mode={o2_mode!r}，可选: auto / on / off")
+    train_o2_finite_frac = float(np.isfinite(c1_raw[train_mask]).mean()) if train_mask.any() else 0.0
+    train_o2_mask_frac = float(c1_mask[train_mask].mean()) if train_mask.any() else 1.0
+    if o2_mode_norm == "off":
+        use_o2_sensor = False
+    elif o2_mode_norm == "on":
+        if train_o2_finite_frac < 0.10:
+            raise ValueError(
+                f"显式指定 --o2-mode on，但训练集开窑段 O2 有效率仅 {train_o2_finite_frac*100:.1f}% "
+                f"(o2_col={o2_col})！无 O2 传感器子公司请使用 --o2-mode off 或 auto。"
+            )
+        use_o2_sensor = True
+    else:
+        use_o2_sensor = (o2_col is not None) and (train_o2_finite_frac >= 0.50) and (train_o2_mask_frac < 0.40)
+
+    eff_alpha_o2 = float(kinetics_alpha_o2) if use_o2_sensor else 0.0
+    eff_enable_o2_burst = bool(use_o2_sensor)
+    eff_use_aux_o2 = bool(use_aux_o2_head) and bool(use_o2_sensor)
+
     cfg = CompactV10Config(
         history_steps=hist_steps,
         horizon_steps=hor_steps,
@@ -1327,11 +1373,13 @@ def load_v10_data(
         af_tau_s=max(float(af_tau_s), 30.0),
         af_dead_s=max(float(af_dead_s), 15.0),
         kernel_order=int(kernel_order),
+        use_o2_sensor=bool(use_o2_sensor),
         enable_kinetics_adapt=enable_kinetics_adapt,
         kinetics_alpha_temp=kinetics_alpha_temp,
-        kinetics_alpha_o2=kinetics_alpha_o2,
+        kinetics_alpha_o2=eff_alpha_o2,
         kinetics_gamma_dead=kinetics_gamma_dead,
-        use_aux_o2_head=use_aux_o2_head,
+        enable_o2_burst_prior=eff_enable_o2_burst,
+        use_aux_o2_head=eff_use_aux_o2,
         heat_balance_beta=hb_beta,
         coal_mean_tph=float(np.nanmean(coal[train_mask])),
         coal_scale_tph=max(float(np.nanstd(coal[train_mask])), 1e-3),
@@ -1358,7 +1406,11 @@ def load_v10_data(
             "buffer_gap_minutes": sp_info["buffer_gap_minutes"],
         },
         "c1_mask_diag": {
-            "train_kiln_on_mask_frac": round(float(c1_mask[train_mask].mean()), 5) if train_mask.any() else 0.0,
+            "o2_mode_requested": o2_mode_norm,
+            "use_o2_sensor": bool(use_o2_sensor),
+            "o2_source_col": o2_col or "none",
+            "train_o2_finite_frac": round(train_o2_finite_frac, 5),
+            "train_kiln_on_mask_frac": round(train_o2_mask_frac, 5),
             "dev_kiln_on_mask_frac": round(float(c1_mask[val_mask].mean()), 5) if val_mask.any() else 0.0,
             "blind_kiln_on_mask_frac": round(float(c1_mask[blind_mask].mean()), 5) if blind_mask.any() else 0.0,
         },
@@ -1453,32 +1505,41 @@ def virtual_physics_audit(
         ),
     }
 
-    # 2) 替代燃料断料检验（18 -> 0 t/h 持续 2min / 5min）
+    # 2) 替代燃料断料检验（18 -> 0 t/h 持续 2min / 5min；无替代燃料厂自动切换零泄露不变性核验）
     af_check: dict[str, Any] = {}
-    for label, n_drop in [("stop_2m", 8), ("stop_5m", 20)]:
-        af_d = af0.copy()
-        af_d[-n_drop:] = 0.0
-        ex_d = ex0.copy()
-        ex_d[:, 1] = af_d
-        r_d = _infer(t0, sp0, u0, af_d, ex_d)
-        df = r_d["free_delta_c"] - r_base["free_delta_c"]
-        af_check[label] = {
-            "d_3m": round(float(df[11]), 2),
-            "d_5m": round(float(df[19]), 2),
-            "d_10m": round(float(df[39]), 2),
-            "d_15m": round(float(df[59]), 2),
-        }
-    af_check["pass_altfuel_drop_sign"] = bool(
-        af_check["stop_2m"]["d_10m"] < -15.0 and af_check["stop_5m"]["d_10m"] < -30.0
-    )
+    if float(cfg.af_gain_c_per_tph) <= 1e-6:
+        af_check["mode"] = "no_alt_fuel"
+        af_check["pass_altfuel_drop_sign"] = True
+    else:
+        for label, n_drop in [("stop_2m", 8), ("stop_5m", 20)]:
+            af_d = af0.copy()
+            af_d[-n_drop:] = 0.0
+            ex_d = ex0.copy()
+            ex_d[:, 1] = af_d
+            r_d = _infer(t0, sp0, u0, af_d, ex_d)
+            df = r_d["free_delta_c"] - r_base["free_delta_c"]
+            af_check[label] = {
+                "d_3m": round(float(df[11]), 2),
+                "d_5m": round(float(df[19]), 2),
+                "d_10m": round(float(df[39]), 2),
+                "d_15m": round(float(df[59]), 2),
+            }
+        # 阈值按该厂标定替代燃料增益同比缩放（兴业 K_af≈5.58 对应 -15/-30℃）
+        af_scale = min(1.0, max(0.35, float(cfg.af_gain_c_per_tph) / 5.5))
+        af_check["mode"] = "with_alt_fuel"
+        af_check["pass_altfuel_drop_sign"] = bool(
+            af_check["stop_2m"]["d_10m"] < -15.0 * af_scale and af_check["stop_5m"]["d_10m"] < -30.0 * af_scale
+        )
 
-    # 3) C1_O2 爆燃骤降 vs 燃尽陡升检验
+    # 3) C1_O2 检验：有 O2 模式验证爆燃升温/燃尽降温方向；无 O2 模式验证严格零泄露不变性
     o2_check: dict[str, Any] = {}
+    max_o2_diff = 0.0
     for label, n_st, target in [("plunge_1m", 4, 0.5), ("plunge_2m", 8, 0.5), ("surge_2m", 8, 4.5)]:
         ex_o = ex0.copy()
         ex_o[-n_st:, 9] = np.linspace(2.5, target, n_st)
         r_o = _infer(t0, sp0, u0, af0, ex_o)
         df = r_o["free_delta_c"] - r_base["free_delta_c"]
+        max_o2_diff = max(max_o2_diff, float(np.max(np.abs(df))))
         o2_check[label] = {
             "d_1m": round(float(df[3]), 2),
             "d_3m": round(float(df[11]), 2),
@@ -1487,13 +1548,20 @@ def virtual_physics_audit(
             "d_15m": round(float(df[59]), 2),
             "prob_shift_l1": round(float(np.abs(r_o["scenario_probs"] - r_base["scenario_probs"]).sum()), 4),
         }
-    o2_check["pass_short_term_sign"] = bool(
-        o2_check["plunge_1m"]["d_3m"] > 0.0 and o2_check["surge_2m"]["d_3m"] < 0.0
-    )
-    if model.raw_o2_burst_gain is not None:
-        o2_check["learned_o2_burst_gain_c_per_pct"] = round(
-            float((float(cfg.o2_burst_gain_min) + F.softplus(model.raw_o2_burst_gain)).clamp(0.0, 20.0).item()), 3
+    if bool(getattr(cfg, "use_o2_sensor", True)):
+        o2_check["mode"] = "with_o2_sensor"
+        o2_check["pass_short_term_sign"] = bool(
+            o2_check["plunge_1m"]["d_3m"] > 0.0 and o2_check["surge_2m"]["d_3m"] < 0.0
         )
+        if model.raw_o2_burst_gain is not None:
+            o2_check["learned_o2_burst_gain_c_per_pct"] = round(
+                float((float(cfg.o2_burst_gain_min) + F.softplus(model.raw_o2_burst_gain)).clamp(0.0, 20.0).item()), 3
+            )
+    else:
+        o2_check["mode"] = "no_o2_sensor"
+        o2_check["max_o2_perturbation_diff_c"] = round(max_o2_diff, 6)
+        o2_check["o2_invariance_ok"] = bool(max_o2_diff < 1e-5)
+        o2_check["pass_short_term_sign"] = bool(max_o2_diff < 1e-5)
 
     if was_train:
         model.train()
@@ -1729,6 +1797,7 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
     data = load_v10_data(
         csv_path=args.csv,
         stride=args.window_stride,
+        o2_mode=str(getattr(args, "o2_mode", "auto")),
         enable_kinetics_adapt=not bool(args.disable_kinetics),
         kinetics_alpha_temp=float(args.alpha_temp),
         kinetics_alpha_o2=float(args.alpha_o2),
@@ -1800,13 +1869,17 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         "train_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }
     (out_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"V10_PlanA_Init params={n_params:,} | kinetics={cfg.enable_kinetics_adapt} | af_gain={cfg.af_gain_c_per_tph:.2f} | c1_mask={data['c1_mask_diag']}", flush=True)
+    print(
+        f"V10_PlanA_Init params={n_params:,} | use_o2={cfg.use_o2_sensor} | kinetics={cfg.enable_kinetics_adapt} "
+        f"(aT={cfg.kinetics_alpha_temp}, aO2={cfg.kinetics_alpha_o2}) | af_gain={cfg.af_gain_c_per_tph:.2f} | c1_mask={data['c1_mask_diag']}",
+        flush=True,
+    )
 
     best_score = float("inf")
     history: list[dict[str, Any]] = []
     started = time.time()
     cl_reg_w = float(args.cl_reg_weight)
-    aux_o2_w = float(args.aux_o2_weight)
+    aux_o2_w = float(args.aux_o2_weight) if cfg.use_o2_sensor else 0.0
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -1946,6 +2019,7 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         "checkpoint": str(out_dir / "best.pt"),
         "best_epoch": int(ckpt["epoch"]),
         "trainable_params": int(n_params),
+        "use_o2_sensor": bool(cfg.use_o2_sensor),
         "enable_kinetics_adapt": bool(cfg.enable_kinetics_adapt),
         "cl_reg_weight": float(cl_reg_w),
         "c1_mask_diag": data["c1_mask_diag"],
@@ -1980,6 +2054,8 @@ def main() -> None:
     p.add_argument("--epochs", type=int, default=16)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--o2-mode", default="auto", choices=["auto", "on", "off"],
+                   help="O2 传感器模式：auto=按训练集开窑有效率>=50%%且掩码率<40%%自动切换；on=强制有O2；off=强制无O2传感器模式")
     p.add_argument("--disable-kinetics", action="store_true", help="关闭高氧/高温煤核动力学自适应（对照组）")
     p.add_argument("--alpha-temp", type=float, default=0.20, help="温度动力学敏感系数 alpha_T >= 0")
     p.add_argument("--alpha-o2", type=float, default=0.20, help="氧量动力学敏感系数 alpha_O2 >= 0")
