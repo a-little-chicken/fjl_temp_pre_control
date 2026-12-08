@@ -1,158 +1,256 @@
-# 分解炉尾煤温度控制导向轨迹预测系统（V8.2 / V9）
+# 水泥窑分解炉尾煤预测与控制标准化系统（V10.1 TCN + 5s 多速率鲁棒 MPC）
 
-本项目面向水泥窑分解炉尾煤温度控制场景，输入过去 60 分钟（240 步 × 15s）分解炉出口温度、尾煤流量与外生工况测点，输出未来 15 分钟（60 步 × 15s）的温度预测轨迹、多情景概率分布及非交叉分位数风险带 `(P10, P50, P90)`，支持独立评估任意候选控制动作 `Δu` 的因果强迫响应。
+本项目是一套面向多子公司、多窑线标准化部署的水泥窑分解炉尾煤温度预测与控制平台。系统以 **V10.1 极简双燃料物理核 TCN（`~73K` 参数，`~509 KB` 权重，原生支持有/无 O2 传感器双模式）** 与 **5s 高频多速率 SLSQP 鲁棒 MPC** 为核心，输入过去 60 分钟分解炉运行数据，实时输出未来 15 分钟 `K=5` 多情景概率温度轨迹、分位数风险带与最优尾煤目标值，以轻量级 HTTP 子服务（纯 CPU 端到端 `10~15 ms`）无缝对接现场既有 APC 平台（对 IoT 严格只读不写点）。
 
-> 完整数学原理、物理机理与真实工况联动验证请参见：**[V9算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/V9算法设计说明.md)**（早期 V8 架构说明见 [V8算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/V8算法设计说明.md)）；**多情景鲁棒前瞻控制器与 HTTP 子服务专项说明见 [controller/README.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/README.md)**；项目背景与测点定义见 [AGENTS.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/AGENTS.md)。
-
----
-
-## 一、双轨核心架构（V8.2 单点基线 / V9 扰动观测器 + 多情景）
-
-![V8 网络结构示意图](./model_1116/sa208_control_forecast_v8/v8_architecture.png)
-
-模型统一遵循控制导向物理二分结构：
-
-$$\hat{y}(t+h) - T(t) = \underbrace{\Delta \hat{T}_{\text{free}}(t+h)}_{\text{自由扰动响应}} + \underbrace{\Delta \hat{T}_{\text{forced}}(t+h \mid \Delta u)}_{\text{尾煤强迫响应}}$$
-
-### 1. V8.2（单点确定性大波动锁模基线）
-- **多变量因果特征 (`C_temp=5, C_coal=5, C_exog=26, state_extra=5`)**：抗断偶阶梯炉健康中位聚合、120 步因果滚动热平衡基线、`880~930℃` 重点工艺区间；
-- **12-基状态自适应 FOPDT 强迫响应 (`StateAdaptiveCoalFOPDT`)**：`dead_time ∈ {15s, 30s, 45s, 60s} × tau ∈ {110s, 200s, 300s}` 正交基凸融合；
-- **17-周期匹配谐波银行 + 空洞残差解码器 + EM 闭环 GMM-IV**。
-
-### 2. V9（第一性原理升级：热力学扰动观测器 + K=5 多情景概率轨迹）
-- **因果热力学扰动观测器 (`CausalThermalDisturbanceObserver`)**：按能量守恒物理先验（$K_0=15.0\text{℃/(t/h)}, \tau_0=200\text{s}, \theta_0=30\text{s}$）在历史 60min 实时剥离尾煤强迫响应，进入控制器无关的**纯热扰动空间**（实测 5~20min 自相关从原始温度的 `0.109 / 0.058` 跃升至 `0.643 / 0.422`），并在纯扰动空间执行 17-周期匹配谐波外推；
-- **1min 细粒度 TCN-Transformer + `K=5` 多情景概率轨迹 (`RouteCMultiScenarioForecaster`)**：用 Winner-Takes-All（最佳情景拉满振幅拟合）+ 条件概率交叉熵校准破解确定性回归的“条件均值塌缩”，输出 5 条物理一致闭环情景轨迹与真实风险包络；
-- **动态 APC 限幅闭环对齐**：接入现场 `wmc_low_limit / wmc_high_limit` 动态上下限，并仅在全自动样本上对齐闭环煤量轨迹，免疫手动干预梯度污染。
+> **核心文档导航**：
+> - **端到端交付与持续运维 SOP（6 阶段闭环）**：[fjl-calciner-mlops/SKILL.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/SKILL.md)
+> - **项目工程宪章、通用物理机理与开发规范**：[AGENTS.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/AGENTS.md)
+> - **控制器算法详述与 HTTP 子服务专项说明**：[controller/README.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/README.md)
+> - **历史演进归档（V8 / V9 探索设计说明）**：[V9算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/V9算法设计说明.md) ｜ [V8算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8/V8算法设计说明.md)
 
 ---
 
-## 二、核心工程文件结构
+## 一、标准化系统架构（V10.1 双燃料物理预测 + 5s 多速率 MPC）
+
+### 1.1 在线运行数据流
+
+```mermaid
+flowchart LR
+    Influx["InfluxDB 历史库<br/>启动秒级回填 720 步 x 5s"] -->|"冷启动 60min"| Buf
+    IoT["IIoT 实时接口<br/>每 5s 批量只读采点"] -->|"Hampel 抗毛刺入队"| Buf["CalcinerHistoryBuffer<br/>720 步 x 5s 环形队列"]
+    Buf -->|"锚定最新拍切出 240 步 x 15s"| V10["V10.1 双燃料物理预测器<br/>73K TCN + 光滑基 K=5 多情景 (~7ms CPU)"]
+    APC["既有 APC 平台<br/>每 5s 调用 POST /v1/control"] --> MPC["5s 多速率 SLSQP 鲁棒 MPC<br/>Move Blocking + 双侧 Huber + 自适应阻尼"]
+    V10 -->|"K=5 自由剧本 + 实时阶跃核 S_u"| MPC
+    MPC -->|"mv_target / dmv / 15min 预测"| Guard["APC 校验节点<br/>script_file_fjl_control.py"]
+    MPC -.->|"只读快照 + 在线阶跃热调"| UI["实时监控看板<br/>GET /dashboard & /v1/step-response"]
+```
+
+### 1.2 核心架构升级（V10.1 默认生产栈）
+
+模型严格遵循控制导向物理二分结构：
+
+$$\hat{y}(t+h) - T(t) = \underbrace{\Delta \hat{T}_{\text{free}}(t+h)}_{\text{在途余热 + 纯热值自由扰动响应}} + \underbrace{\Delta \hat{T}_{\text{forced}}(t+h \mid \Delta u)}_{\text{尾煤强迫响应}}$$
+
+1. **预测层 — [CompactTCNScenarioForecaster](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/v10_compact_forecaster.py)（`73K` 参数，`~509 KB`，不再回退 686K Transformer）**：
+   - **二阶 Erlang 双燃料状态自适应物理核**：尾煤（可控 MV）与替代燃料（可测强扰动 DV）采用长度 `120 步 × 15s`（30min）的二阶 Erlang S 型脉冲核，彻底消除 15min 截断放大，使前端历史剥离、后端在途余热与未来强迫响应 100% 物理同源；
+   - **有/无 O2 传感器双模式（`--o2-mode auto|on|off`）**：
+     - **有 O2 模式**（`73,072` 参数）：启用抗反吹 `causal_clean_o2_v10`、Arrhenius 温度+氧量燃烧动力学自适应 $\tau_u(s_0),\,\theta_u(s_0)$、单标量爆燃前馈与训练期 `aux_o2_head`；
+     - **无 O2 模式**（`72,351` 参数）：自动关闭氧量通路与爆燃前馈，切为纯温度 Arrhenius 动力学且满足零 O2 泄露不变性（`max_diff < 1e-5℃`），在线服务免配 O2 点位、零缺测告警；
+   - **因果扩张 TCN + 10 维光滑基 `K=5` 多情景**：5 层因果深度可分离扩张 TCN（`D=64, d=(1,2,4,12,36)`）投影至 10 维光滑基，从数学空间根除 `30s/60s` 高频锯齿；以控制器无关反事实自由演进直训（Energy Score）为主损，叠加可选全自动闭环正则。
+2. **控制层 — [V9ScenarioMPCController](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/mpc_controller.py)（5s 高频多速率 · 严格硬约束 SLSQP）**：
+   - **5s 控制拍 × 15s 模型网格（多速率零重训）**：预测视野 15min 供看板预警，优化有效窗聚焦 `N1`（死区屏蔽，如 `45s/60s`）至 `N2=600s`；采用 4 节点 `Move Blocking [5, 15, 30, 40]s`（90s 控制时域）与时间尺度不变权重换算；
+   - **双侧 Huber 非对称安全走廊 + 多情景 CVaR + SLSQP 硬约束**：全时域零穿墙违背，兼具防欠温优先与极端尖峰截断；
+   - **动态矩阵自适应阻尼 + 跨厂阻尼标定**：在线随实时燃烧动力学自动调节 `adapt_move_damping`（低温慢燃不保守、高温快燃防过冲），新厂基础阻尼按优化窗动态矩阵能量比 $\rho = \|A_{\text{site}}\|_Q^2 / \|A_{\text{兴业}}\|_Q^2$ 换算。
+
+---
+
+## 二、多子公司部署矩阵与落地状态
+
+| 子公司 | 模型版本 | O2 模式 | 尾煤秤 / 限幅口径 | 尾煤核 $(K_u / \tau_{u0} / \theta_{u0})$ | 替燃核 $(K_{\text{af}} / \tau_{\text{af0}} / \theta_{\text{af0}})$ | 配置与点表 | 当前状态 |
+|---|---|---|---|---|---|---|---|
+| **兴业** | `V10.1 Full (73K)` | `on` (`C1_O2`) | 单秤 (`scale=1.0`) | `15.0 / 200s / 30s` | `scale=0.55 / 260s / 180s` | [service_config.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml) | 已上线 RTO (`192.168.172.224:8091`) |
+| **永州** | `V10.1 Full (72K)` | `off`（纯温度） | 双秤求和 / 总量限幅 (`1.0`) | `6.7 / 310s / 60s` | `4.45 / 340s / 240s` | [service_config_yz.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config_yz.yaml) / [yongzhou_tags.csv](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/yongzhou_tags.csv) | 已锁模 (`yz_v10_1_full_k67_20261207`) 并完成生产配置 |
+| **鹰鹏** | `V9 Full (26ch)` | `off`（无气体） | 双秤 / 单秤限幅 (`scale=2.0`) | `8.0 / 280s / 45s` | — | [service_config_yp.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config_yp.yaml) | 已上线 RTO (`192.168.165.16:8091`)，后续可按 SOP 升 V10.1 |
+| **宜春** | 待建模 | 待定（`C1_O2` 可用） | 单秤 | 待辨识 | 待辨识 | [yichun_tags.csv](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/yichun_tags.csv) | 已完成测点梳理与数据体检 |
+
+---
+
+## 三、仓库分层目录结构
+
+### 1. 现役生产主干（V10.1 预测 + 5s MPC 子服务）
 
 | 文件 / 目录 | 职责 |
 |---|---|
-| [model_1116/control_forecast.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/control_forecast.py) | V8 核心编码器、12-基 FOPDT 强迫响应、17-周期匹配谐波解码器与因果特征工程 |
-| [model_1116/loss_and_metrics.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/loss_and_metrics.py) | 极简正交 `V8TrajectoryLoss`、Pinball 分位数损失、条件 GMM-IV、动态限幅 `DMC+PID` 闭环仿真 |
-| [model_1116/train_control_forecast.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/train_control_forecast.py) | V8.x EM 交替闭环训练流水线与统一数据/评估协议 (`load_data` / `evaluate`) |
-| [model_1116/exp_route_a_disturb_observer.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/exp_route_a_disturb_observer.py) | 路线 A：因果热力学扰动观测器（含 Step B 12-基脉冲核反哺接口）与纯扰动空间预测 |
-| [model_1116/exp_route_b_coupled_ssm.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/exp_route_b_coupled_ssm.py) | 路线 B：多变量耦合热工状态空间（联合演化 `[ΔT_fjl, ΔT_ladder, ΔT_sat, ΔP_fjl]`） |
-| [model_1116/exp_route_c_multi_scenario.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/exp_route_c_multi_scenario.py) | 路线 C / V9 主干：扰动观测器 + `K=5` 多情景概率轨迹生成器 |
-| [model_1116/train_v9_fusion.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/train_v9_fusion.py) | V9 训练、Step B 反哺与 `--blind-only` 一次性盲测脚本 |
-| [model_1116/eval_100_samples_paired.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/eval_100_samples_paired.py) | **标准 100 样本配对肉眼评估模板脚本**（Dashboard 首页 + 2 样本/页高清卡片 PDF） |
-| [model_1116/test_control_forecast.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/test_control_forecast.py) | 单元测试套件（16 项测试覆盖 FOPDT、动态限幅、特征因果性、V8.3 损失梯度、闭环与 IV 恢复） |
-| [model_1116/deploy_v9_predictor.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/deploy_v9_predictor.py) | 零 CSV 依赖 V9 独立推理封装（`V9OnlinePredictor`）与上线前一键物理/平滑度/CPU 延迟体检脚本 |
-| [model_1116/sa208_control_forecast_v8_2/](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v8_2/) | **V8.2 锁模归档**（单点确定性大波动远期基线） |
-| [model_1116/sa208_control_forecast_v9/](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/) | **V9 评估锁模归档**（Dev/Blind 基准与 [100 样本配对 PDF](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/100样本肉眼评估/100_samples_paired.pdf)） |
-| [model_1116/sa208_control_forecast_v9_full_20261126/](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9_full_20261126/) | **V9 100% 全量上线生产权重**（覆盖 `2025-10-31 ~ 2026-11-26 09:30`，112,794 窗口，已接入 `controller/service_config.yaml`） |
-| [controller/plant_simulator.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/plant_simulator.py) | 基于能量守恒叠加原理的反事实闭环仿真器、7 组对象失配压力测试与闭环 KPI 计算 |
-| [controller/mpc_controller.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/mpc_controller.py) | V9 多情景鲁棒 MPC（默认 `M2_Robust_IMC_V2`：双模型增益包络 + IMC 滤波 + 非对称防欠温区 + 动态限幅/`dmv` 上限） |
-| [controller/iot_buffer.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/iot_buffer.py) | 按 `iiot-platform` 协议自动批量读取实时测点、InfluxDB 60min 冷启动回填与 5s→15s 抗野值环形历史队列 |
-| [controller/service_config.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml) | 子服务测点映射表、IIoT/InfluxDB 连接地址、模型标定常量与默认 MPC 权重配置 |
-| [controller/service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service.py) | 对接现有 APC 平台的极简 HTTP 预测+控制子服务（`GET /` 实时看板、`GET /health`、`GET /v1/buffer/latest`、`GET /v1/dashboard/snapshot`、`POST /v1/control`） |
-| [controller/dashboard.html](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/dashboard.html) | 零外部 CDN 依赖的实时可视化监控看板（呈现 60min 输入曲线、未来 15min 多情景预测与 90s 完整 MPC 决策曲线） |
-| [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py) | 纯 Python 标准库（零依赖，兼容 Python 3.7+）APC 平台调用客户端、安全降级与 5s 影子运行 CLI |
-| [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) | iAPC 平台尾煤控制建议校验节点脚本（校验响应一致性/限幅并输出 `mv_target` 与 `mpc_valid`） |
-| [controller/test_apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_apc_client.py) | APC 调用客户端离线单元测试（校验超时降级、手自动无扰切入与响应边界校验） |
-| [controller/eval_results_v2/闭环仿真验证报告.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/eval_results_v2/闭环仿真验证报告.md) | 6h Dev / 6h Blind 反事实闭环仿真与 14 项失配压力测试验证报告 |
+| [model_1116/v10_compact_forecaster.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/v10_compact_forecaster.py) | V10.1 主模型：双燃料二阶 Erlang 物理核、有/无 O2 双模式、轻量因果 TCN、可配置时序切分与虚拟物理体检 |
+| [controller/mpc_controller.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/mpc_controller.py) | 5s 多速率鲁棒 MPC 求解器（Move Blocking、双侧 Huber 走廊、SLSQP 硬约束、自适应创新 IMC、动态矩阵自适应阻尼） |
+| [controller/iot_buffer.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/iot_buffer.py) | IIoT 5s 只读批量采集、InfluxDB 60min 冷启动回填、双秤自动求和、`mv_limit_scale` 与 Hampel 抗野值队列 |
+| [controller/service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service.py) | `Starlette + Uvicorn` 极简 HTTP 子服务（含 `v10_compact` 自动还原、`GET/POST /v1/step-response` 热调与轮转轨迹日志） |
+| [controller/dashboard.html](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/dashboard.html) | 零 CDN 依赖实时看板（子公司与 O2 徽章、60min 历史 + 15min 多情景预测 + 90s 决策、`⚙ 阶跃参数` 热调面板） |
+| [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py) | 零第三方依赖（兼容 Python 3.7+）APC 调用客户端、异常安全降级与 5s 影子测试 CLI |
+| [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) | iAPC 平台标准校验节点脚本（校验响应/陈旧/限幅/速率，异常时无扰切回旧控） |
+| `controller/service_config*.yaml` & `*_tags.csv` | 多子公司生产配置与定稿点表（[兴业](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml)、[永州](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config_yz.yaml)、[鹰鹏](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config_yp.yaml)、[宜春点表](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/yichun_tags.csv)） |
+
+### 2. 标准化交付 CLI 与 MLOps Skill 资产
+
+| 文件 / 目录 | 职责 |
+|---|---|
+| [scripts/pull_and_curate_5s.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/scripts/pull_and_curate_5s.py) | Stage 1 & 6 通用工具：自动读取 `iiot-platform` 配置直连 InfluxDB 分块拉数、增量追加、宽表标准化与 6 项入训质检 |
+| [model_1116/identify_plant_step_response.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/identify_plant_step_response.py) | Stage 2 通用工具：零硬编码四路双燃料阶跃响应辨识（热力学先验 + 手动开环 + 剥离网格扫描 + 替燃突停对齐） |
+| [controller/eval_v10_acceptance.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/eval_v10_acceptance.py) | Stage 4 & 6 通用工具：一键输出三段指标汇总、突发停料回放、纯 CPU 延迟、6h 三对象闭环压测及冠军/挑战者同卷 PK |
+| [controller/plant_simulator.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/plant_simulator.py) | 基于能量守恒线性叠加的反事实闭环仿真器与失配对象压测套件（`Nominal / FastHarsh / SlowLow`） |
+| [.agents/skills/fjl-calciner-mlops/](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/SKILL.md) | 跨 Harness 标准化 6 阶段 MLOps Skill（含 6 份专题操作手册与跨平台安装脚本） |
+
+### 3. 单元测试套件与历史演进归档
+
+- **核心生产单元测试（57 项）**：[model_1116/test_v10_compact.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/test_v10_compact.py)（10）、[controller/test_controller.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_controller.py)（25）、[controller/test_service.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_service.py)（9）、[controller/test_apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/test_apc_client.py)（13）。
+- **基础库与 V8/V9 兼容层**：[model_1116/control_forecast.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/control_forecast.py)、[model_1116/loss_and_metrics.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/loss_and_metrics.py)、[model_1116/test_control_forecast.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/test_control_forecast.py)（17 项兼容单测）；其余 `exp_route_*.py`、`train_v9_fusion.py`、`sa208_control_forecast_v*`、`analysis/` 为历史研发与专题诊断归档。
 
 ---
 
-## 三、快速开始
+## 四、六阶段标准化交付与运维快速开始
 
-### 1. 运行单元测试（本地）
+完整闸门、排障规则与工艺核验清单见 [fjl-calciner-mlops/SKILL.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/SKILL.md)。
+
+### 0. 运行单元测试（本地回归）
 
 ```bash
-cd model_1116
-python3 -m pytest -v test_control_forecast.py
+# 核心生产回归（57 项）
+PYTHONPATH=.:model_1116 python3 -m pytest -v \
+  model_1116/test_v10_compact.py \
+  controller/test_controller.py \
+  controller/test_service.py \
+  controller/test_apc_client.py
+
+# 全仓回归（含 V8/V9 兼容套件，共 74 项）
+PYTHONPATH=.:model_1116 python3 -m pytest -v \
+  model_1116/test_v10_compact.py \
+  model_1116/test_control_forecast.py \
+  controller/test_controller.py \
+  controller/test_service.py \
+  controller/test_apc_client.py
 ```
 
-### 2. 训练 V9 模型与一次性盲测（`sa-208` 服务器）
+### Stage 1：点位定稿、全年 5s 拉数与 6 项质检
+
+完成双源查点与人机确认定稿 `controller/<site>_tags.csv` 后，运行统一拉数质检 CLI（必须打印 `DATASET_AUDIT_PASS`）：
 
 ```bash
-# 训练（Dev 验证）
-python3 model_1116/exp_route_c_multi_scenario.py \
-  --csv /opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv \
-  --output model_1116/sa208_control_forecast_v9 \
-  --device cuda:0 --epochs 12
-
-# 锁模后运行一次性 Blind Test
-python3 model_1116/train_v9_fusion.py \
-  --csv /opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv \
-  --output model_1116/sa208_control_forecast_v9 \
-  --device cuda:0 --blind-only
+python3 scripts/pull_and_curate_5s.py \
+  --company <子公司简称> \
+  --tags-csv controller/<site>_tags.csv \
+  --work-dir ./data_<site> \
+  --out-csv ./data_<site>/<site>_5s_all.csv.gz \
+  --mv-limit-scale 1.0 \
+  --push-remote sa@192.168.173.208:/opt/wwl_temp/<site>_fjl/chunks
 ```
 
-### 3. 生成标准 100 样本配对肉眼评估报告
+### Stage 2：双燃料阶跃响应一键辨识（新厂必做）
 
 ```bash
-cd model_1116
-python3 eval_100_samples_paired.py \
-  --base-npz sa208_control_forecast_v8_2/validation_predictions.npz \
-  --base-name V8.2 \
-  --cand-npz sa208_control_forecast_v9/validation_predictions.npz \
-  --cand-name V9 \
-  --ref-csv sa208_control_forecast_v8_2/100样本肉眼评估/100_samples_metrics.csv \
-  --out-dir sa208_control_forecast_v9/100样本肉眼评估
+PYTHONPATH=.:model_1116 python3 model_1116/identify_plant_step_response.py \
+  --csv /opt/wwl_temp/<site>_fjl/<site>_5s_all.csv.gz \
+  --output /opt/wwl_temp/<site>_fjl/step_id_out
+```
+
+输出 `step_response_id.json`、四联诊断图 `step_response_id_demo.png` 及可直接传入训练的物理核 CLI 参数（与现场工艺确认后锁定）。
+
+### Stage 3：防泄漏评测训练与全量锁模（`sa-208` GPU）
+
+```bash
+# 1) 标准防泄漏切分评测版（新厂推荐 --split-mode auto_ratio，自动 >=60min 防泄漏隔离）
+PYTHONPATH=.:model_1116 python3 -u model_1116/v10_compact_forecaster.py \
+  --csv /opt/wwl_temp/<site>_fjl/<site>_5s_all.csv.gz \
+  --output /opt/wwl_temp/<site>_fjl/run_<site>_v10_1_eval \
+  --device cuda:0 \
+  --split-mode auto_ratio --split-ratios 0.70,0.10,0.10,0.10 --buffer-gap-minutes 60 \
+  --o2-mode auto \
+  --coal-gain <K_u> --coal-tau <tau_u0> --coal-dead <theta_u0> \
+  --af-gain-scale 0.55 --af-tau <tau_af0> --af-dead <theta_af0> \
+  --epochs 12 --lr 1e-3 --batch-size 256 --workers 4 \
+  --kernel-order 2 --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
+  --aux-o2-weight 0.15 --cl-reg-weight 0.80
+
+# 2) 通过 Stage 4 五维硬门槛后，用同组物理核与超参执行全量锁模 (--full-train)
+PYTHONPATH=.:model_1116 python3 -u model_1116/v10_compact_forecaster.py \
+  --csv /opt/wwl_temp/<site>_fjl/<site>_5s_all.csv.gz \
+  --output /opt/wwl_temp/<site>_fjl/run_<site>_v10_1_full_<YYYYMMDD> \
+  --device cuda:0 --o2-mode <on|off> \
+  --coal-gain <K_u> --coal-tau <tau_u0> --coal-dead <theta_u0> \
+  --af-gain-scale 0.55 --af-tau <tau_af0> --af-dead <theta_af0> \
+  --epochs 10 --lr 1e-3 --batch-size 256 --workers 4 \
+  --kernel-order 2 --alpha-temp 0.20 --alpha-o2 0.20 --gamma-dead 0.45 \
+  --aux-o2-weight 0.15 --cl-reg-weight 0.80 --full-train
+```
+
+### Stage 4：一键五维工程与闭环压测验收
+
+```bash
+PYTHONPATH=.:model_1116 python3 controller/eval_v10_acceptance.py \
+  --ckpt model_1116/<run_eval>/best.pt \
+  --csv /path/to/<site>_5s_all.csv.gz \
+  --out-dir model_1116/<run_eval> \
+  --baseline-metrics model_1116/<baseline_run>/all_splits_metrics.json
+```
+
+### Stage 5 & 6：零停机热切换、定期增量更新与冠军/挑战者 PK
+
+- **零停机部署与 10 秒回滚**：完整备份、生产 venv 干跑校验 `DRY_RUN_OK`、`supervisorctl restart fjl_pre_controller` 与一键回滚详见 [production_deploy_runbook.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/references/production_deploy_runbook.md)。
+- **定期增量拉数与同卷公平 PK**（详见 [periodic_retraining_runbook.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/references/periodic_retraining_runbook.md)）：
+
+```bash
+# 增量衔接拉取并维持滚动 365 天宽表
+python3 scripts/pull_and_curate_5s.py \
+  --company <子公司简称> --tags-csv controller/<site>_tags.csv \
+  --append-to ./data_<site>/<site>_5s_all.csv.gz --retain-days 365 \
+  --work-dir ./data_<site>_inc --out-csv ./data_<site>/<site>_5s_all.csv.gz
+
+# 冠军 vs 挑战者近 14 天同卷 PK（仅 PROMOTE_CHALLENGER 方可晋级）
+PYTHONPATH=.:model_1116 python3 controller/eval_v10_acceptance.py \
+  --ckpt model_1116/<challenger_eval>/best.pt \
+  --champion-ckpt model_1116/<prod_champion>/best.pt \
+  --pk-days 14 --csv /path/to/<site>_5s_all.csv.gz \
+  --out-dir model_1116/<challenger_eval>
 ```
 
 ---
 
-## 四、V8.2 vs V9 全量指标对比（Dev & Blind Test）
+## 五、核心性能标杆（兴业 16,911 未见窗口同卷实测）
 
-### 1. Dev 验证集（`2026-10-01 ~ 10-15`，3,302 窗口）
+基于兴业三段样本外考卷（`Dev 3,302` + `Blind 5,265` + `Post-Blind Nov 8,344`，合计 **16,911 个未见窗口**，见 [verification_gates_and_metrics.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/.agents/skills/fjl-calciner-mlops/references/verification_gates_and_metrics.md) 与 [sa208_v10_1_hybrid/all_splits_metrics.json](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_v10_1_hybrid/all_splits_metrics.json)）：
 
-| 模型 | CL w_rmse | Skill vs MR | 全自动 w_rmse | 3m / 5m / 15m RMSE | Pearson r | 30s 拐点命中 | 100 样本胜负 / 均值 / 中位数 | Best-of-5 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **V8.2** | `21.982 ℃` | `+0.1876` | `19.477 ℃` | `16.01 / 21.18 / 24.38` | `0.4607` | `38.49%` | `44:56` (`16.94 / 14.76℃`) | — |
-| **V9（平滑定型）** | **`21.486 ℃`** | **`+0.2239`** | **`18.782 ℃`** | **`14.88 / 19.83 / 24.12`** | **`0.4819`** | **`41.93%`** | **`56:44` (`16.16 / 12.79℃`)** | **`13.72 ℃`** |
+| 验收维度 / 指标 | V9 历史基线 (`686K` Transformer) | **V10.1 生产标杆 (`73K` Compact TCN)** | 关键收益 |
+|---|---:|---:|---|
+| 参数量 / 权重体积 | `686K` / `~2.8 MB` | **`73K` / `~509 KB`** | 体量缩减约 `10×`，极简防过拟合 |
+| 16,911 窗口加权 `cl_w_rmse` | `25.230 ℃` | **`25.188 ℃`** | 小模型反超大模型闭环综合精度 |
+| 16,911 窗口加权 `cl_rmse_15m` | `28.142 ℃` | **`27.696 ℃`** | +15min 远期预测显著提升 |
+| 16,911 窗口加权 `free_w_rmse`（MPC 真实输入） | `46.99 ℃` | **`38.074 ℃`** | 反事实自由演进误差直降 **`8.9 ℃`** |
+| 16,911 窗口加权 `map_scenario_rmse_c` | `28.20 ℃` | **`25.341 ℃`** | 最可能单剧本精度提升 **`2.9 ℃`** |
+| `scenario_prob_entropy`（满分 `1.609`） | — | **`1.591 ~ 1.593`** | 多情景路由均衡，零坍缩 |
+| Dev 闭环煤量二阶加速度 `\|Δ²u\|` | `0.0195 t/h` | **`0.0157 t/h`** | 给煤机平滑度提升 **`20%`** |
+| 纯 CPU 单步推理延迟 (`P50`) | `~12 ms` | **`~7.2 ms`** | 端到端预测+SLSQP 控制 `10~15 ms` |
+| 物理体检 (`V10_PhysicsAudit`) | — | **全项通过（`nan_count = 0`）** | 零代数环、叠加误差 `< 1e-4℃`、双模式无泄露 |
 
-### 2. Blind Test 零触碰盲测集（`2026-10-15 ~ 10-30`，5,265 强周期波动窗口）
-
-| 模型 | CL w_rmse | Skill vs MR | 全自动 w_rmse | Pearson r | 30s 拐点命中 | `body_p2p` | P10–P90 覆盖 | Best-of-5 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **V8.2** | **`26.797 ℃`** | **`+0.2471`** | **`24.697 ℃`** | **`0.5617`** | `41.50%` | **`0.7448`** | `74.38%` | — |
-| **V9（平滑定型）** | `28.369 ℃` | `+0.1562` | `25.589 ℃` | `0.5453` | **`41.82%`** | `0.6042` *(MAP `0.745`)* | `74.14%` | **`16.87 ℃`** |
-
-### 3. 工程选型结论
-- **单点确定性轨迹 + 极端大波动远期（10~15m）**：**V8.2** 振幅更饱满（`body_p2p = 0.745`），在极端周期大波动 Blind Test 上的单条期望点误差仍保持最优（`26.797℃`）；
-- **控制导向短中期预警 + 多情景 Robust/Stochastic MPC**：**V9（平滑定型）**在常规与全自动工况 Dev 全面领先（全自动 `18.78℃`、5m `19.83℃`、100 样本 `56:44` / 均值 `16.16℃` / 中位数 `12.79℃` / `P10–P90` 精准覆盖 `80.2%`），去除了 `60s/30s` 静态锯齿后闭环尾煤平滑度超越 V8.2（`|Δ²u| = 0.019 t/h`），且 `K=5` 条情景覆盖误差低至 `13.72℃`（Dev）/ `16.87℃`（Blind），可直接对接多情景前瞻 MPC。
+> 注：早期 `V8.2`（单点确定性大波动锁模基线）与 `V9` 完整历史评测对比见 [sa208_control_forecast_v9/V9算法设计说明.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/model_1116/sa208_control_forecast_v9/V9算法设计说明.md)。
 
 ---
 
-## 五、预测 + 控制极简 HTTP 子服务（5s 高频多速率 · 严格硬约束 SLSQP）
+## 六、HTTP 预测控制子服务、实时看板与 APC 接入
 
-基于锁模 V9 模型与 `M2_Robust_IMC_V3_5s` 多情景鲁棒控制器（完整算法机理、6h 5s 闭环验证与 API 规格详见 **[controller/README.md](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/README.md)**），项目提供了免历史数组入参的后台预测控制子服务：
-
-- **5s 控制周期 × 15s 预测模型（多速率零重训）**：守护线程每 `5s` 批量读取 IIoT 实时点，经 Hampel 条件 3 拍中位 + `±10℃` 突变钳位即时写入 `720 步 × 5s`（60min）滑动队列，启动时从 InfluxDB 秒级回填；推理时锚定最新 5s 拍切出 240 步 × 15s 特征喂给 V9，控制器原生按 `dt_s = 5s`、屏蔽前 `45s` 纯滞后死区（$N_1$）并用 **SLSQP 严格线性不等式硬约束**求解（全时域零穿墙）。
-- **单次纯 CPU 耗时约 8ms**：无需 GPU，`POST /v1/control` 仅需传入极简实时配置项（`dmv_max` 默认 `0.30 t/h per 5s`，未传项自动取 IoT 实时点位或 [service_config.yaml](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/service_config.yaml) 默认值），对 IoT 严格只读不写点。
-
-### 1. 启动服务与运行测试
+### 1. 本地 / RTO 启动服务
 
 ```bash
-# 运行全量单元测试（预测模型 16 + 控制器 20 + HTTP 子服务 3 + APC 客户端测试）
-python3 -m pytest -v controller/test_controller.py controller/test_service.py controller/test_apc_client.py model_1116/test_control_forecast.py
-
-# 启动预测 + 控制 HTTP 子服务（兴业-RTO 线上实际使用 8091 端口避让已有服务，由 Supervisor 托管）
-python3 controller/service.py --config controller/service_config.yaml --port 8091
+# 按目标子公司配置文件启动（线上 RTO 默认监听 8091，由 Supervisor 托管）
+INFLUX_PASSWORD="<现场InfluxDB密码>" \
+PYTHONPATH=.:model_1116 python3 controller/service.py \
+  --config controller/service_config.yaml --port 8091
 ```
 
-### 2. APC 平台接入与调用示例（每 5s 调用一次）
+### 2. HTTP API 路由一览（共 8 条）
 
-- **线上地址**：`http://192.168.172.224:8091`（Supervisor 配置 `/etc/supervisor/conf.d/fjl_pre_controller.ini`，部署目录 `/opt/fjl_pre_controller/`）
-- **实时可视化监控看板**：浏览器直接打开 `http://192.168.172.224:8091/`（或 `/dashboard`，只读不干扰控制状态），实时同屏查看输入曲线、未来 15min 多情景预测与未来 90s 决策曲线。
-- **Python 调用脚本**：直接部署 [controller/apc_client.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/apc_client.py)（零第三方依赖）或使用 [controller/script_file_fjl_control.py](file:///Users/wuweilong/Desktop/研发/fjl_temp_pre/controller/script_file_fjl_control.py) 作为 iAPC 节点校验：
+| 方法与路径 | 功能说明 |
+|---|---|
+| `GET /`、`GET /dashboard` | 实时可视化监控看板（零 CDN 依赖，只读轮询，展示顶部子公司/O2 徽章、60min 输入、15min 多情景预测、90s 决策与 `⚙ 阶跃参数` 面板） |
+| `GET /health` | 健康探活：返回 `ready`、`company / site_label`、`model_arch`、`o2_mode`、队列步数与缺测告警 |
+| `GET /v1/buffer/latest` | 查看后台队列最新一拍已清洗测点（用于现场核对位号与数值） |
+| `GET /v1/dashboard/snapshot` | 看板内部只读数据快照（不推进 IMC 控制状态） |
+| `GET /v1/step-response` | 查询当前生效的双燃料阶跃响应参数及 0~15min 阶跃曲线 |
+| `POST /v1/step-response` | 在线热调双燃料物理核 $(K_u, \tau_{u0}, \theta_{u0}, \alpha_T, K_{\text{af}}, \tau_{\text{af0}}, \theta_{\text{af0}}, N_1)$，支持预览、一键还原默认与同步持久化 YAML |
+| `POST /v1/control` | APC 平台每 5s 核心调用接口：传入实时限幅/设定/速率约束（未传项自动回退 IoT 或 YAML 默认值），返回最优 `mv_target`、`dmv` 与 15min 预测诊断 |
+
+### 3. 联调探测与调用示例
 
 ```bash
-# 单次联调探测（从 APC 节点直接测试线上服务）
-python3 controller/apc_client.py --url http://192.168.172.224:8091 --once --reset-state
+# 1) 使用零依赖客户端做单次联调探测
+python3 controller/apc_client.py --url http://<RTO_IP>:8091 --once --reset-state
 
-# 1) 健康探活与冷启动队列状态
-curl -s http://192.168.172.224:8091/health
+# 2) 健康探活与冷启动状态检查
+curl -s http://<RTO_IP>:8091/health
 
-# 2) 查看后台队列最新一拍已清洗测点（用于现场核对点位）
-curl -s http://192.168.172.224:8091/v1/buffer/latest
+# 3) 查看最新一拍已清洗测点
+curl -s http://<RTO_IP>:8091/v1/buffer/latest
 
-# 3) 预测 + 控制计算（仅传实时配置项，也可直接传 {} 全走默认/IoT 实时限幅）
-curl -s -X POST http://192.168.172.224:8091/v1/control \
+# 4) 预测 + 控制计算（空对象 {} 即全走 IoT 实时限幅与 YAML 默认配置）
+curl -s -X POST http://<RTO_IP>:8091/v1/control \
   -H "Content-Type: application/json" \
   -d '{
     "mv_low": 4.0,
