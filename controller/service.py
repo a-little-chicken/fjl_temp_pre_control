@@ -923,23 +923,38 @@ class V9ControlEngine:
             )
 
         dmv = float(u_target - cur_mv)
-        # 严格同源导出（所见即所控）：优先直接取 MPC 内部经 IMC 滤波与精确 5s 卷积算出的全 15min 自由与闭环轨迹，
-        # 确保看板上的 5 条剧本、橙虚线、绿实线与紫色决策曲线逐点严格满足 绿线 == 橙虚线 + A @ 决策序列
-        stride_c = max(1, int(round(self.dt_seconds / max(mpc_cfg.dt_s, 1e-3))))
+        # 严格同源导出（所见即所控）：优先直接取 MPC 内部经 IMC 滤波与精确控制步长卷积算出的全 15min 自由与闭环轨迹，
+        # 支持任意 control_step_seconds（如 5s 整除抽样或 10s 非整除精确线性插值），确保绿线 == 橙虚线 + A @ 决策序列
+        dt_c = max(float(mpc_cfg.dt_s), 1e-3)
         t_free_p_arr = np.asarray(info["t_free_mean_p"], dtype=np.float64)
         t_closed_p_arr = np.asarray(info["t_closed_plan_p"], dtype=np.float64)
         t_free_k_p_arr = np.asarray(info["t_free_k_p"], dtype=np.float64)
-        expected_p_len = self.horizon_steps * stride_c
+        t_ctrl_end = len(t_free_p_arr) * dt_c
+        t_15_end = self.horizon_steps * float(self.dt_seconds)
+        ratio_exact = float(self.dt_seconds) / dt_c
+        stride_c = max(1, int(round(ratio_exact)))
+        is_int_stride = abs(ratio_exact - stride_c) < 1e-4
 
-        if len(t_free_p_arr) >= expected_p_len:
-            # 每 stride_c 拍精确对应 15s, 30s, ..., 900s（共 60 步）
-            idx_15 = np.arange(stride_c - 1, expected_p_len, stride_c)
+        if is_int_stride and len(t_free_p_arr) >= self.horizon_steps * stride_c:
+            # 整除步长（如 5s -> 15s, stride=3）：精确抽样对应 15s, 30s, ..., 900s（共 60 步）
+            idx_15 = np.arange(stride_c - 1, self.horizon_steps * stride_c, stride_c)
             temp_free_abs = t_free_p_arr[idx_15]
             temp_pred_abs = t_closed_p_arr[idx_15]
             free_sc_abs_15 = t_free_k_p_arr[:, idx_15]
             forced_plan_15 = temp_pred_abs - temp_free_abs
+        elif len(t_free_p_arr) >= 2 and t_ctrl_end >= t_15_end - 1e-3:
+            # 非整除步长（如 10s -> 15s）：锚定 t=0 精确分段线性插值至 15s, 30s, ..., 900s（零时间压缩畸变）
+            t_src = np.concatenate(([0.0], (np.arange(len(t_free_p_arr), dtype=np.float64) + 1.0) * dt_c))
+            t_dst = (np.arange(self.horizon_steps, dtype=np.float64) + 1.0) * float(self.dt_seconds)
+            temp_free_abs = np.interp(t_dst, t_src, np.concatenate(([cur_temp], t_free_p_arr)))
+            temp_pred_abs = np.interp(t_dst, t_src, np.concatenate(([cur_temp], t_closed_p_arr)))
+            free_sc_abs_15 = np.vstack([
+                np.interp(t_dst, t_src, np.concatenate(([cur_temp], t_free_k_p_arr[m])))
+                for m in range(t_free_k_p_arr.shape[0])
+            ])
+            forced_plan_15 = temp_pred_abs - temp_free_abs
         else:
-            # 若用户通过配置缩短了 pred_horizon (<60)，前段取精确 MPC 轨迹，后段线性外延补齐 60 步
+            # 若用户通过配置缩短了 pred_horizon (<60)，前段取精确 MPC 轨迹，后段按 15s 步长补齐 60 步
             du_plan_arr = np.asarray(info["du_plan"], dtype=np.float64)
             n_15_ctrl = int(np.ceil(len(du_plan_arr) / stride_c))
             du_15 = np.zeros(n_15_ctrl, dtype=np.float64)

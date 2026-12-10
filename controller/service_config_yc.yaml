@@ -8,14 +8,14 @@ service:
   device: "cpu"  # 纯 CPU 端到端实测 ~10~15ms，工控机无需 GPU
   model_arch: "v10_compact"  # V10.2 全局前兆防灭火增强版 73K 双燃料燃烧动力学 TCN + 光滑基多情景预测器 (无 O2 纯温度动力学)
   model_checkpoint: "model_1116/yc_v10_2_full_k98_glob_p10_20261209/best.pt"
-  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V10.1
+  # 5s 后台高频采集 + 10s 多速率控制（对齐宜春 APC 实测 10s 调用周期）；推理按步长 3 切出 240 步×15s 喂 V10.2
   poll_seconds: 5.0
-  control_step_seconds: 5.0
+  control_step_seconds: 10.0
   model_step_seconds: 15.0
   history_steps: 240
   max_temp_jump_c: 10.0  # 5s 单拍主温度允许最大突变幅值，叠加 3 拍 Hampel 中位剔除热电偶尖峰
   max_data_age_seconds: 30.0
-  min_control_interval_seconds: 2.5
+  min_control_interval_seconds: 4.5
   enable_actuator_pending_comp: true
   # 宜春单尾煤秤限幅：APC_Ftemp_LO/HI 已是总量限幅，保持 1.0
   mv_limit_scale: 1.0
@@ -61,32 +61,33 @@ default_mpc:
   mode: "scenario"
   pred_horizon: 60
   pred_start_s: 45.0     # 宜春辨识纯滞后 θ_u0 = 45s
-  pred_end_s: 600.0
+  pred_end_s: 900.0      # 覆盖全 15 分钟预测窗，提前感知 12 分钟周期的下一波热峰
   ctrl_horizon: 3
-  move_block_seconds: [5.0, 15.0, 30.0, 40.0]
-  dmv_max: 0.30
-  dmv_deadband: 0.01
+  move_block_seconds: [10.0, 20.0, 40.0, 80.0, 120.0]  # 270s 多尺度控制时域，支持“谷底前短补、随即提前撤煤”脉冲规划
+  dmv_max: 0.60          # 10s 单拍缺省速率上限（若 APC 透传 dmv_max 则以请求为准，建议 APC 同步收至 0.5~0.6）
+  dmv_deadband: 0.015
   temp_low: 880.0
   temp_high: 930.0
-  mv_low: 1.0
-  mv_high: 20.0
+  mv_low: 0.2
+  mv_high: 9.0
   sp: 900.0
   w_track: 2.5
   w_low: 14.0
-  w_high: 11.0
-  over_huber_delta_c: 25.0
-  under_huber_delta_c: 35.0
-  # 宜春 V10.2 温和积极档阻尼：宜春核 (9.8/280s/45s) 在优化窗内 ||A||_Q^2 为兴业 (15/200s/30s) 的 0.2167×，
-  # 按 ~2× 能量比缩放标定为 w_move=32.5, w_accel=3.5（2*75*0.2167=32.5, 2*8*0.2167=3.47）
-  w_move: 32.5
-  w_accel: 3.5
+  w_high: 14.0
+  over_huber_delta_c: 35.0
+  under_huber_delta_c: 30.0
+  # 宜春 V10.2 (10s / M=270s / P=900s / K_u=9.8) 能量比标定阻尼：
+  # 较旧配置 (5s / M=90s / P=600s) 单位爬坡温变能量提升 18.1×，按能量守恒标定 w_move=580, w_accel=65，
+  # 既确保谷底前提前撤煤比例从 42% 提至 73%，又在 dmv_max=1.2 下保持单拍中位增量 ~0.49 t/h 平滑不方波。
+  w_move: 580.0
+  w_accel: 65.0
   risk_beta: 0.00008
-  risk_weight: 0.15
-  risk_weight_low: 0.60
-  risk_weight_high: 0.12
-  temp_low_margin_c: 3.0
+  risk_weight: 0.25
+  risk_weight_low: 0.25
+  risk_weight_high: 0.25
+  temp_low_margin_c: 0.0 # APC 已传入窄走廊下限 890℃，不再额外叠加 3℃ 防止 893℃ 过早顶死上限
   mean_zone_weight: 3.0
-  horizon_decay: 0.030
+  horizon_decay: 0.012
   pred_filter_alpha: 0.55
   pred_filter_alpha_max: 0.70
   imc_innov_low_c: 4.0

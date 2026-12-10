@@ -1548,7 +1548,8 @@
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "600 11.5px sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText(`未来 ${horLabel} (${uSec.length} 步×5s) 决策计划放大`, pad.left, 14);
+    const ctrlDtS = Math.round(dec?.applied_config?.control_step_s ?? (uSec.length >= 2 ? (uSec[1] - uSec[0]) : 5));
+    ctx.fillText(`未来 ${horLabel} (${uSec.length} 步×${ctrlDtS}s) 决策计划放大`, pad.left, 14);
 
     if (!dec || !dec.forecast || !uPlan.length) {
       ctx.fillStyle = "#64748b";
@@ -1615,7 +1616,7 @@
       const tStr = uSec[i] >= 60 ? `+${(uSec[i]/60).toFixed(2)}m (${uSec[i]}s)` : `+${uSec[i]}s`;
       return `<div><b>未来决策第 ${i + 1} 拍 (${tStr})</b></div>`
         + `<div>计划煤量: <b style="color:#c084fc">${fmt(uPlan[i], 3)} t/h</b></div>`
-        + `<div>本拍 5s 增量: ${(stepDu >= 0 ? "+" : "") + fmt(stepDu, 3)} t/h</div>`
+        + `<div>本拍 ${ctrlDtS}s 增量: ${(stepDu >= 0 ? "+" : "") + fmt(stepDu, 3)} t/h</div>`
         + `<div>相对起点累计: ${((uPlan[i] - curMv) >= 0 ? "+" : "") + fmt(uPlan[i] - curMv, 3)} t/h</div>`;
     });
   }

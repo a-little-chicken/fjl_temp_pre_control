@@ -728,15 +728,20 @@ def test_v10_2_asymmetric_bottom_protection_and_service(tmp_path):
     )
     with TestClient(app) as client:
         mw = client.get("/v1/mpc-weights").json()
-        assert mw["context"]["risk_weight_low"] == 0.6
-        assert mw["context"]["risk_weight_high"] == 0.12
-        assert mw["context"]["temp_low_margin_c"] == 3.0
+        assert mw["context"]["risk_weight_low"] == 0.25
+        assert mw["context"]["risk_weight_high"] == 0.25
+        assert mw["context"]["temp_low_margin_c"] == 0.0
 
         h = client.get("/health").json()
         assert h["model_version"] == "V10.2_GlobalPrecursor_M2_Robust_IMC_5s"
-        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 1.0, "mv_high": 20.0, "dmv_max": 0.30}).json()
+        assert h["control_step_s"] == 10.0
+        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 0.2, "mv_high": 9.0, "dmv_max": 0.60}).json()
         assert resp["ok"] is True and resp["ready"] is True
         assert resp["diagnostics"]["o2_mode"] == "off"
+        fc = resp["forecast"]
+        assert len(fc["temp_pred_c"]) == 60 and len(fc["temp_free_mean_c"]) == 60
+        assert fc["u_plan_seconds"][0] == 10.0 and fc["u_plan_seconds"][-1] == 270.0
+        assert len(fc["u_plan_seconds"]) == 27
 
 
 
