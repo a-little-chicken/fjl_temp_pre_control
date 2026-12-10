@@ -481,3 +481,86 @@ def test_no_o2_sensor_mode_end_to_end_and_invariance(tmp_path):
             csv_no_o2, stride=8, o2_mode="on", split_mode="auto_ratio",
             split_ratios=(0.60, 0.20, 0.10, 0.10), buffer_gap_minutes=5.0,
         )
+
+
+def test_v10_2_global_precursors_aux_heads_and_weighted_es():
+    """验证 V10.2 全局物理先导输入 + 全局多任务辅助头 + 样本加权 EnergyScore：
+    1. use_global_precursor_ch=True 时输出 14 维 aux（新通道 dp_dev / lmax_dev / lmax_sl3m 严格平移不变）；
+    2. 开启 use_aux_lmax_head / use_aux_dp_head 后前向输出 aux_fut_lmax_delta / aux_fut_dp_delta [B, H] 且全有限；
+    3. 无 O2 传感器模式下仍保持 O2 严格零泄露且三项物理自检全绿；
+    4. TrajectoryEnergyScoreLoss 支持 sample_weights，恒等权重与默认完全一致。
+    """
+    from v10_compact_forecaster import virtual_physics_audit
+
+    cfg = CompactV10Config(
+        use_o2_sensor=False,
+        enable_kinetics_adapt=True,
+        kinetics_alpha_temp=0.20,
+        kinetics_alpha_o2=0.0,
+        enable_o2_burst_prior=False,
+        use_aux_o2_head=False,
+        use_global_precursor_ch=True,
+        use_aux_lmax_head=True,
+        use_aux_dp_head=True,
+        coal_gain_c_per_tph=8.5,
+        coal_tau_s=290.0,
+        coal_dead_s=45.0,
+        af_gain_c_per_tph=3.5,
+    )
+    model = CompactTCNScenarioForecaster(cfg).eval()
+    assert model.aux_lmax_basis_head is not None
+    assert model.aux_dp_basis_head is not None
+    assert model.aux_o2_basis_head is None
+
+    L = cfg.history_steps
+    t_h = np.full(L, 900.0, dtype=np.float32)
+    sp_h = np.full(L, 900.0, dtype=np.float32)
+    u_h = np.full(L, 7.5, dtype=np.float32)
+    af_h = np.full(L, 18.0, dtype=np.float32)
+    ex1 = np.zeros((L, 11), dtype=np.float32)
+    ex1[:, 0] = 400.0
+    ex1[:, 1] = 18.0
+    ex1[:, 2] = 35.0
+    ex1[:, 3] = 1240.0
+    ex1[:, 5] = -800.0 + 40.0 * np.sin(np.linspace(0, 8, L))
+    ex1[:, 6] = -650.0
+    ex1[:, 7] = 850.0 + 15.0 * np.cos(np.linspace(0, 6, L))
+    ex1[:, 8] = 130.0 - 20.0 * np.linspace(0, 1, L)  # ladder_hot -> lmax 缓降
+    ex1[:, 9] = 2.5
+
+    aux1, o2d1 = build_compact_aux_10ch(t_h, sp_h, u_h, ex1, cfg)
+    assert aux1.shape == (L, 14)
+    assert o2d1 == 0.0
+    # 传感器恒定零点漂移不变性：decompose_press 平移 +120Pa、ladder_med 平移 +50℃ 后新通道严格不变
+    ex_shift = ex1.copy()
+    ex_shift[:, 5] += 120.0
+    ex_shift[:, 7] += 50.0
+    aux2, _ = build_compact_aux_10ch(t_h, sp_h, u_h, ex_shift, cfg)
+    assert np.allclose(aux1[:, 11:14], aux2[:, 11:14], atol=1e-5)
+
+    out = model(
+        torch.from_numpy(t_h[None]),
+        torch.from_numpy(u_h[None]),
+        torch.from_numpy(af_h[None]),
+        torch.from_numpy(aux1[None]),
+        torch.tensor([0.0], dtype=torch.float32),
+    )
+    assert out["aux_fut_lmax_delta"].shape == (1, cfg.horizon_steps)
+    assert out["aux_fut_dp_delta"].shape == (1, cfg.horizon_steps)
+    assert torch.isfinite(out["aux_fut_lmax_delta"]).all()
+    assert torch.isfinite(out["aux_fut_dp_delta"]).all()
+
+    audit = virtual_physics_audit(model, torch.device("cpu"))
+    assert audit["coal_kinetics_check"]["kinetics_order_ok"] is True
+    assert audit["o2_step_check"]["o2_invariance_ok"] is True
+
+    es = TrajectoryEnergyScoreLoss(cfg.horizon_steps)
+    sc = torch.randn(6, 5, cfg.horizon_steps)
+    pr = torch.softmax(torch.randn(6, 5), dim=-1)
+    tg = torch.randn(6, cfg.horizon_steps)
+    r0 = es(sc, pr, tg)["energy_score"]
+    r1 = es(sc, pr, tg, sample_weights=torch.ones(6))["energy_score"]
+    assert torch.allclose(r0, r1, atol=1e-6)
+    r2 = es(sc, pr, tg, sample_weights=torch.tensor([3.0, 1.0, 1.0, 1.0, 1.0, 1.0]))["energy_score"]
+    assert torch.isfinite(r2)
+

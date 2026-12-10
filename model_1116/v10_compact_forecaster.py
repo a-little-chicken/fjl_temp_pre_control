@@ -121,10 +121,12 @@ class CompactV10Config:
     temp_ref_c: float = 900.0            # 温度动力学中心参考点 (℃)
     temp_kinetics_scale_c: float = 40.0  # 温度动力学归一化尺度 (℃)
     o2_kinetics_scale_pct: float = 1.2   # 氧量动力学归一化尺度 (%)
-    # --- 3b. C1_O2 短中期爆燃/燃尽单标量正向物理前馈（确保 +1~+3m 爆燃升温/燃尽降温 100% 正号）---
+    # --- 3b. C1_O2 短中期爆燃/燃尽单标量正向物理前馈（确保峰值前瞻窗口爆燃升温/燃尽降温 100% 正号）---
     enable_o2_burst_prior: bool = True   # 是否启用 1 标量非负物理爆燃脉冲前馈（无 O2 模式强制关闭）
     o2_burst_gain_min: float = 2.5       # 非负物理前馈增益下限 (℃/%)，防闭环均值回归吞噬短中期爆燃正号
     o2_burst_gain_init: float = 5.0      # 物理前馈初始总增益 (℃/%)
+    o2_burst_rise_s: float = 90.0        # 爆燃脉冲上升时间常数 τ_rise (s)，默认 90s（兴业峰值 ~145s；快爆燃厂可配 35s）
+    o2_burst_decay_s: float = 360.0      # 爆燃脉冲衰减时间常数 τ_decay (s)，默认 360s（快爆燃厂可配 110s 防 3~5m 拖尾过冲）
 
     # --- 4. 轻量 TCN 与光滑基多情景结构 ---
     n_scenarios: int = 5                 # 输出多情景数量 K=5
@@ -135,6 +137,10 @@ class CompactV10Config:
     dropout: float = 0.10                # 轻量 Dropout
     use_harmonic_prior: bool = True      # 是否叠加零参数纯扰动 17-周期匹配谐波先验
     use_aux_o2_head: bool = True         # 是否启用训练期未来 15m C1_O2 锁相辅助监督（推理零开销）
+    # --- 4b. V10.2 全局物理先导输入与多任务辅助头（默认 False，100% 向后兼容旧 V10.1 权重）---
+    use_global_precursor_ch: bool = False  # 开启后补齐 decompose_press / ladder_max(健康最高偶) / ladder_max 3m斜率至输入与直连摘要
+    use_aux_lmax_head: bool = False        # 训练期全局多任务辅助监督：预测未来 15m 阶梯炉最高健康温 ΔT_lad_max (℃)
+    use_aux_dp_head: bool = False          # 训练期全局多任务辅助监督：预测未来 15m 分解炉出口压力 ΔP_fjl (Pa)
 
     # --- 5. 热平衡与限幅标定常量 ---
     heat_balance_beta: tuple[float, float, float] = (9.0864, 0.02898, -0.6747)
@@ -376,11 +382,27 @@ def build_compact_aux_10ch(
     t_rel = np.clip((t - t[-1]) / 50.0, -6.0, 6.0)
     t_err = np.clip((t - sp) / 50.0, -6.0, 6.0)
 
-    aux_11 = np.stack(
-        [t_rel, t_err, o2_def, o2_sl2m, o2_gap150, hb_imb, lp_dev, lm_dev, sat_dev, c5b_dev, kf_rel],
-        axis=-1,
-    ).astype(np.float32)
-    return aux_11, o2_dev_now
+    cols = [t_rel, t_err, o2_def, o2_sl2m, o2_gap150, hb_imb, lp_dev, lm_dev, sat_dev, c5b_dev, kf_rel]
+    if bool(getattr(cfg, "use_global_precursor_ch", False)):
+        # V10.2 全局物理先导通道（严格因果、零漂移平移不变）：
+        #   dp_dev    = (decompose_press - EMA_30m) / 150.0               (炉膛气动波，超前 30~180s)
+        #   lmax_dev  = (ladder_max - EMA_30m) / 80.0                     (阶梯炉健康最高偶，如宜春 t10，超前 3~5m)
+        #   lmax_sl3m = (ladder_max(s) - ladder_max(s - 12)) / 40.0       (阶梯炉 3min 升温/降温速率)
+        # 公式: ladder_max = ladder_med + clip(ladder_hot, 0, 300)
+        dp = np.clip(np.nan_to_num(ex[:, 5], nan=-800.0), *EXOG_V8_CLIP_BOUNDS[5])
+        lhot = np.clip(np.nan_to_num(ex[:, 8], nan=0.0), *EXOG_V8_CLIP_BOUNDS[8])
+        lmax = lmed + lhot
+        dp_dev = np.clip((dp - _causal_ema_1d(dp, span30)) / 150.0, -6.0, 6.0)
+        lmax_dev = np.clip((lmax - _causal_ema_1d(lmax, span30)) / 80.0, -6.0, 6.0)
+        if l_steps > 12:
+            lmax_prev3m = np.concatenate([np.full(12, lmax[0], dtype=np.float64), lmax[:-12]])
+        else:
+            lmax_prev3m = np.full(l_steps, lmax[0], dtype=np.float64)
+        lmax_sl3m = np.clip((lmax - lmax_prev3m) / 40.0, -6.0, 6.0)
+        cols.extend([dp_dev, lmax_dev, lmax_sl3m])
+
+    aux_feat = np.stack(cols, axis=-1).astype(np.float32)
+    return aux_feat, o2_dev_now
 
 
 # ===========================================================================
@@ -718,9 +740,12 @@ class CompactTCNScenarioForecaster(nn.Module):
         phi, phi_pos = _build_physics_smooth_basis(cfg.horizon_steps, cfg.dt_seconds)
         self.register_buffer("phi_basis", phi)
         self.register_buffer("phi_pos_basis", phi_pos)
-        # 公式: psi_burst(k) = (1 - exp(-t_k / 90)) * exp(-t_k / 360), t=0 为 0，2~3min 达峰 0.528，15min 自然衰减至 0.082
+        # 公式: psi_burst(k) = (1 - exp(-t_k / τ_rise)) * exp(-t_k / τ_decay)
+        #   达峰时刻 t* = τ_rise * ln(1 + τ_decay / τ_rise)（默认 90/360s -> t*=145s；快爆燃 35/110s -> t*=50s）
         t_fut_s = torch.arange(1, cfg.horizon_steps + 1, dtype=torch.float32) * float(cfg.dt_seconds)
-        psi_burst = (1.0 - torch.exp(-t_fut_s / 90.0)) * torch.exp(-t_fut_s / 360.0)
+        burst_rise_s = max(float(getattr(cfg, "o2_burst_rise_s", 90.0)), 5.0)
+        burst_decay_s = max(float(getattr(cfg, "o2_burst_decay_s", 360.0)), 15.0)
+        psi_burst = (1.0 - torch.exp(-t_fut_s / burst_rise_s)) * torch.exp(-t_fut_s / burst_decay_s)
         self.register_buffer("psi_o2_burst", psi_burst)  # [H]
 
         # 单标量非负 C1_O2 短中期爆燃物理前馈增益 k_burst = gain_min + softplus(raw_o2_burst_gain) (℃/%)
@@ -732,9 +757,11 @@ class CompactTCNScenarioForecaster(nn.Module):
         else:
             self.raw_o2_burst_gain = None
 
-        # 4. 轻量单流因果深度可分离 TCN 编码器（13 维输入 -> D=64）
+        # 4. 轻量单流因果深度可分离 TCN 编码器（V10.1: 13 维输入; V10.2 全局先导: 16 维输入 -> D=64）
+        self.use_global_precursor_ch = bool(getattr(cfg, "use_global_precursor_ch", False))
+        in_ch = 16 if self.use_global_precursor_ch else 13
         self.in_proj = nn.Sequential(
-            nn.Conv1d(13, self.d_model, kernel_size=3, padding=0),
+            nn.Conv1d(in_ch, self.d_model, kernel_size=3, padding=0),
             nn.GELU(),
         )
         self.tcn_blocks = nn.ModuleList([
@@ -748,9 +775,11 @@ class CompactTCNScenarioForecaster(nn.Module):
             nn.GELU(),
         )
 
-        # 高频直连摘要维度 c_fast = [o2_def_0, o2_sl2m_0, o2_gap150_0, d_power_0, std_15m, std_30m, t_err_0] (7 维)
-        fast_dim = 7
-        cond_dim = self.d_model + fast_dim  # 71
+        # 高频直连摘要维度 c_fast:
+        #   V10.1 (7 维): [o2_def_0, o2_sl2m_0, o2_gap150_0, d_power_0, std_15m, std_30m, t_err_0]
+        #   V10.2 (10 维): 追加 [dp_dev_0, lmax_dev_0, lmax_sl3m_0]
+        fast_dim = 10 if self.use_global_precursor_ch else 7
+        cond_dim = self.d_model + fast_dim
 
         if cfg.use_harmonic_prior:
             self.harm_gate_net = nn.Linear(cond_dim, 2)
@@ -778,11 +807,19 @@ class CompactTCNScenarioForecaster(nn.Module):
         nn.init.zeros_(self.spread_basis_head.weight)
         nn.init.constant_(self.spread_basis_head.bias, -1.5)
 
-        # 8. 训练期未来 15m C1_O2 锁相辅助头（推理零开销；无 O2 传感器模式下强制关闭）
+        # 8. 训练期未来 15m 物理先导多任务辅助头（推理零额外输入依赖；用于强迫共享隐表征学懂燃烧与炉膛气动波）
         if cfg.use_aux_o2_head and getattr(cfg, "use_o2_sensor", True):
             self.aux_o2_basis_head = nn.Linear(cond_dim, cfg.n_smooth_basis)
         else:
             self.aux_o2_basis_head = None
+        if bool(getattr(cfg, "use_aux_lmax_head", False)):
+            self.aux_lmax_basis_head = nn.Linear(cond_dim, cfg.n_smooth_basis)
+        else:
+            self.aux_lmax_basis_head = None
+        if bool(getattr(cfg, "use_aux_dp_head", False)):
+            self.aux_dp_basis_head = nn.Linear(cond_dim, cfg.n_smooth_basis)
+        else:
+            self.aux_dp_basis_head = None
 
     def _compute_harmonic_prior(self, d_cal_c: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         """在纯热值扰动空间执行零参数 17-周期匹配谐波外推，并由 cond 门控阻尼。"""
@@ -836,20 +873,24 @@ class CompactTCNScenarioForecaster(nn.Module):
         h_60m = h.mean(dim=2)
         z = self.pool_proj(torch.cat([h_last, h_5m, h_20m, h_60m], dim=-1))  # [B, D]
 
-        # 高频燃烧与扰动摘要直连（跳过池化延迟）: [o2_def_0, o2_sl2m_0, o2_gap150_0, d_pow_0, std_15m, std_30m, t_err_0]
-        c_fast = torch.stack(
-            [
-                aux_10ch[:, -1, 2].to(dtype),
-                aux_10ch[:, -1, 3].to(dtype),
-                aux_10ch[:, -1, 4].to(dtype),
-                d_pow_norm[:, -1],
-                phys["regime_amp"][:, 0].to(dtype),
-                phys["regime_amp"][:, 1].to(dtype),
-                aux_10ch[:, -1, 1].to(dtype),
-            ],
-            dim=-1,
-        )  # [B, 7]
-        cond = torch.cat([z, c_fast], dim=-1)  # [B, D+6]
+        # 高频燃烧与扰动摘要直连（跳过池化延迟）
+        c_fast_list = [
+            aux_10ch[:, -1, 2].to(dtype),
+            aux_10ch[:, -1, 3].to(dtype),
+            aux_10ch[:, -1, 4].to(dtype),
+            d_pow_norm[:, -1],
+            phys["regime_amp"][:, 0].to(dtype),
+            phys["regime_amp"][:, 1].to(dtype),
+            aux_10ch[:, -1, 1].to(dtype),
+        ]
+        if self.use_global_precursor_ch:
+            c_fast_list.extend([
+                aux_10ch[:, -1, 11].to(dtype),
+                aux_10ch[:, -1, 12].to(dtype),
+                aux_10ch[:, -1, 13].to(dtype),
+            ])
+        c_fast = torch.stack(c_fast_list, dim=-1)  # [B, 7 or 10]
+        cond = torch.cat([z, c_fast], dim=-1)  # [B, D + fast_dim]
 
         # Step 3: 模态条件光滑基多情景解码 [B, K, H]
         cond_k = cond.unsqueeze(1).expand(bsz, self.n_scenarios, -1)           # [B, K, D+6]
@@ -918,7 +959,15 @@ class CompactTCNScenarioForecaster(nn.Module):
         }
         if self.aux_o2_basis_head is not None:
             o2_coeffs = self.aux_o2_basis_head(cond)  # [B, 10]
-            out["aux_fut_o2_delta"] = torch.matmul(o2_coeffs, self.phi_basis.to(dtype))  # [B, H]
+            out["aux_fut_o2_delta"] = torch.matmul(o2_coeffs, self.phi_basis.to(dtype))  # [B, H] (%)
+        if self.aux_lmax_basis_head is not None:
+            # 未来 15m 阶梯炉最高健康温相对变化 ΔT_lad_max(t+1..H) [B, H] (℃)
+            lmax_coeffs = self.aux_lmax_basis_head(cond) * 40.0  # [B, 10]
+            out["aux_fut_lmax_delta"] = torch.matmul(lmax_coeffs, self.phi_basis.to(dtype))
+        if self.aux_dp_basis_head is not None:
+            # 未来 15m 分解炉出口压力相对变化 ΔP_fjl(t+1..H) [B, H] (Pa)
+            dp_coeffs = self.aux_dp_basis_head(cond) * 80.0  # [B, 10]
+            out["aux_fut_dp_delta"] = torch.matmul(dp_coeffs, self.phi_basis.to(dtype))
         return out
 
 
@@ -949,26 +998,36 @@ class TrajectoryEnergyScoreLoss(nn.Module):
         scenarios: torch.Tensor,
         probs: torch.Tensor,
         target: torch.Tensor,
+        sample_weights: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """scenarios: [B, K, H], probs: [B, K], target: [B, H] -> scalar loss dict."""
+        """scenarios: [B, K, H], probs: [B, K], target: [B, H], sample_weights: 可选 [B] -> scalar loss dict."""
         w = self.horizon_weights.to(device=scenarios.device, dtype=torch.float32)  # [H]
         sc = scenarios.float()
         pr = probs.float()
         tg = target.float()
 
-        # 项 1：期望准确度 E_P[||Y_hat - y||_W]
+        # 项 1：期望准确度 E_P[||Y_hat - y||_W] [B]
         diff_y = sc - tg[:, None, :]  # [B, K, H]
         dist_y = torch.sqrt((diff_y.square() * w[None, None, :]).mean(dim=2) + self.eps)  # [B, K]
-        acc_term = (pr * dist_y).sum(dim=1).mean()
+        acc_per = (pr * dist_y).sum(dim=1)  # [B]
 
-        # 项 2：情景间期望距离 0.5 * E_{P,P}[||Y_hat - Y_hat'||_W]（自动按真实条件不确定性撑开）
+        # 项 2：情景间期望距离 0.5 * E_{P,P}[||Y_hat - Y_hat'||_W] [B]（自动按真实条件不确定性撑开）
         diff_pair = sc[:, :, None, :] - sc[:, None, :, :]  # [B, K, K, H]
         dist_pair = torch.sqrt((diff_pair.square() * w[None, None, None, :]).mean(dim=3) + self.eps)  # [B, K, K]
         # 对角线 m==j 处减去 sqrt(eps) 避免常数偏移
         eye = torch.eye(sc.shape[1], device=sc.device, dtype=torch.float32)[None, :, :]
         dist_pair = (dist_pair - eye * math.sqrt(self.eps)).clamp_min(0.0)
         pair_w = pr[:, :, None] * pr[:, None, :]  # [B, K, K]
-        div_term = 0.5 * (pair_w * dist_pair).sum(dim=(1, 2)).mean()
+        div_per = 0.5 * (pair_w * dist_pair).sum(dim=(1, 2))  # [B]
+
+        if sample_weights is not None:
+            sw = sample_weights.to(device=sc.device, dtype=torch.float32).reshape(-1).clamp_min(0.0)
+            sw_norm = sw / sw.mean().clamp_min(1e-6)
+            acc_term = (acc_per * sw_norm).mean()
+            div_term = (div_per * sw_norm).mean()
+        else:
+            acc_term = acc_per.mean()
+            div_term = div_per.mean()
 
         es = acc_term - self.beta_rep * div_term
         return {"energy_score": es, "acc_term": acc_term, "div_term": div_term}
@@ -1040,6 +1099,24 @@ class V10CompactDataset(Dataset):
         if self.exog_11[i, 10] > 0.5:
             fut_o2_v[:] = 0.0
 
+        # V10.2 全局物理先导未来 15m 辅助监督目标（阶梯炉最高健康温 ΔT_lad_max 与分解炉出口压 ΔP_fjl，推理零额外输入依赖）
+        # 公式: lmax = ladder_med + clip(ladder_hot, 0, 300)
+        lmax_cur = float(self.exog_11[i, 7] + np.clip(self.exog_11[i, 8], 0.0, 300.0))
+        lmax_fut = self.exog_11[fut_sl, 7] + np.clip(self.exog_11[fut_sl, 8], 0.0, 300.0)
+        lmax_ok = np.isfinite(lmax_fut) & (lmax_fut > 400.0) & (lmax_fut < 1350.0)
+        if not (math.isfinite(lmax_cur) and 400.0 < lmax_cur < 1350.0):
+            lmax_ok[:] = False
+        fut_lmax_d = np.clip(np.nan_to_num(lmax_fut - lmax_cur, nan=0.0), -250.0, 250.0).astype(np.float32)
+        fut_lmax_v = lmax_ok.astype(np.float32)
+
+        dp_cur = float(self.exog_11[i, 5])
+        dp_fut = self.exog_11[fut_sl, 5]
+        dp_ok = np.isfinite(dp_fut) & (dp_fut > -4000.0) & (dp_fut < 1000.0)
+        if not (math.isfinite(dp_cur) and -4000.0 < dp_cur < 1000.0):
+            dp_ok[:] = False
+        fut_dp_d = np.clip(np.nan_to_num(dp_fut - dp_cur, nan=0.0), -600.0, 600.0).astype(np.float32)
+        fut_dp_v = dp_ok.astype(np.float32)
+
         return {
             "t_hist": torch.from_numpy(t_h.copy()),
             "u_hist": torch.from_numpy(u_h.copy()),
@@ -1060,6 +1137,10 @@ class V10CompactDataset(Dataset):
             "u_max": torch.tensor(float(self.u_max[i]), dtype=torch.float32),
             "fut_c1_o2_delta": torch.from_numpy(fut_o2_d),
             "fut_c1_o2_valid": torch.from_numpy(fut_o2_v),
+            "fut_lmax_delta": torch.from_numpy(fut_lmax_d),
+            "fut_lmax_valid": torch.from_numpy(fut_lmax_v),
+            "fut_dp_delta": torch.from_numpy(fut_dp_d),
+            "fut_dp_valid": torch.from_numpy(fut_dp_v),
             "ts": torch.tensor(self.times[i].value, dtype=torch.int64),
         }
 
@@ -1187,7 +1268,12 @@ def load_v10_data(
     kinetics_alpha_temp: float = 0.22,
     kinetics_alpha_o2: float = 0.22,
     kinetics_gamma_dead: float = 0.45,
+    o2_burst_rise_s: float = 90.0,
+    o2_burst_decay_s: float = 360.0,
     use_aux_o2_head: bool = True,
+    use_global_precursor_ch: bool = False,
+    use_aux_lmax_head: bool = False,
+    use_aux_dp_head: bool = False,
     coal_gain_c_per_tph: float = 15.0,
     coal_tau_s: float = 200.0,
     coal_dead_s: float = 30.0,
@@ -1379,7 +1465,12 @@ def load_v10_data(
         kinetics_alpha_o2=eff_alpha_o2,
         kinetics_gamma_dead=kinetics_gamma_dead,
         enable_o2_burst_prior=eff_enable_o2_burst,
+        o2_burst_rise_s=max(float(o2_burst_rise_s), 5.0),
+        o2_burst_decay_s=max(float(o2_burst_decay_s), 15.0),
         use_aux_o2_head=eff_use_aux_o2,
+        use_global_precursor_ch=bool(use_global_precursor_ch),
+        use_aux_lmax_head=bool(use_aux_lmax_head),
+        use_aux_dp_head=bool(use_aux_dp_head),
         heat_balance_beta=hb_beta,
         coal_mean_tph=float(np.nanmean(coal[train_mask])),
         coal_scale_tph=max(float(np.nanstd(coal[train_mask])), 1e-3),
@@ -1549,9 +1640,15 @@ def virtual_physics_audit(
             "prob_shift_l1": round(float(np.abs(r_o["scenario_probs"] - r_base["scenario_probs"]).sum()), 4),
         }
     if bool(getattr(cfg, "use_o2_sensor", True)):
+        b_rise = max(float(getattr(cfg, "o2_burst_rise_s", 90.0)), 5.0)
+        b_decay = max(float(getattr(cfg, "o2_burst_decay_s", 360.0)), 15.0)
+        b_peak_s = b_rise * math.log(1.0 + b_decay / b_rise)
+        check_key = "d_1m" if b_decay <= 180.0 else "d_3m"
         o2_check["mode"] = "with_o2_sensor"
+        o2_check["o2_burst_peak_s"] = round(float(b_peak_s), 1)
+        o2_check["sign_check_horizon"] = check_key
         o2_check["pass_short_term_sign"] = bool(
-            o2_check["plunge_1m"]["d_3m"] > 0.0 and o2_check["surge_2m"]["d_3m"] < 0.0
+            o2_check["plunge_1m"][check_key] > 0.0 and o2_check["surge_2m"][check_key] < 0.0
         )
         if model.raw_o2_burst_gain is not None:
             o2_check["learned_o2_burst_gain_c_per_pct"] = round(
@@ -1598,6 +1695,8 @@ def evaluate_v10_split(
     }
     es_list, best5_sq, map_sq, pmean_sq = [], [], [], []
     map_p2p_l, true_p2p_l, div_l, d2_free_l, d2_u_l, ent_l = [], [], [], [], [], []
+    lmax_5m_sq_sum, lmax_5m_cnt = 0.0, 0.0
+    dp_5m_sq_sum, dp_5m_cnt = 0.0, 0.0
     nan_count = 0
 
     for batch in loader:
@@ -1620,6 +1719,19 @@ def evaluate_v10_split(
         out = model(t_h, u_h, af_h, aux, o2_d, candidate_future_coal=fc)
         for key in ("free_scenarios_c", "scenario_probs", "step_response_full", "free_delta_c"):
             nan_count += int((~torch.isfinite(out[key])).sum().item())
+
+        if "aux_fut_lmax_delta" in out and "fut_lmax_delta" in batch:
+            lm_t = batch["fut_lmax_delta"].to(device)[:, 19]
+            lm_v = batch["fut_lmax_valid"].to(device)[:, 19]
+            lm_p = out["aux_fut_lmax_delta"][:, 19]
+            lmax_5m_sq_sum += float(((lm_p - lm_t).square() * lm_v).sum().item())
+            lmax_5m_cnt += float(lm_v.sum().item())
+        if "aux_fut_dp_delta" in out and "fut_dp_delta" in batch:
+            dp_t = batch["fut_dp_delta"].to(device)[:, 19]
+            dp_v = batch["fut_dp_valid"].to(device)[:, 19]
+            dp_p = out["aux_fut_dp_delta"][:, 19]
+            dp_5m_sq_sum += float(((dp_p - dp_t).square() * dp_v).sum().item())
+            dp_5m_cnt += float(dp_v.sum().item())
 
         # 纯反事实自由轨迹真值 y_free_obs = y_true - forced_delta_c
         y_free_obs = y_true - out["forced_delta_c"]
@@ -1738,6 +1850,19 @@ def evaluate_v10_split(
         else float("nan")
     )
 
+    # V10.2 底部 (<880℃) 与峰值 (>920℃) 专项诊断指标（+5min = 第 20 步, 索引 19）
+    t_true_5m = cur + truth[:, 19]
+    t_cl_5m = cur + sim_cl_delta[:, 19]
+    t_p10_5m = t_cl_5m - arr["lower_spread"][:, 19]
+    m_bot = t_true_5m < 880.0
+    m_pre_bot = (cur >= 880.0) & (t_true_5m < 880.0)
+    m_peak = t_true_5m > 920.0
+    bot_bias_5m = float(np.mean(t_cl_5m[m_bot] - t_true_5m[m_bot])) if m_bot.any() else float("nan")
+    bot_rmse_5m = float(np.sqrt(np.mean((t_cl_5m[m_bot] - t_true_5m[m_bot]) ** 2))) if m_bot.any() else float("nan")
+    bot_mean_rec = float(np.mean(t_cl_5m[m_pre_bot] < 880.0)) if m_pre_bot.any() else float("nan")
+    bot_p10_rec = float(np.mean(t_p10_5m[m_pre_bot] < 880.0)) if m_pre_bot.any() else float("nan")
+    peak_rmse_5m = float(np.sqrt(np.mean((t_cl_5m[m_peak] - t_true_5m[m_peak]) ** 2))) if m_peak.any() else float("nan")
+
     metrics = {
         "samples": int(len(truth)),
         "free_energy_score": round(float(sum(es_list) / max(len(truth), 1)), 4),
@@ -1760,6 +1885,13 @@ def evaluate_v10_split(
         "cl_turn_2steps": round(float(cl_kpi["turn_within_2steps_fraction"] or 0.0), 4),
         "cl_body_p2p": round(float(cl_kpi["body_p2p_ratio"]), 4),
         "cl_p10_p90_cov": round(float(q_cov_cl["p10_p90_coverage"]), 4),
+        "bot880_5m_bias_c": round(bot_bias_5m, 3) if math.isfinite(bot_bias_5m) else None,
+        "bot880_5m_rmse_c": round(bot_rmse_5m, 3) if math.isfinite(bot_rmse_5m) else None,
+        "bot880_5m_mean_recall": round(bot_mean_rec, 4) if math.isfinite(bot_mean_rec) else None,
+        "bot880_5m_p10_recall": round(bot_p10_rec, 4) if math.isfinite(bot_p10_rec) else None,
+        "peak920_5m_rmse_c": round(peak_rmse_5m, 3) if math.isfinite(peak_rmse_5m) else None,
+        "aux_lmax_5m_rmse_c": round(math.sqrt(lmax_5m_sq_sum / lmax_5m_cnt), 2) if lmax_5m_cnt > 0 else None,
+        "aux_dp_5m_rmse_pa": round(math.sqrt(dp_5m_sq_sum / dp_5m_cnt), 2) if dp_5m_cnt > 0 else None,
         "best_of_5_rmse_c": round(float(np.sqrt(np.mean(np.concatenate(best5_sq)))), 4),
         "map_scenario_rmse_c": round(float(np.sqrt(np.mean(np.concatenate(map_sq)))), 4),
         "prob_mean_rmse_c": round(float(np.sqrt(np.mean(np.concatenate(pmean_sq)))), 4),
@@ -1802,7 +1934,12 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
         kinetics_alpha_temp=float(args.alpha_temp),
         kinetics_alpha_o2=float(args.alpha_o2),
         kinetics_gamma_dead=float(args.gamma_dead),
+        o2_burst_rise_s=float(getattr(args, "o2_burst_rise_s", 90.0)),
+        o2_burst_decay_s=float(getattr(args, "o2_burst_decay_s", 360.0)),
         use_aux_o2_head=float(args.aux_o2_weight) > 0.0,
+        use_global_precursor_ch=bool(getattr(args, "use_global_precursors", False)),
+        use_aux_lmax_head=float(getattr(args, "aux_lmax_weight", 0.0)) > 0.0,
+        use_aux_dp_head=float(getattr(args, "aux_dp_weight", 0.0)) > 0.0,
         coal_gain_c_per_tph=float(getattr(args, "coal_gain", 15.0)),
         coal_tau_s=float(getattr(args, "coal_tau", 200.0)),
         coal_dead_s=float(getattr(args, "coal_dead", 30.0)),
@@ -1880,10 +2017,16 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
     started = time.time()
     cl_reg_w = float(args.cl_reg_weight)
     aux_o2_w = float(args.aux_o2_weight) if cfg.use_o2_sensor else 0.0
+    aux_lmax_w = float(getattr(args, "aux_lmax_weight", 0.0))
+    aux_dp_w = float(getattr(args, "aux_dp_weight", 0.0))
+    bot_thresh_c = float(getattr(args, "bottom_thresh_c", 885.0))
+    bot_sample_boost = max(0.0, float(getattr(args, "bottom_sample_boost", 0.0)))
+    bot_asym_w = max(0.0, float(getattr(args, "bottom_asym_weight", 0.0)))
+    p10_bot_boost = max(0.0, float(getattr(args, "p10_bottom_boost", 0.0)))
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        tot_loss, tot_es, tot_o2, tot_q, tot_cl = 0.0, 0.0, 0.0, 0.0, 0.0
+        tot_loss, tot_es, tot_o2, tot_q, tot_cl, tot_aux_g, tot_bot = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         n_seen = 0
         cur_lr = float(opt.param_groups[0]["lr"])
 
@@ -1897,24 +2040,39 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
             cc = batch["cur_u"].to(device, non_blocking=True)
             fc = batch["fut_u"].to(device, non_blocking=True)
             spf = batch["fut_sp"].to(device, non_blocking=True)
-            y_true = (batch["fut_t"].to(device, non_blocking=True) - ct[:, None]).float()
+            fut_t_abs = batch["fut_t"].to(device, non_blocking=True).float()
+            y_true = fut_t_abs - ct[:, None]
             is_auto = batch["is_full_auto"].to(device, non_blocking=True) > 0.5
 
             out = model(t_h, u_h, af_h, aux, o2_d, candidate_future_coal=fc)
 
-            # 1) 核心目标：100% 全样本反事实自由轨迹 Energy Score（完全免疫手动干预污染，直击 MPC 真实输入）
+            # 1) 核心目标：100% 全样本反事实自由轨迹 Energy Score（可选轻度低温底部窗口加权）
+            # 公式: w_samp = 1 + boost * I(min_k T_true_abs(k) < T_bot)
             y_free_obs = y_true - out["forced_delta_c"].detach()
-            es_dict = es_loss_fn(out["free_scenarios_c"], out["scenario_probs"], y_free_obs)
+            if bot_sample_boost > 0.0:
+                min_fut_t = fut_t_abs.min(dim=1).values
+                sw_all = 1.0 + bot_sample_boost * (min_fut_t < bot_thresh_c).float()
+            else:
+                sw_all = None
+            es_dict = es_loss_fn(out["free_scenarios_c"], out["scenario_probs"], y_free_obs, sample_weights=sw_all)
             l_es = es_dict["energy_score"]
 
-            # 2) 非交叉光滑风险带校准（detach 主期望轨，绝不干扰主预测）
+            # 2) 非交叉光滑风险带校准（detach 主期望轨；可选低温下穿区额外强化 P10 下包络防盲目乐观）
             fm_d = out["free_delta_c"].detach()
+            q10_free = fm_d - out["lower_spread_c"]
             l_q = pinball_quantile_loss(
-                fm_d - out["lower_spread_c"], fm_d, fm_d + out["upper_spread_c"], y_free_obs,
+                q10_free, fm_d, fm_d + out["upper_spread_c"], y_free_obs,
                 weights=es_loss_fn.horizon_weights, include_q50=False,
             )
+            if p10_bot_boost > 0.0:
+                # 仅强化真实进入低温区时 P10 仍高估（y_free_obs < q10_free）的下尾漏报，不干扰中位数与 P90
+                bot_gate = torch.sigmoid((bot_thresh_c - fut_t_abs) / 4.0)  # [B, H]
+                err_q10 = y_free_obs - q10_free
+                pinball_10 = torch.maximum(0.10 * err_q10, (0.10 - 1.0) * err_q10)
+                w_h = es_loss_fn.horizon_weights[None, :]
+                l_q = l_q + p10_bot_boost * (pinball_10 * bot_gate * w_h).sum() / (bot_gate * w_h).sum().clamp_min(1.0)
 
-            # 3) 未来 15min C1_O2 锁相多任务辅助监督（推理零开销）
+            # 3) 未来 15min 物理先导全局多任务辅助监督（100% 全局样本，波峰+波谷共同受益，推理零额外输入依赖）
             if aux_o2_w > 0.0 and "aux_fut_o2_delta" in out:
                 f_o2_d = batch["fut_c1_o2_delta"].to(device, non_blocking=True)
                 f_o2_v = batch["fut_c1_o2_valid"].to(device, non_blocking=True)
@@ -1923,7 +2081,30 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 l_o2 = torch.tensor(0.0, device=device)
 
-            # 4) 可选全自动多情景闭环 Energy Score 对齐（严格仅在 is_auto 样本上计算，彻底免疫 24% 手动样本污染）
+            l_aux_g = torch.tensor(0.0, device=device)
+            if aux_lmax_w > 0.0 and "aux_fut_lmax_delta" in out:
+                f_lm_d = batch["fut_lmax_delta"].to(device, non_blocking=True)
+                f_lm_v = batch["fut_lmax_valid"].to(device, non_blocking=True)
+                # 归一化至 ℃/10 量纲，使 SmoothL1 量级与主 Loss 匹配
+                lm_err = F.smooth_l1_loss(out["aux_fut_lmax_delta"] / 10.0, f_lm_d / 10.0, reduction="none", beta=2.0)
+                l_aux_g = l_aux_g + aux_lmax_w * (lm_err * f_lm_v).sum() / f_lm_v.sum().clamp_min(1.0)
+            if aux_dp_w > 0.0 and "aux_fut_dp_delta" in out:
+                f_dp_d = batch["fut_dp_delta"].to(device, non_blocking=True)
+                f_dp_v = batch["fut_dp_valid"].to(device, non_blocking=True)
+                dp_err = F.smooth_l1_loss(out["aux_fut_dp_delta"] / 25.0, f_dp_d / 25.0, reduction="none", beta=2.0)
+                l_aux_g = l_aux_g + aux_dp_w * (dp_err * f_dp_v).sum() / f_dp_v.sum().clamp_min(1.0)
+
+            # 3b) 底部非对称过估计单边罚项（仅罚真实跌入低温区且预测偏高：max(0, T_hat - T_true)）
+            # 公式: L_bot = sum(σ((T_bot - T_true)/4) * w_h * SmoothL1(max(0, pred - truth))) / sum(σ * w_h)
+            if bot_asym_w > 0.0:
+                bot_gate = torch.sigmoid((bot_thresh_c - fut_t_abs) / 4.0)  # [B, H]
+                w_h = es_loss_fn.horizon_weights[None, :]
+                over_free = (out["free_delta_c"] - y_free_obs).clamp_min(0.0)
+                l_bot = (F.smooth_l1_loss(over_free, torch.zeros_like(over_free), reduction="none", beta=12.0) * bot_gate * w_h).sum() / (bot_gate * w_h).sum().clamp_min(1.0)
+            else:
+                l_bot = torch.tensor(0.0, device=device)
+
+            # 4) 可选全自动多情景闭环 Energy Score 对齐（严格仅在 is_auto 样本上计算，彻底免疫手动样本污染）
             if cl_reg_w > 0.0 and is_auto.any():
                 sc_a = out["free_scenarios_c"][is_auto]  # [Ba, K, H]
                 ba, k_num, h_len = sc_a.shape
@@ -1943,18 +2124,26 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
                 sim_t_k = sim_t_all.view(ba, k_num, h_len)
                 sim_u_k = sim_u_all.view(ba, k_num, h_len)
                 pr_a = out["scenario_probs"][is_auto]
-                l_cl_es = es_loss_fn(sim_t_k, pr_a, y_true[is_auto])["energy_score"]
+                sw_a = sw_all[is_auto] if sw_all is not None else None
+                l_cl_es = es_loss_fn(sim_t_k, pr_a, y_true[is_auto], sample_weights=sw_a)["energy_score"]
                 sim_t_mean = (pr_a[:, :, None] * sim_t_k).sum(dim=1)
                 w_h = es_loss_fn.horizon_weights[None, :]
                 l_cl_mean = (F.smooth_l1_loss(sim_t_mean, y_true[is_auto], reduction="none", beta=8.0) * w_h).mean()
                 sim_u_mean = (pr_a[:, :, None] * sim_u_k).sum(dim=1)
                 l_cl_u = F.smooth_l1_loss(sim_u_mean, fc[is_auto], beta=1.0)
                 l_cl = l_cl_es + 0.35 * l_cl_mean + 0.5 * l_cl_u
+                if bot_asym_w > 0.0:
+                    bg_a = torch.sigmoid((bot_thresh_c - fut_t_abs[is_auto]) / 4.0)
+                    over_cl = (sim_t_mean - y_true[is_auto]).clamp_min(0.0)
+                    l_bot = 0.5 * l_bot + 0.5 * (
+                        (F.smooth_l1_loss(over_cl, torch.zeros_like(over_cl), reduction="none", beta=12.0) * bg_a * w_h).sum()
+                        / (bg_a * w_h).sum().clamp_min(1.0)
+                    )
             else:
                 l_cl = torch.tensor(0.0, device=device)
 
             free_w = max(0.25, 1.0 - 0.5 * cl_reg_w)
-            loss = free_w * l_es + cl_reg_w * l_cl + 0.25 * l_q + aux_o2_w * l_o2
+            loss = free_w * l_es + cl_reg_w * l_cl + 0.25 * l_q + aux_o2_w * l_o2 + l_aux_g + bot_asym_w * l_bot
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -1966,6 +2155,8 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
             tot_o2 += float(l_o2.item()) * bsz
             tot_q += float(l_q.item()) * bsz
             tot_cl += float(l_cl.item()) * bsz
+            tot_aux_g += float(l_aux_g.item()) * bsz
+            tot_bot += float(l_bot.item()) * bsz
             n_seen += bsz
 
         sched.step()
@@ -1977,11 +2168,16 @@ def train_v10_plan_a(args: argparse.Namespace) -> dict[str, Any]:
             "train_loss": round(tot_loss / denom, 4),
             "train_es": round(tot_es / denom, 4),
             "train_o2": round(tot_o2 / denom, 4),
+            "train_aux_g": round(tot_aux_g / denom, 4),
+            "train_bot": round(tot_bot / denom, 4),
             "dev_free_es": dev_m["free_energy_score"],
             "dev_free_w_rmse": dev_m["free_w_rmse"],
             "dev_cl_w_rmse": dev_m["cl_w_rmse"],
             "dev_cl_auto": dev_m["cl_auto_w_rmse"],
             "dev_cl_r": dev_m["cl_r"],
+            "dev_bot880_bias": dev_m["bot880_5m_bias_c"],
+            "dev_bot880_p10_rec": dev_m["bot880_5m_p10_recall"],
+            "dev_peak920_rmse": dev_m["peak920_5m_rmse_c"],
             "dev_entropy": dev_m["scenario_prob_entropy"],
             "dev_d2_free": dev_m["mean_abs_d2_free_c"],
             "elapsed_s": round(time.time() - started, 1),
@@ -2060,7 +2256,22 @@ def main() -> None:
     p.add_argument("--alpha-temp", type=float, default=0.20, help="温度动力学敏感系数 alpha_T >= 0")
     p.add_argument("--alpha-o2", type=float, default=0.20, help="氧量动力学敏感系数 alpha_O2 >= 0")
     p.add_argument("--gamma-dead", type=float, default=0.45, help="纯滞后动力学联动系数 gamma_theta >= 0")
+    p.add_argument("--o2-burst-rise-s", type=float, default=90.0, help="C1_O2 爆燃脉冲上升时间常数 τ_rise (s)，默认 90s（快爆燃厂可配 35s）")
+    p.add_argument("--o2-burst-decay-s", type=float, default=360.0, help="C1_O2 爆燃脉冲衰减时间常数 τ_decay (s)，默认 360s（快爆燃厂可配 110s）")
     p.add_argument("--aux-o2-weight", type=float, default=0.15, help="未来 15m C1_O2 锁相辅助损失权重")
+    p.add_argument("--use-global-precursors", action="store_true",
+                   help="V10.2 开启全局物理先导通道（补齐 decompose_press、阶梯炉最高健康温 ladder_max 及其 3m 斜率）")
+    p.add_argument("--aux-lmax-weight", type=float, default=0.0,
+                   help="V10.2 全局多任务辅助 Loss：未来 15m 阶梯炉最高健康温 ΔT_lad_max 监督权重（推荐 0.35）")
+    p.add_argument("--aux-dp-weight", type=float, default=0.0,
+                   help="V10.2 全局多任务辅助 Loss：未来 15m 分解炉出口压力 ΔP_fjl 监督权重（推荐 0.20）")
+    p.add_argument("--bottom-thresh-c", type=float, default=885.0, help="V10.2 低温底部关注阈值 (℃)，默认 885℃")
+    p.add_argument("--bottom-sample-boost", type=float, default=0.0,
+                   help="V10.2 低温底部窗口 Energy Score 额外加权倍率（如 1.2，0 为关闭）")
+    p.add_argument("--bottom-asym-weight", type=float, default=0.0,
+                   help="V10.2 低温底部非对称过估计单边罚项权重（如 0.25，0 为关闭）")
+    p.add_argument("--p10-bottom-boost", type=float, default=0.0,
+                   help="V10.2 低温底部 P10 下包络 Pinball 额外权重（如 1.5，0 为关闭）")
     p.add_argument("--cl-reg-weight", type=float, default=0.0, help="可选全自动多情景闭环 EnergyScore 权重（默认 0.0）")
     p.add_argument("--es-beta", type=float, default=1.0, help="Energy Score 多样性排斥系数（1.0 为严格固有评分规则）")
     p.add_argument("--coal-gain", type=float, default=15.0, help="尾煤稳态增益 K_u (℃/(t/h))，由现场辨识或热平衡初估确定")

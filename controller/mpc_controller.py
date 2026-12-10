@@ -84,6 +84,9 @@ class MPCConfig:
     under_huber_delta_c: float = 25.0   # 欠温越界 Huber 线性化阈值 (℃)：保障 855~880℃ 完整二次防灭火，同时杜绝 650~760℃ 外推低谷劫持 CVaR
     risk_beta: float = 0.00008          # 温和 Entropic/CVaR 温度系数，保证 β*L_zone ∈ [0, 3] 避免 100% 单剧本赢者通吃
     risk_weight: float = 0.15
+    risk_weight_low: float | None = None   # 可选欠温侧独立 CVaR 风险权重（None 时回退 risk_weight，保持多厂向后兼容）
+    risk_weight_high: float | None = None  # 可选超温侧独立 CVaR 风险权重（None 时回退 risk_weight，保持多厂向后兼容）
+    temp_low_margin_c: float = 0.0         # 欠温走廊提前护栏裕度 (℃)：实际软下限 = min(temp_low + margin, SP - 2.0)，>= temp_low
     mean_zone_weight: float = 3.0       # 期望闭环轨迹（绿线）走廊护栏权重：禁止为防小概率超温把主流绿线砸穿 880℃
     horizon_decay: float = 0.025        # 全 15min 视野温和衰减，兼顾近中期削峰与 10~15m 滞后冷量防欠温
     pred_filter_alpha: float = 0.55
@@ -324,7 +327,22 @@ class V9ScenarioMPCController:
         self._prev_u_cmd: float | None = None
         self._prev_sr: np.ndarray | None = None
 
-    def _scenario_cost_and_grad(
+    def _effective_temp_low(self, sp_seq: np.ndarray) -> np.ndarray | float:
+        """计算含提前护栏裕度的实际欠温软下限 T_lo_eff (℃)。
+
+        公式:
+            T_lo_eff = max(T_lo, min(T_lo + temp_low_margin_c, SP - 2.0))
+        当 temp_low_margin_c <= 0 时严格退化为标量 T_lo，保证存量厂零改动。
+        """
+        cfg = self.cfg
+        if float(cfg.temp_low_margin_c) > 0.0:
+            return np.maximum(
+                float(cfg.temp_low_c),
+                np.minimum(float(cfg.temp_low_c) + float(cfg.temp_low_margin_c), sp_seq - 2.0),
+            )
+        return float(cfg.temp_low_c)
+
+    def _scenario_cost_and_grad_split(
         self,
         du_seq: np.ndarray,
         t_free_abs: np.ndarray,
@@ -336,14 +354,10 @@ class V9ScenarioMPCController:
         prev_du: float,
         block_steps: np.ndarray | None = None,
         move_gain_scale: float = 1.0,
-    ) -> tuple[float, float, np.ndarray, np.ndarray]:
-        """计算单条情景下的 (追踪+动作+硬限幅代价, 工艺走廊越界风险代价) 及各自对决策变量的解析梯度。
+    ) -> tuple[float, float, float, np.ndarray, np.ndarray, np.ndarray]:
+        """计算单条情景下的 (基础代价, 欠温越界代价, 超温越界代价) 及各自对决策变量的解析梯度。
 
-        支持均匀步长 (block_steps=None) 与多尺度 Move Blocking (du_seq 为各块等速率每拍增量 v_b, 单位 t/h per dt_s)：
-            T_hat = T_free + A_eff @ v                                     # [P] (℃)
-            L_track = (1/P) * sum_i q_i * w_track * (T_hat_i - SP_i)^2
-            L_zone  = (1/P) * sum_i q_i * (w_high * φ_δ(ReLU(T_hat_i - T_hi)) + w_low * ReLU(T_lo - T_hat_i)^2)
-            L_move  = (1/N_tot) * sum_b n_b * w_move_eff * v_b^2 + (1/B) * w_accel_eff * ||D v||^2
+        分离欠温 L_zone_low 与超温 L_zone_high，使得上层可分别施加非对称 CVaR 风险权重 (risk_weight_low / risk_weight_high)。
         """
         cfg = self.cfg
         p_len, m_len = dyn_mat.shape
@@ -352,12 +366,6 @@ class V9ScenarioMPCController:
         inv_m = 1.0 / float(m_len)
         blk_w = np.ones(m_len, dtype=np.float64) if block_steps is None else np.asarray(block_steps, dtype=np.float64)
         inv_tot_steps = 1.0 / max(float(np.sum(blk_w)), 1.0)
-        # 时间尺度不变性换算因子 r = model_dt_s / dt_s (15s->1.0, 5s->3.0)
-        # 公式:
-        #   一阶爬坡速率 u' ≈ Δu / Δt  => Δu_5s = Δu_15s / r   => ||Δu||^2 缩 r^2 倍，乘 r^2 保持速度阻尼不变
-        #   二阶加速度   u'' ≈ d2u / Δt^2 => d2u_5s = d2u_15s / r^2 => ||d2u||^2 缩 r^4 倍，乘 r^4 保持加速度平滑不变
-        #   当启用 adapt_move_damping 时，再乘以实时动态矩阵能量比 move_gain_scale = ||A||_Q^2 / ||A_nom||_Q^2，
-        #   防止低温慢燃烧导致 A 缩小时在固定 R 下加煤保守，同时在高温快燃烧时自动加强阻尼防过冲。
         rate_ratio = float(cfg.model_dt_s) / max(float(cfg.dt_s), 1e-3)
         w_move_eff = float(cfg.w_move) * (rate_ratio ** 2) * float(move_gain_scale)
         w_accel_eff = float(cfg.w_accel) * (rate_ratio ** 4) * float(move_gain_scale)
@@ -370,16 +378,19 @@ class V9ScenarioMPCController:
         l_track = inv_p * cfg.w_track * float(np.dot(q, err * err))
         g_t_track = (2.0 * inv_p * cfg.w_track) * (q * err)  # [P]
 
-        # 3. 双侧平滑 Huber 截断非对称工艺安全走廊：
-        #    - 超温 (>T_hi) 采用 φ_{δ_hi} 截断，兼顾真实超温控温力度与防极小概率 1000+℃ 尖峰平方爆炸；
-        #    - 欠温 (<T_lo) 采用 φ_{δ_lo} 截断，保障 855~880℃ 完整二次防灭火，同时彻底杜绝 650~760℃ 外推低谷劫持 CVaR。
+        # 3. 双侧平滑 Huber 截断非对称工艺安全走廊（含欠温提前护栏 T_lo_eff）：
+        #    - 超温 (>T_hi) 采用 φ_{δ_hi} 截断；
+        #    - 欠温 (<T_lo_eff) 采用 φ_{δ_lo} 截断，其中 T_lo_eff = max(T_lo, min(T_lo + margin, SP - 2.0))。
         # 公式: φ_δ(e) = e^2 (e <= δ), 2δe - δ^2 (e > δ); φ_δ'(e) = 2*min(e, δ)  (C^1 光滑严格凸)
+        eff_temp_low = self._effective_temp_low(sp_seq)
         over = np.maximum(0.0, t_hat - cfg.temp_high_c)
-        under = np.maximum(0.0, cfg.temp_low_c - t_hat)
+        under = np.maximum(0.0, eff_temp_low - t_hat)
         over_cost, over_grad = _huber_hinge_cost_and_grad(over, float(cfg.over_huber_delta_c))
         under_cost, under_grad = _huber_hinge_cost_and_grad(under, float(cfg.under_huber_delta_c))
-        l_zone = inv_p * float(np.dot(q, cfg.w_high * over_cost + cfg.w_low * under_cost))
-        g_t_zone = (2.0 * inv_p) * q * (cfg.w_high * over_grad - cfg.w_low * under_grad)  # [P]
+        l_zone_low = inv_p * float(np.dot(q, cfg.w_low * under_cost))
+        l_zone_high = inv_p * float(np.dot(q, cfg.w_high * over_cost))
+        g_t_zone_low = (-2.0 * inv_p) * q * (cfg.w_low * under_grad)   # [P]
+        g_t_zone_high = (2.0 * inv_p) * q * (cfg.w_high * over_grad)   # [P]
 
         # 4. 煤量阻尼与二阶加速度平滑项（耦合上一拍 prev_du，防止相邻采样周期高频翻转）
         l_move = inv_tot_steps * w_move_eff * float(np.dot(blk_w, du_seq * du_seq))
@@ -408,8 +419,43 @@ class V9ScenarioMPCController:
         else:
             l_bound = 0.0
 
-        g_du_zone = dyn_mat.T @ g_t_zone
-        return (l_track + l_move + l_bound), l_zone, g_du_base, g_du_zone
+        g_du_zone_low = dyn_mat.T @ g_t_zone_low
+        g_du_zone_high = dyn_mat.T @ g_t_zone_high
+        return (l_track + l_move + l_bound), l_zone_low, l_zone_high, g_du_base, g_du_zone_low, g_du_zone_high
+
+    def _scenario_cost_and_grad(
+        self,
+        du_seq: np.ndarray,
+        t_free_abs: np.ndarray,
+        sp_seq: np.ndarray,
+        dyn_mat: np.ndarray,
+        cur_coal: float,
+        u_min: float,
+        u_max: float,
+        prev_du: float,
+        block_steps: np.ndarray | None = None,
+        move_gain_scale: float = 1.0,
+    ) -> tuple[float, float, np.ndarray, np.ndarray]:
+        """计算单条情景下的 (追踪+动作+硬限幅代价, 工艺走廊越界风险代价) 及各自对决策变量的解析梯度。"""
+        l_base, l_z_low, l_z_high, g_base, g_z_low, g_z_high = self._scenario_cost_and_grad_split(
+            du_seq, t_free_abs, sp_seq, dyn_mat, cur_coal, u_min, u_max, prev_du,
+            block_steps=block_steps, move_gain_scale=move_gain_scale,
+        )
+        return l_base, (l_z_low + l_z_high), g_base, (g_z_low + g_z_high)
+
+    def _cvar_logsumexp(self, probs: np.ndarray, costs: np.ndarray) -> tuple[float, np.ndarray]:
+        """数值稳定 LogSumExp 计算平滑 Entropic/CVaR 风险代价与各情景梯度权重。"""
+        cfg = self.cfg
+        if cfg.risk_beta > 1e-8:
+            log_p = np.log(np.maximum(probs, 1e-12))
+            scaled = log_p + cfg.risk_beta * costs
+            m_max = float(np.max(scaled))
+            w_unnorm = np.exp(scaled - m_max)
+            z_sum = float(np.sum(w_unnorm))
+            l_cvar = (m_max + math.log(max(z_sum, 1e-12))) / cfg.risk_beta
+            risk_weights = w_unnorm / max(z_sum, 1e-12)
+            return l_cvar, risk_weights
+        return float(np.dot(probs, costs)), probs
 
     def _combine_scenarios_risk(
         self,
@@ -418,33 +464,53 @@ class V9ScenarioMPCController:
         zone_costs: np.ndarray,
         base_grads: list[np.ndarray],
         zone_grads: list[np.ndarray],
+        zone_low_costs: np.ndarray | None = None,
+        zone_high_costs: np.ndarray | None = None,
+        zone_low_grads: list[np.ndarray] | None = None,
+        zone_high_grads: list[np.ndarray] | None = None,
     ) -> tuple[float, list[np.ndarray]]:
         """融合随机期望代价与平滑 Entropic/CVaR 鲁棒越界风险代价，返回总损失与各情景梯度权重。
 
-        公式:
-            L_exp  = sum_m pi_m * (L_base^{(m)} + L_zone^{(m)})
-            L_cvar = (1/β) * log( sum_m pi_m * exp(β * L_zone^{(m)}) )
-            L_tot  = L_exp + ρ * L_cvar
-            ∂L_cvar / ∂L_zone^{(m)} = softmax_m(log(pi_m) + β * L_zone^{(m)})
+        公式（对称模式 ρ_lo == ρ_hi）:
+            L_tot = L_exp + ρ * (1/β) * log( sum_m pi_m * exp(β * L_zone^{(m)}) )
+        公式（非对称防灭火模式 ρ_lo != ρ_hi）:
+            L_tot = L_exp + ρ_lo * L_cvar(L_zone_low) + ρ_hi * L_cvar(L_zone_high)
         """
         cfg = self.cfg
-        l_exp = float(np.dot(probs, base_costs + zone_costs))
+        rw_low = float(cfg.risk_weight if cfg.risk_weight_low is None else cfg.risk_weight_low)
+        rw_high = float(cfg.risk_weight if cfg.risk_weight_high is None else cfg.risk_weight_high)
 
-        if cfg.risk_weight > 0.0 and len(probs) > 1:
-            if cfg.risk_beta > 1e-8:
-                # 数值稳定 LogSumExp 计算平滑 CVaR 风险权重
-                log_p = np.log(np.maximum(probs, 1e-12))
-                scaled = log_p + cfg.risk_beta * zone_costs
-                m_max = float(np.max(scaled))
-                w_unnorm = np.exp(scaled - m_max)
-                z_sum = float(np.sum(w_unnorm))
-                l_cvar = (m_max + math.log(max(z_sum, 1e-12))) / cfg.risk_beta
-                risk_weights = w_unnorm / max(z_sum, 1e-12)
-            else:
-                l_cvar = float(np.dot(probs, zone_costs))
-                risk_weights = probs
-            l_total = l_exp + cfg.risk_weight * l_cvar
-            eff_zone_w = probs + cfg.risk_weight * risk_weights
+        if (
+            abs(rw_low - rw_high) > 1e-9
+            and zone_low_costs is not None
+            and zone_high_costs is not None
+            and zone_low_grads is not None
+            and zone_high_grads is not None
+        ):
+            l_exp = float(np.dot(probs, base_costs + zone_low_costs + zone_high_costs))
+            l_total = l_exp
+            eff_low_w = probs.copy()
+            eff_high_w = probs.copy()
+            if len(probs) > 1:
+                if rw_low > 0.0:
+                    l_cvar_lo, w_lo = self._cvar_logsumexp(probs, zone_low_costs)
+                    l_total += rw_low * l_cvar_lo
+                    eff_low_w = eff_low_w + rw_low * w_lo
+                if rw_high > 0.0:
+                    l_cvar_hi, w_hi = self._cvar_logsumexp(probs, zone_high_costs)
+                    l_total += rw_high * l_cvar_hi
+                    eff_high_w = eff_high_w + rw_high * w_hi
+            combined_grads = [
+                probs[m] * base_grads[m] + eff_low_w[m] * zone_low_grads[m] + eff_high_w[m] * zone_high_grads[m]
+                for m in range(len(probs))
+            ]
+            return l_total, combined_grads
+
+        l_exp = float(np.dot(probs, base_costs + zone_costs))
+        if rw_low > 0.0 and len(probs) > 1:
+            l_cvar, risk_weights = self._cvar_logsumexp(probs, zone_costs)
+            l_total = l_exp + rw_low * l_cvar
+            eff_zone_w = probs + rw_low * risk_weights
         else:
             l_total = l_exp
             eff_zone_w = probs
@@ -467,6 +533,7 @@ class V9ScenarioMPCController:
         u_max_tph: float,
         elapsed_s: float | None = None,
         update_state: bool = True,
+        use_imc_history: bool = True,
     ) -> tuple[float, dict]:
         """给定当前状态与 V9 预测输出，求解凸优化并下发第 1 步最优尾煤流量 u_next (t/h)。
 
@@ -599,7 +666,8 @@ class V9ScenarioMPCController:
         imc_offset = 0.0
         innov_rms = 0.0
         if (
-            alpha_base < 0.999
+            use_imc_history
+            and alpha_base < 0.999
             and self._prev_t_free_k is not None
             and self._prev_t_free_k.shape == t_free_raw.shape
             and self._prev_u_cmd is not None
@@ -803,31 +871,42 @@ class V9ScenarioMPCController:
 
             for gw, dm in zip(g_weights, dyn_mats):
                 base_costs = np.empty(k_use, dtype=np.float64)
-                zone_costs = np.empty(k_use, dtype=np.float64)
+                zone_low_costs = np.empty(k_use, dtype=np.float64)
+                zone_high_costs = np.empty(k_use, dtype=np.float64)
                 base_grads: list[np.ndarray] = []
-                zone_grads: list[np.ndarray] = []
+                zone_low_grads: list[np.ndarray] = []
+                zone_high_grads: list[np.ndarray] = []
 
                 if cfg.mode in ("expectation", "scenario") or tail_len == 0:
                     for m in range(k_use):
-                        bc, zc, bg, zg = self._scenario_cost_and_grad(
+                        bc, z_lo, z_hi, bg, zg_lo, zg_hi = self._scenario_cost_and_grad_split(
                             x[:m_len], t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du,
                             block_steps=block_steps, move_gain_scale=move_gain_scale,
                         )
                         base_costs[m] = bc
-                        zone_costs[m] = zc
+                        zone_low_costs[m] = z_lo
+                        zone_high_costs[m] = z_hi
                         base_grads.append(bg)
-                        zone_grads.append(zg)
-                    tot, c_grads = self._combine_scenarios_risk(probs_use, base_costs, zone_costs, base_grads, zone_grads)
+                        zone_low_grads.append(zg_lo)
+                        zone_high_grads.append(zg_hi)
+                    zone_costs = zone_low_costs + zone_high_costs
+                    zone_grads = [zone_low_grads[m] + zone_high_grads[m] for m in range(k_use)]
+                    tot, c_grads = self._combine_scenarios_risk(
+                        probs_use, base_costs, zone_costs, base_grads, zone_grads,
+                        zone_low_costs=zone_low_costs, zone_high_costs=zone_high_costs,
+                        zone_low_grads=zone_low_grads, zone_high_grads=zone_high_grads,
+                    )
                     total_obj += gw * tot
                     total_grad += gw * np.sum(c_grads, axis=0)
-                    # 期望闭环轨迹（绿线）安全走廊护栏：禁止为了对冲极小概率尾部超温，把主流预期绿线主动压出 [temp_low, temp_high]
+                    # 期望闭环轨迹（绿线）安全走廊护栏：禁止为了对冲极小概率尾部超温，把主流预期绿线主动压出 [T_lo_eff, T_hi]
                     if cfg.mean_zone_weight > 0.0 and k_use > 1:
                         t_mean_free = np.sum(probs_use[:, None] * t_free_use, axis=0)
                         t_mean_hat = t_mean_free + dm @ x[:m_len]
                         q_m = self._get_q_weights(len(t_mean_hat))
                         inv_pm = 1.0 / float(len(t_mean_hat))
+                        eff_temp_low_m = self._effective_temp_low(sp_seq)
                         m_over = np.maximum(0.0, t_mean_hat - cfg.temp_high_c)
-                        m_under = np.maximum(0.0, cfg.temp_low_c - t_mean_hat)
+                        m_under = np.maximum(0.0, eff_temp_low_m - t_mean_hat)
                         mo_cost, mo_grad = _huber_hinge_cost_and_grad(m_over, float(cfg.over_huber_delta_c))
                         mu_cost, mu_grad = _huber_hinge_cost_and_grad(m_under, float(cfg.under_huber_delta_c))
                         l_mz = inv_pm * float(np.dot(q_m, cfg.w_high * mo_cost + cfg.w_low * mu_cost))
@@ -840,15 +919,23 @@ class V9ScenarioMPCController:
                         du_m = np.empty(m_len, dtype=np.float64)
                         du_m[:shared_steps] = du_shared
                         du_m[shared_steps:] = x[shared_steps + m * tail_len : shared_steps + (m + 1) * tail_len]
-                        bc, zc, bg, zg = self._scenario_cost_and_grad(
+                        bc, z_lo, z_hi, bg, zg_lo, zg_hi = self._scenario_cost_and_grad_split(
                             du_m, t_free_use[m], sp_seq, dm, cur_coal_tph, u_min_tph, u_max_tph, self.prev_du,
                             move_gain_scale=move_gain_scale,
                         )
                         base_costs[m] = bc
-                        zone_costs[m] = zc
+                        zone_low_costs[m] = z_lo
+                        zone_high_costs[m] = z_hi
                         base_grads.append(bg)
-                        zone_grads.append(zg)
-                    tot, c_grads = self._combine_scenarios_risk(probs_use, base_costs, zone_costs, base_grads, zone_grads)
+                        zone_low_grads.append(zg_lo)
+                        zone_high_grads.append(zg_hi)
+                    zone_costs = zone_low_costs + zone_high_costs
+                    zone_grads = [zone_low_grads[m] + zone_high_grads[m] for m in range(k_use)]
+                    tot, c_grads = self._combine_scenarios_risk(
+                        probs_use, base_costs, zone_costs, base_grads, zone_grads,
+                        zone_low_costs=zone_low_costs, zone_high_costs=zone_high_costs,
+                        zone_low_grads=zone_low_grads, zone_high_grads=zone_high_grads,
+                    )
                     total_obj += gw * tot
                     for m in range(k_use):
                         total_grad[:shared_steps] += gw * c_grads[m][:shared_steps]

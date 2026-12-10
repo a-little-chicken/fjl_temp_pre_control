@@ -470,11 +470,11 @@ def evaluate_free_pk_tail(
         forced = res["temp_delta"] - res["free_mean"]
         y_free_obs = y_true - forced
         err_mean = res["free_mean"] - y_free_obs
-        sq_w_list.append(float(np.sum(w * (err_mean ** 2))))
+        sq_w_list.append(float(np.mean(w * (err_mean ** 2))))
         sq_15m_list.append(float(err_mean[-1] ** 2))
         map_idx = int(np.argmax(res["probs"]))
         err_map = res["free_scenarios"][map_idx] - y_free_obs
-        sq_map_list.append(float(np.sum(w * (err_map ** 2))))
+        sq_map_list.append(float(np.mean(w * (err_map ** 2))))
 
     return {
         "windows": int(len(origins)),

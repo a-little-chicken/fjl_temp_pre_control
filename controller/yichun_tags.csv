@@ -1,0 +1,52 @@
+序号,信号名,位号,节点,角色,单位,倍率,说明
+1,decompose_temp,PA_441PR1TT01.PV,dcs,核心目标,℃,1.0,hongshi-cement已核实「分解炉出口温度」；7d(12-01~08)P1=870.2 P50=909.0 P99=989.5，90d P50=904.3；与APC_Ftemp_PV.VALUE相关1.00000(差0.00℃)
+2,decompose_press,PA_441PR1PT02.PV,dcs,协变量,Pa,1.0,官方概念「分解炉出口压力」；7d P50=-687.1、90d P50=-799.7 Pa；与AIFJLPT01恒差-87Pa(r=0.875)，经人机确认主用PA_441PR1PT02.PV
+3,feed_set,Z_PN_761RS01KP_AO6.VALUE,dcs,操纵量,t/h,1.0,单尾煤秤给定(mv_limit_scale=1.0)；7d P50=5.06、90d P50=6.79 [0,22.71]；与APC_Ftemp_MV.VALUE相关0.99998(差0.00)
+4,feed_actual,PN_761RS01KP_AI8.PV,dcs,物理核驱动输入,t/h,1.0,hongshi-cement已核实「窑尾喂煤量」；7d P50=5.07、90d P50=6.86；与feed_set相关0.990/差-0.01 t/h
+5,wmc_high_limit,APC_Ftemp_HI.VALUE,dcs,未来已知协变量,t/h,1.0,尾煤APC总量上限(scale=1.0)；7d P50=9.0 [4.0,11.0]、90d P50=12.0 [4.17,23.0]，动态变化
+6,wmc_low_limit,APC_Ftemp_LO.VALUE,dcs,未来已知协变量,t/h,1.0,尾煤APC总量下限(scale=1.0)；7d P50=1.0 [0.2,3.0]、90d P50=2.0 [0.2,18.0]
+7,kiln_head_feed_sp,Z_PN_761RS02KP_AO6.VALUE,dcs,未来已知协变量,t/h,1.0,窑头煤给定；7d P50=12.40、90d P50=12.50 [6.0,13.5]
+8,kiln_head_feed,PN_761RS02KP_AI8.PV,dcs,协变量,t/h,1.0,hongshi-cement代理口径「头煤反馈」；7d P50=12.41、90d P50=12.51
+9,alt_fuel,NAXZTDRL011_FK.VALUE,dcs,物理核扰动输入,t/h,1.0,hongshi-cement已核实「替代燃料喂料量」；7d P50=20.00、90d P50=19.45 [0.05,22.39]；与NA_XZTDRL011_FK/AI631WF01_HZ相关0.99998
+10,c5b_valve,AI631DG03GZ01.PV,dcs,协变量,%,1.0,C5B分料阀开度反馈(开大=去分解炉生料变多/去阶梯炉变少/助燃，AF=0时100%)；7d P50=30.77、90d P50=28.94 [4.68,100.43]；与NA_631DG03_SV相关0.9978
+11,c5b_valve_sv,NA_631DG03_SV.VALUE,dcs,辅助参考,%,1.0,C5B分料阀给定/APC输出(与APC_JTL_FLF_MV完全等价，开大去分解炉生料变多)；7d P50=31.0、90d P50=29.03
+12,c5b_valve_fb,AI631DG02GZ01.PV,dcs,协变量,%,1.0,生料去分解炉锥部阀门开度反馈；7d P50=12.38、90d P50=15.17 [9.91,70.02]；与DG03构成分流配比
+13,sat_temp,PA_471CN1TT02.PV,dcs,协变量+开窑判据,℃,1.0,hongshi-cement已核实「二次风温/窑头罩温度」；7d P50=1259.8、90d P50=1244.7；1320℃量程封顶占比约2.5~4.6%
+14,tertiary_air_temp,PA_4617A1T03.PV,dcs,辅助参考,℃,1.0,hongshi-cement「三次风温」；7d P50=925.0、90d P50=886.0 [104,1051]
+15,kiln_current,NA_461MD01_I.VALUE,dcs,协变量,A,1.0,hongshi-cement已核实「窑主电机电流之和」；90d P50=902.1；已验证=AI461MD01II01+AI461MD02II01(r=0.999960，中位差0.000A)
+16,kiln_feed,NA_SLWLL.VALUE,dcs,热平衡协变量,t/h,1.0,hongshi-cement已核实「入窑生料投料量」；7d P50=394.3、90d P50=404.3；与NA_PN_431RS01_AI8恒等(r=1.00000)，经人机确认主用
+17,decompose_temp_sp,APC_Ftemp_SP.VALUE,dcs,未来已知协变量,℃,1.0,分解炉出口温度设定值(与RTO_CalcinerExitTemp_Rec等价)；7d P50=900.0、90d P50=900.0 [880.0,915.3]
+18,wmc_auto_switch,APC_Ftemp_AUTO.VALUE,dcs,全自动掩码,0/1,1.0,尾煤手自动开关；含少量过渡小数须按>=0.5判自动；近1年开窑期自动投运率93.7%~99.2%
+19,ladder_pressure,AINC01P01.PV,dcs,协变量,Pa,1.0,阶梯炉顶部负压；7d P50=-648.8、90d P50=-675.8 [-927,-558] Pa
+20,ladder_t6,AINC01T06.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉后墙高温区热偶(健康)；90d分月P50=826~856℃，r(DG03)=-0.456
+21,ladder_t9,AINC01T09.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉顶部左侧高温区热偶(健康)；90d分月P50=699~856℃，r(DG03)=-0.294
+22,ladder_t10,AINC01T10.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉顶部右侧高温区热偶(健康)；90d分月P50=977~1050℃，r(T_fjl)=+0.263，r(DG03)=-0.478，与APC_JTL_TEMP相关0.99996
+23,ladder_mid_t1,AINC01T01.PV,dcs,辅助参考(不进高温聚合),℃,1.0,阶梯炉中温区T01；90d P50=508.8℃(全活)，改名ladder_mid_*防拉偏高温热偶中位数
+24,ladder_mid_t5,AINC01T05.PV,dcs,辅助参考(不进高温聚合),℃,1.0,阶梯炉中温区T05；90d P50=370.3℃(9月499→12月256℃)，改名ladder_mid_*防拉偏高温热偶中位数
+25,c1_o2,AI431RS01O201.PV,dcs,主氧量协变量,%,1.0,预热器C1出口O2%；90d健康度极佳(>10%仅0.06%，30m冻结0.00%，P5/P50/P95=1.16/2.30/3.69%)；支持--o2-mode on
+26,decomp_o2,A431RS01FT02_O2.PV,dcs,辅助氧量协变量,%,1.0,hongshi-cement已核实「分解炉氧含量」；90d P5/P50/P95=1.56/4.03/7.86%(>10%占1.53%，冻结0.24%)；与c1_o2断面不同(r=0.273)
+27,c5b_cone_temp,PA_441CN11TT01.PV,dcs,辅助参考,℃,1.0,C5B锥部温度；7d P50=777.8、90d P50=760.7
+28,c5b_outlet_temp,PA_441CN11TTT01.PV,dcs,辅助参考,℃,1.0,hongshi-cement已核实「C5B出口温度」；7d P50=805.2、90d P50=803.1
+29,kiln_inlet_temp,PA_441CN2TT01.PV,dcs,辅助参考,℃,1.0,hongshi-cement已核实「烟室温度」；7d P50=1043.8、90d P50=1039.6
+30,ladder_chute_press,AI_JTLXLF_P.PV,dcs,辅助参考,Pa,1.0,阶梯炉下料管负压；7d P50=-150.7、90d P50=-217.5
+31,rto_calciner_on,RTO_CalcinerExitTemp_ON.VALUE,dcs,投运状态,0/1,1.0,分解炉出口温度RTO投运状态(与RTO_Allow_SP03一致)；90d绝大部分=1.0
+32,rto_calciner_min,RTO_CalcinerExitTemp_Min.VALUE,dcs,未来已知协变量,℃,1.0,分解炉温度RTO下限；7d P50=900.0、90d [888.0,915.0]
+33,rto_calciner_max,RTO_CalcinerExitTemp_Max.VALUE,dcs,未来已知协变量,℃,1.0,分解炉温度RTO上限；7d P50=905.0、90d [895.0,915.3]
+——,——,——,——,——,——,——,——（以下为经2026-12-08双窗核验排除/禁用的位号，拉数脚本自动跳过）——
+X1,ladder_t7,AINC01T07.PV,dcs,禁用,℃,1.0,阶梯炉左墙热偶烧穿：9月恒877.6℃，10~12月恒400.0℃(uniq=1)
+X2,ladder_t8,AINC01T08.PV,dcs,禁用,℃,1.0,阶梯炉右墙热偶烧穿：9月恒852.1℃，10~12月恒400.0℃(uniq=1)
+X3,ladder_cold_t2,AINC01T02.PV,dcs,禁用,℃,1.0,低温/冷端测点：90d P50=20.4℃(11~12月14~17℃)，不纳入模型
+X4,ladder_cold_t3,AINC01T03.PV,dcs,禁用,℃,1.0,低温/冷端测点：90d P50=20.8℃(11~12月15~17℃)，不纳入模型
+X5,ladder_cold_t4,AINC01T04.PV,dcs,禁用,℃,1.0,低温/冷端测点：90d P50=65.7℃(11~12月47~52℃)，不纳入模型
+X6,feed_actual_bak,NAYWMFC_FK.VALUE,dcs,禁用,t/h,1.0,90天恒定13.975坏点，不可用
+X7,feed_set_bak,NAYWMFC_GD.VALUE,dcs,禁用,t/h,1.0,90天恒定0.00坏点，不可用
+X8,feed_actual_bias,NA_761RS01KP_AI8.VALUE,dcs,勿用,t/h,1.0,与真实尾煤反馈PN_761RS01KP_AI8.PV恒偏高+1.04 t/h(90d P50=7.87 vs 6.86)，勿混用
+X9,kiln_feed_alt,NA_SLWL_ZLL.VALUE,dcs,勿用,t/h,1.0,iiot词典点，与官方已核实NA_SLWLL.VALUE恒低3.87 t/h(r=0.9956)，人机确认以NA_SLWLL.VALUE为准
+X10,decompose_press_alt,AIFJLPT01.PV,dcs,勿用,Pa,1.0,不同取压点，比官方PA_441PR1PT02.PV恒高+87 Pa(r=0.875)，人机确认不用
+X11,decompose_temp_inner,PA_441PR1TT02.PV,dcs,勿作目标备选,℃,1.0,炉内高温点(7d P50=1064℃)，比出口温度高36~150℃，不可作目标
+X12,new_fjl_temp,AIFJLTT01.PV,dcs,勿作目标备选,℃,1.0,与出口温度r=-0.31(7d)/0.16(90d)且高80~147℃，不可作目标
+X13,decomp_co,AI431RS01FT02_CO.PV,dcs,不建议使用,%,1.0,存在负值零漂(90d P1=-0.12% P50=0.00%)，不纳入模型
+X14,kiln_inlet_co,AI451PR1AT01_CO.PV,dcs,不建议使用,ppm,1.0,烟室CO存在严重负漂(90d P50=-11.04 ppm)，不纳入模型
+X15,alt_fuel_old,TDRL_feed,dcs,禁用,t/h,1.0,90天有39%时段冻结为-0.08，不可替代NAXZTDRL011_FK.VALUE
+X16,apc_mv1_mv2,APC_Ftemp_MV1/MV2.VALUE,dcs,不存在,—,1.0,宜春为单尾煤秤(mv_limit_scale=1.0)，无1#/2#分路
+X17,kiln_coal_limit,RTO_KilnCoal_Min/Max.VALUE,dcs,勿用,t/h,1.0,窑头煤限幅(12.8/13.5)，切勿与尾煤限幅APC_Ftemp_HI/LO混淆

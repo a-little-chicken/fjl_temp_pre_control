@@ -394,3 +394,349 @@ def test_service_v10_compact_no_o2_sensor_mode(tmp_path):
         assert diag["o2_mode"] == "off"
         assert diag["c1_o2_pct"] is None
         assert diag["c1_o2_masked"] is False
+
+
+def test_service_v10_step_response_hot_update_persist_and_stale_imc_guard(tmp_path):
+    """验证看板阶跃响应参数热配置接口与预览态陈旧 IMC 隔离：
+    1. GET /v1/step-response 返回默认参数与 60 步单位阶跃预览曲线；
+    2. POST /v1/step-response 热更新 (K_u, τ_u0, θ_u0, K_af, α_T, N1) 并 persist=True 后，
+       模型物理核 buffer、MPC 阻尼参考核、看板快照与重启重载均严格同步生效；
+    3. 越界参数（如 coal_dead_s=5 < 15s）被 Pydantic 拦截返回 422；
+    4. 距离上次 /v1/control 超过 30s 后，看板只读预览不混入陈旧 IMC 偏移 (imc_offset_c == 0)；
+    5. reset_default=True 一键恢复权重原始默认值并清理 YAML 覆盖段。
+    """
+    from dataclasses import asdict
+    from pathlib import Path
+    import time
+    import torch
+    import yaml
+    from model_1116.v10_compact_forecaster import CompactTCNScenarioForecaster, CompactV10Config
+
+    cfg_v10 = CompactV10Config(
+        use_o2_sensor=False,
+        coal_gain_c_per_tph=17.0,
+        coal_tau_s=210.0,
+        coal_dead_s=60.0,
+        af_gain_c_per_tph=6.5,
+        af_tau_s=260.0,
+        af_dead_s=180.0,
+        kinetics_alpha_temp=0.20,
+        kinetics_alpha_o2=0.0,
+        enable_o2_burst_prior=False,
+        use_aux_o2_head=False,
+    )
+    model_v10 = CompactTCNScenarioForecaster(cfg_v10).eval()
+    ckpt_file = tmp_path / "v10_sr_best.pt"
+    torch.save({"state_dict": model_v10.state_dict(), "epoch": 1, "config": asdict(cfg_v10)}, ckpt_file)
+
+    base_cfg = yaml.safe_load((Path(__file__).resolve().parent / "service_config.yaml").read_text(encoding="utf-8"))
+    base_cfg["service"]["model_arch"] = "v10_compact"
+    base_cfg["service"]["model_checkpoint"] = str(ckpt_file)
+    base_cfg["tags"].pop("c1_o2", None)
+    base_cfg["tags"].pop("decomp_o2", None)
+    cfg_file = tmp_path / "service_v10_sr.yaml"
+    cfg_file.write_text(yaml.safe_dump(base_cfg, allow_unicode=True), encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_file,
+        provider=MockIIoTProvider(history_len=720, base_temp=900.0, trend_c=10.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        # 1. GET 初始阶跃响应参数
+        sr0 = client.get("/v1/step-response").json()
+        assert sr0["editable"] is True
+        assert sr0["modified"] is False
+        assert sr0["current"]["coal_gain_c_per_tph"] == 17.0
+        assert len(sr0["preview_curve"]["coal_unit_step_c"]) == 60
+
+        # 2. 越界校验拒绝（纯滞后 < 15s 会破坏零代数环）
+        r_bad = client.post("/v1/step-response", json={"coal_dead_s": 5.0})
+        assert r_bad.status_code == 422
+
+        # 3. 热更新并持久化至 YAML
+        upd = client.post(
+            "/v1/step-response",
+            json={
+                "coal_gain_c_per_tph": 6.7,
+                "coal_tau_s": 310.0,
+                "coal_dead_s": 45.0,
+                "af_gain_c_per_tph": 4.2,
+                "af_tau_s": 340.0,
+                "af_dead_s": 240.0,
+                "kinetics_alpha_temp": 0.10,
+                "pred_start_s": 45.0,
+                "persist": True,
+            },
+        ).json()
+        assert upd["ok"] is True
+        assert upd["modified"] is True
+        assert upd["persisted"] is True
+        eng = app.state.engine
+        assert abs(float(eng.model.physics.k_u.item()) - 6.7) < 1e-5
+        assert abs(float(eng.model.physics.tau_u0.item()) - 310.0) < 1e-4
+        assert abs(float(eng.model.physics.dead_u0.item()) - 45.0) < 1e-4
+        assert abs(float(eng.model.physics.k_af.item()) - 4.2) < 1e-5
+        assert abs(float(eng.model.physics.alpha_temp.item()) - 0.10) < 1e-5
+
+        # 4. 看板快照同步展示已热调参数，且实控后若间隔 >30s 预览不混入陈旧 IMC 偏移
+        r_ctrl = client.post("/v1/control", json={"sp": 888.0}).json()
+        assert r_ctrl["ok"] is True
+        # 模拟 12 分钟未再调用 /v1/control，并人为在缓冲中制造温差
+        eng._last_ctrl_mono = time.monotonic() - 720.0
+        eng._last_ctrl_wall_ts = time.time() - 720.0
+        snap = client.get("/v1/dashboard/snapshot").json()
+        assert snap["step_response"]["modified"] is True
+        assert snap["step_response"]["current"]["coal_gain_c_per_tph"] == 6.7
+        assert snap["decision"]["preview_only"] is True
+        assert abs(float(snap["decision"]["diagnostics"]["imc_offset_c"])) < 1e-6
+
+    # 5. 验证服务重启后自动从 YAML 加载持久化的 step_response 覆盖项
+    app2 = create_app(
+        config_path=cfg_file,
+        provider=MockIIoTProvider(history_len=720, base_temp=900.0, trend_c=10.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app2) as client2:
+        sr_reloaded = client2.get("/v1/step-response").json()
+        assert sr_reloaded["modified"] is True
+        assert sr_reloaded["current"]["coal_gain_c_per_tph"] == 6.7
+        assert sr_reloaded["current"]["coal_tau_s"] == 310.0
+        assert sr_reloaded["current"]["af_dead_s"] == 240.0
+
+        # 6. 一键恢复模型默认并同步清理 YAML
+        rst = client2.post("/v1/step-response", json={"reset_default": True, "persist": True}).json()
+        assert rst["ok"] is True
+        assert rst["modified"] is False
+        assert rst["current"]["coal_gain_c_per_tph"] == 17.0
+        saved_yaml = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+        assert "step_response" not in saved_yaml
+
+
+def test_service_mpc_weights_hot_update_persist_and_request_override(tmp_path):
+    """验证看板温度上下限惩罚权重 (w_low / w_high) 在线无扰热配置与持久化全链路：
+    1. GET /v1/mpc-weights 与 /v1/dashboard/snapshot 返回初始权重及刚度换算参考项；
+    2. POST /v1/mpc-weights 热更新 w_low/w_high 并 persist=True 后，/v1/control 默认自动采用新权重且写入 YAML；
+    3. /v1/control 显式透传 w_low/w_high 时仍以请求入参优先；
+    4. 越界负值/超限值被 Pydantic 拦截返回 422，空对象返回 400；
+    5. 重启重载与 reset_default=True 一键恢复均严格生效。
+    """
+    from dataclasses import asdict
+    from pathlib import Path
+    import torch
+    import yaml
+    from model_1116.v10_compact_forecaster import CompactTCNScenarioForecaster, CompactV10Config
+
+    cfg_v10 = CompactV10Config(use_o2_sensor=False, enable_o2_burst_prior=False, use_aux_o2_head=False)
+    model_v10 = CompactTCNScenarioForecaster(cfg_v10).eval()
+    ckpt_file = tmp_path / "v10_mw_best.pt"
+    torch.save({"state_dict": model_v10.state_dict(), "epoch": 1, "config": asdict(cfg_v10)}, ckpt_file)
+
+    base_cfg = yaml.safe_load((Path(__file__).resolve().parent / "service_config.yaml").read_text(encoding="utf-8"))
+    base_cfg["service"]["model_arch"] = "v10_compact"
+    base_cfg["service"]["model_checkpoint"] = str(ckpt_file)
+    base_cfg["tags"].pop("c1_o2", None)
+    base_cfg["default_mpc"]["w_low"] = 14.0
+    base_cfg["default_mpc"]["w_high"] = 11.0
+    cfg_file = tmp_path / "service_mw.yaml"
+    cfg_file.write_text(yaml.safe_dump(base_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_file,
+        provider=MockIIoTProvider(history_len=720, base_temp=876.0, trend_c=-6.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        # 1. 初始读取与看板 HTML 元素核验
+        html = client.get("/dashboard").text
+        assert "toggleMwBtn" in html and "mwWLow" in html and "mwWHigh" in html and "/v1/mpc-weights" in html
+
+        mw0 = client.get("/v1/mpc-weights").json()
+        assert mw0["editable"] is True and mw0["can_persist"] is True and mw0["modified"] is False
+        assert mw0["current"] == {"w_low": 14.0, "w_high": 11.0}
+        assert mw0["defaults"] == {"w_low": 14.0, "w_high": 11.0}
+        assert mw0["context"]["w_track"] == base_cfg["default_mpc"]["w_track"]
+
+        snap0 = client.get("/v1/dashboard/snapshot").json()
+        assert snap0["mpc_weights"]["current"] == {"w_low": 14.0, "w_high": 11.0}
+        assert snap0["decision"]["applied_config"]["w_low"] == 14.0
+        assert snap0["decision"]["applied_config"]["w_high"] == 11.0
+
+        # 2. 非法参数校验
+        assert client.post("/v1/mpc-weights", json={"w_low": -1.0}).status_code == 422
+        assert client.post("/v1/mpc-weights", json={"w_high": 500.0}).status_code == 422
+        assert client.post("/v1/mpc-weights", json={}).status_code == 400
+
+        # 3. 热更新并持久化至 YAML
+        upd = client.post("/v1/mpc-weights", json={"w_low": 32.0, "w_high": 10.0, "persist": True}).json()
+        assert upd["ok"] is True and upd["persisted"] is True and upd["modified"] is True
+        assert upd["current"] == {"w_low": 32.0, "w_high": 10.0}
+
+        # 控制接口未传 w_low/w_high 时自动使用热更新值
+        ctrl1 = client.post("/v1/control", json={"sp": 890.0, "mv_low": 2.0, "mv_high": 26.0, "dmv_max": 0.30}).json()
+        assert ctrl1["ok"] is True
+        assert ctrl1["applied_config"]["w_low"] == 32.0
+        assert ctrl1["applied_config"]["w_high"] == 10.0
+
+        # 控制接口显式传参时仍优先采用请求入参
+        ctrl2 = client.post(
+            "/v1/control",
+            json={"sp": 890.0, "mv_low": 2.0, "mv_high": 26.0, "dmv_max": 0.30, "w_low": 20.0, "w_high": 15.0},
+        ).json()
+        assert ctrl2["ok"] is True
+        assert ctrl2["applied_config"]["w_low"] == 20.0
+        assert ctrl2["applied_config"]["w_high"] == 15.0
+
+        # 核对 YAML 持久化落盘
+        saved = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+        assert saved["default_mpc"]["w_low"] == 32.0
+        assert saved["default_mpc"]["w_high"] == 10.0
+
+        # 4. 一键恢复启动默认并写回 YAML
+        rst = client.post("/v1/mpc-weights", json={"reset_default": True, "persist": True}).json()
+        assert rst["ok"] is True and rst["persisted"] is True and rst["modified"] is False
+        assert rst["current"] == {"w_low": 14.0, "w_high": 11.0}
+        saved_rst = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+        assert saved_rst["default_mpc"]["w_low"] == 14.0
+        assert saved_rst["default_mpc"]["w_high"] == 11.0
+
+
+def test_v10_2_asymmetric_bottom_protection_and_service(tmp_path):
+    """验证 V10.2 全局前兆模型 + 非对称防灭火保护 (risk_weight_low/high + temp_low_margin_c)：
+    1. _scenario_cost_and_grad_split 与 _combine_scenarios_risk 的解析梯度与有限差分严格一致 (<1e-5)；
+    2. 当底部情景跌向 880℃ 以下时，risk_weight_low=0.60 + temp_low_margin_c=3.0 比对称默认更积极补煤防灭火；
+    3. 端到端 V10.2 (use_global_precursor_ch=True, o2=False) 在 CalcinerControlService 中 /v1/control 正常出控。
+    """
+    from dataclasses import asdict
+    from pathlib import Path
+    import numpy as np
+    import torch
+    import yaml
+    from controller.mpc_controller import MPCConfig, V9ScenarioMPCController, build_dynamic_matrix
+    from model_1116.v10_compact_forecaster import CompactTCNScenarioForecaster, CompactV10Config
+
+    # 1. 解析梯度 vs 有限差分核对（含非对称 CVaR 与 temp_low_margin_c）
+    cfg_asym = MPCConfig(
+        dt_s=15.0,
+        model_dt_s=15.0,
+        pred_horizon=30,
+        ctrl_horizon=4,
+        risk_beta=0.0005,
+        risk_weight=0.15,
+        risk_weight_low=0.60,
+        risk_weight_high=0.12,
+        temp_low_margin_c=3.0,
+        under_huber_delta_c=35.0,
+        over_huber_delta_c=25.0,
+        u_hard_penalty=0.0,
+    )
+    ctrl_asym = V9ScenarioMPCController(cfg_asym)
+    sr = 9.8 * (1.0 - np.exp(-np.arange(1, 31, dtype=np.float64) / 18.0))
+    dyn = build_dynamic_matrix(sr, 30, 4)
+    sp = np.full(30, 900.0)
+    t_free_k = np.vstack([
+        np.full(30, 875.0),
+        np.full(30, 882.0),
+        np.full(30, 900.0),
+        np.full(30, 922.0),
+        np.full(30, 936.0),
+    ])
+    probs = np.array([0.15, 0.25, 0.30, 0.20, 0.10])
+    x = np.array([0.12, -0.05, 0.08, -0.02], dtype=np.float64)
+
+    def _eval_tot(x_vec: np.ndarray) -> tuple[float, np.ndarray]:
+        bc, z_lo, z_hi, bg, zg_lo, zg_hi = [], [], [], [], [], []
+        for m in range(5):
+            b, l1, l2, g0, g1, g2 = ctrl_asym._scenario_cost_and_grad_split(
+                x_vec, t_free_k[m], sp, dyn, 10.0, 2.0, 24.0, prev_du=0.02
+            )
+            bc.append(b); z_lo.append(l1); z_hi.append(l2)
+            bg.append(g0); zg_lo.append(g1); zg_hi.append(g2)
+        zc = np.asarray(z_lo) + np.asarray(z_hi)
+        zg = [zg_lo[m] + zg_hi[m] for m in range(5)]
+        tot, c_grads = ctrl_asym._combine_scenarios_risk(
+            probs, np.asarray(bc), zc, bg, zg,
+            zone_low_costs=np.asarray(z_lo), zone_high_costs=np.asarray(z_hi),
+            zone_low_grads=zg_lo, zone_high_grads=zg_hi,
+        )
+        return tot, np.sum(c_grads, axis=0)
+
+    _, ana_g = _eval_tot(x)
+    eps = 1e-6
+    num_g = np.zeros_like(x)
+    for idx in range(len(x)):
+        xp = x.copy(); xp[idx] += eps
+        xm = x.copy(); xm[idx] -= eps
+        num_g[idx] = (_eval_tot(xp)[0] - _eval_tot(xm)[0]) / (2.0 * eps)
+    assert np.allclose(ana_g, num_g, atol=1e-5, rtol=1e-5)
+
+    # 2. 底部风险保护动作对比：非对称防灭火配置应比对称基线给出更大的正加煤动作
+    sr_full = 9.8 * (1.0 - np.exp(-np.arange(1, 61, dtype=np.float64) / 18.0))
+    free_k_60 = np.vstack([
+        np.full(60, -18.0),
+        np.full(60, -10.0),
+        np.full(60, -2.0),
+        np.full(60, +3.0),
+        np.full(60, +8.0),
+    ])
+    sp_60 = np.full(60, 900.0)
+    cfg_sym = MPCConfig(
+        dt_s=5.0, model_dt_s=15.0, pred_horizon=60, ctrl_horizon=3,
+        move_block_seconds=(5.0, 15.0, 30.0, 40.0), w_move=32.5, w_accel=3.5,
+        risk_weight=0.15, temp_low_margin_c=0.0,
+    )
+    cfg_bot = MPCConfig(
+        dt_s=5.0, model_dt_s=15.0, pred_horizon=60, ctrl_horizon=3,
+        move_block_seconds=(5.0, 15.0, 30.0, 40.0), w_move=32.5, w_accel=3.5,
+        risk_weight=0.15, risk_weight_low=0.60, risk_weight_high=0.12,
+        temp_low_margin_c=3.0, under_huber_delta_c=35.0, over_huber_delta_c=25.0,
+    )
+    u_sym, _ = V9ScenarioMPCController(cfg_sym).compute_action(890.0, 10.0, sp_60, sr_full, free_k_60, probs, 1.0, 20.0)
+    u_bot, _ = V9ScenarioMPCController(cfg_bot).compute_action(890.0, 10.0, sp_60, sr_full, free_k_60, probs, 1.0, 20.0)
+    assert u_bot > u_sym
+
+    # 3. V10.2 全局前兆模型 + 非对称配置端到端服务推理与权重上下文验证
+    cfg_v102 = CompactV10Config(
+        use_o2_sensor=False,
+        coal_gain_c_per_tph=9.8,
+        coal_tau_s=280.0,
+        coal_dead_s=45.0,
+        af_gain_c_per_tph=4.0,
+        af_tau_s=340.0,
+        af_dead_s=240.0,
+        use_global_precursor_ch=True,
+        use_aux_lmax_head=True,
+        use_aux_dp_head=True,
+    )
+    model_v102 = CompactTCNScenarioForecaster(cfg_v102).eval()
+    ckpt_file = tmp_path / "v10_2_best.pt"
+    torch.save({"state_dict": model_v102.state_dict(), "epoch": 1, "config": asdict(cfg_v102)}, ckpt_file)
+
+    base_cfg = yaml.safe_load((Path(__file__).resolve().parent / "service_config_yc.yaml").read_text(encoding="utf-8"))
+    base_cfg["service"]["model_checkpoint"] = str(ckpt_file)
+    cfg_file = tmp_path / "service_v10_2.yaml"
+    cfg_file.write_text(yaml.safe_dump(base_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_file,
+        provider=MockIIoTProvider(history_len=720, base_temp=884.0, trend_c=-5.0),
+        enable_backfill=True,
+        start_poller=False,
+    )
+    with TestClient(app) as client:
+        mw = client.get("/v1/mpc-weights").json()
+        assert mw["context"]["risk_weight_low"] == 0.6
+        assert mw["context"]["risk_weight_high"] == 0.12
+        assert mw["context"]["temp_low_margin_c"] == 3.0
+
+        h = client.get("/health").json()
+        assert h["model_version"] == "V10.2_GlobalPrecursor_M2_Robust_IMC_5s"
+        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 1.0, "mv_high": 20.0, "dmv_max": 0.30}).json()
+        assert resp["ok"] is True and resp["ready"] is True
+        assert resp["diagnostics"]["o2_mode"] == "off"
+
+
+

@@ -98,6 +98,30 @@ class ControlRequest(BaseModel):
     reset_state: bool = Field(default=False, description="手切自动时可置 true 重置内部 IMC 滤波与热启动状态")
 
 
+class StepResponseUpdateRequest(BaseModel):
+    """看板/API 热更新双燃料阶跃响应参数的请求模型（全部字段可选，带严格物理安全范围校验）。"""
+
+    coal_gain_c_per_tph: float | None = Field(default=None, ge=1.0, le=40.0, description="尾煤稳态增益 K_u (℃/(t/h))")
+    coal_tau_s: float | None = Field(default=None, ge=30.0, le=900.0, description="尾煤二阶 Erlang 主时间常数 τ_u0 (s)")
+    coal_dead_s: float | None = Field(default=None, ge=15.0, le=120.0, description="尾煤纯滞后 θ_u0 (s，严格 >=15s 保零代数环)")
+    af_gain_c_per_tph: float | None = Field(default=None, ge=0.0, le=30.0, description="替代燃料短期在途增益 K_af (℃/(t/h))")
+    af_tau_s: float | None = Field(default=None, ge=30.0, le=900.0, description="替代燃料主时间常数 τ_af0 (s)")
+    af_dead_s: float | None = Field(default=None, ge=15.0, le=600.0, description="替代燃料输送与燃烧纯滞后 θ_af0 (s)")
+    kinetics_alpha_temp: float | None = Field(default=None, ge=0.0, le=0.50, description="阿伦尼乌斯温度动力学加速系数 α_T (0=固定阶跃核)")
+    pred_start_s: float | None = Field(default=None, ge=0.0, le=180.0, description="MPC 最小预测时域死区屏蔽秒数 N1 (s)")
+    reset_default: bool = Field(default=False, description="置 true 时一键恢复权重内原始辨识参数")
+    persist: bool = Field(default=False, description="置 true 时同步写入服务 YAML 配置文件，重启不丢失")
+
+
+class MPCWeightsUpdateRequest(BaseModel):
+    """看板/API 无扰热更新控制器温度上下限越界惩罚权重 (w_low / w_high) 的请求模型。"""
+
+    w_low: float | None = Field(default=None, ge=0.0, le=200.0, description="欠温 (<temp_low) 越界基础权重，越大保下限越强")
+    w_high: float | None = Field(default=None, ge=0.0, le=200.0, description="超温 (>temp_high) 越界基础权重，越大压上限越强")
+    reset_default: bool = Field(default=False, description="置 true 时一键恢复服务启动时的默认权重")
+    persist: bool = Field(default=False, description="置 true 时同步原子写入服务 YAML 的 default_mpc，重启保留")
+
+
 # ---------------------------------------------------------------------------
 # 预测 + 控制执行引擎（线程安全，封装 V9 推理与 M2_Robust_IMC_V2）
 # ---------------------------------------------------------------------------
@@ -105,8 +129,14 @@ class ControlRequest(BaseModel):
 class V9ControlEngine:
     """加载锁模 V9 权重，消费后台环形队列，按实时配置项计算下一拍控制输出与 15min 预测。"""
 
-    def __init__(self, cfg_dict: dict[str, Any], provider: LiveDataProvider | None = None):
+    def __init__(
+        self,
+        cfg_dict: dict[str, Any],
+        provider: LiveDataProvider | None = None,
+        config_path: str | Path | None = None,
+    ):
         self.cfg_dict = cfg_dict
+        self.config_path: Path | None = Path(config_path) if config_path is not None else None
         svc = cfg_dict.get("service", {})
         meta = cfg_dict.get("model_meta", {})
         self.def_mpc = cfg_dict.get("default_mpc", {})
@@ -122,6 +152,14 @@ class V9ControlEngine:
         # 1. 加载锁模权重（自动/显式支持 V10.1 极简动力学预测器与 V9 历史兼容分支）
         req_dev = str(svc.get("device", "cpu"))
         self.device = torch.device(req_dev if (req_dev == "cpu" or torch.cuda.is_available()) else "cpu")
+        if self.device.type == "cpu":
+            # 纯 CPU 推理时限制 OpenMP 线程数，避免多核工控机线程自旋争抢导致 200ms+ 抖动
+            n_threads = int(svc.get("torch_num_threads", 1))
+            if n_threads > 0:
+                try:
+                    torch.set_num_threads(n_threads)
+                except Exception:
+                    pass
         ckpt_path = Path(svc.get("model_checkpoint", "model_1116/sa208_control_forecast_v9/best.pt"))
         if not ckpt_path.is_absolute():
             ckpt_path = ROOT_DIR / ckpt_path
@@ -154,7 +192,11 @@ class V9ControlEngine:
             self.history_steps = int(self.v10_cfg.history_steps)
             self.horizon_steps = int(self.v10_cfg.horizon_steps)
             self.dt_seconds = float(self.v10_cfg.dt_seconds)
-            self.model_version = "V10.1_Kinetics_M2_Robust_IMC_5s"
+            self.model_version = (
+                "V10.2_GlobalPrecursor_M2_Robust_IMC_5s"
+                if bool(getattr(self.v10_cfg, "use_global_precursor_ch", False))
+                else "V10.1_Kinetics_M2_Robust_IMC_5s"
+            )
         else:
             use_gas = bool(meta.get("use_gas_features", False))
             gas_mode = str(meta.get("gas_feature_mode", "all3_dedrifted" if use_gas else "none"))
@@ -188,7 +230,17 @@ class V9ControlEngine:
             self.model_version = "V9_smooth_M2_Robust_IMC_V3_5s"
 
         # 3. 初始化多情景鲁棒 MPC 控制器（支持每次请求热覆盖配置项）与同拍防重入缓存
+        self._model_lock = threading.RLock()
         self._ctrl_lock = threading.Lock()
+        self._default_step_response: dict[str, float | int] = self._snapshot_step_response_params()
+        self._default_mpc_weights: dict[str, float] = {
+            "w_low": round(float(self.def_mpc.get("w_low", 14.0)), 4),
+            "w_high": round(float(self.def_mpc.get("w_high", 11.0)), 4),
+        }
+        # 若 YAML 持久化配置了 step_response 覆盖项，则在启动阶段自动热加载
+        init_sr = cfg_dict.get("step_response")
+        if self.model_arch == "v10_compact" and isinstance(init_sr, dict) and init_sr:
+            self._apply_step_response_values(init_sr)
         self.controller = V9ScenarioMPCController(self._build_mpc_config(None))
         self._last_ctrl_mono: float | None = None
         self._last_ctrl_wall_ts: float = 0.0
@@ -283,6 +335,9 @@ class V9ControlEngine:
             under_huber_delta_c=float(d.get("under_huber_delta_c", 25.0)),
             risk_beta=float(d.get("risk_beta", 0.00008)),
             risk_weight=float(d.get("risk_weight", 0.15)),
+            risk_weight_low=(None if d.get("risk_weight_low") is None else float(d.get("risk_weight_low"))),
+            risk_weight_high=(None if d.get("risk_weight_high") is None else float(d.get("risk_weight_high"))),
+            temp_low_margin_c=float(d.get("temp_low_margin_c", 0.0)),
             mean_zone_weight=float(d.get("mean_zone_weight", 3.0)),
             horizon_decay=float(d.get("horizon_decay", 0.025)),
             pred_filter_alpha=float(d.get("pred_filter_alpha", 0.55)),
@@ -304,6 +359,296 @@ class V9ControlEngine:
                 d.get("adapt_ref_dead_s", self.v10_cfg.coal_dead_s if self.v10_cfg is not None else 30.0)
             ),
         )
+
+    def _snapshot_step_response_params(self) -> dict[str, float | int]:
+        """读取当前生效的阶跃响应物理核参数快照（用于默认值留档与看板回显）。"""
+        pred_start_s = float(self.def_mpc.get("pred_start_s", 45.0))
+        if self.model_arch == "v10_compact" and self.v10_cfg is not None:
+            return {
+                "coal_gain_c_per_tph": round(float(self.v10_cfg.coal_gain_c_per_tph), 4),
+                "coal_tau_s": round(float(self.v10_cfg.coal_tau_s), 2),
+                "coal_dead_s": round(float(self.v10_cfg.coal_dead_s), 2),
+                "af_gain_c_per_tph": round(float(self.v10_cfg.af_gain_c_per_tph), 4),
+                "af_tau_s": round(float(self.v10_cfg.af_tau_s), 2),
+                "af_dead_s": round(float(self.v10_cfg.af_dead_s), 2),
+                "kinetics_alpha_temp": round(float(self.v10_cfg.kinetics_alpha_temp), 4),
+                "kernel_order": int(self.v10_cfg.kernel_order),
+                "pred_start_s": round(pred_start_s, 2),
+            }
+        assert self.fcfg is not None
+        return {
+            "coal_gain_c_per_tph": round(float(self.fcfg.prior_gain_c_per_tph), 4),
+            "coal_tau_s": round(float(self.fcfg.prior_tau_s), 2),
+            "coal_dead_s": round(float(self.fcfg.prior_delay_steps) * float(self.dt_seconds), 2),
+            "af_gain_c_per_tph": 0.0,
+            "af_tau_s": 260.0,
+            "af_dead_s": 180.0,
+            "kinetics_alpha_temp": 0.0,
+            "kernel_order": 1,
+            "pred_start_s": round(pred_start_s, 2),
+        }
+
+    def _apply_step_response_values(self, updates: dict[str, Any]) -> None:
+        """在锁内原子更新 V10.1 双燃料物理核（前后端同源生效）及 MPC 阻尼参考核。
+
+        公式:
+          s_c(t) = 1 - (1 + (t - θ_c)/τ_c) * exp(-(t - θ_c)/τ_c)  (二阶 Erlang, t > θ_c)
+          更新 DualFuelKineticsPhysicsLayer 的 buffer (k_u, tau_u0, dead_u0, k_af, tau_af0, dead_af0, alpha_temp)
+          后，前端燃料剥离、后端在途煤尾迹与未来受迫矩阵 A 立即保持 100% 物理同源。
+        """
+        if self.model_arch != "v10_compact" or self.v10_cfg is None:
+            raise ValueError("当前仅 V10.1 动力学模型支持在线热修改阶跃响应参数")
+
+        from dataclasses import replace as dc_replace
+
+        cfg = self.v10_cfg
+        phys = self.model.physics
+        cfg_patch: dict[str, Any] = {}
+
+        if updates.get("coal_gain_c_per_tph") is not None:
+            v = float(updates["coal_gain_c_per_tph"])
+            cfg_patch["coal_gain_c_per_tph"] = v
+            phys.k_u.fill_(v)
+        if updates.get("coal_tau_s") is not None:
+            v = float(updates["coal_tau_s"])
+            cfg_patch["coal_tau_s"] = v
+            phys.tau_u0.fill_(v)
+        if updates.get("coal_dead_s") is not None:
+            v = max(float(self.dt_seconds), float(updates["coal_dead_s"]))
+            cfg_patch["coal_dead_s"] = v
+            phys.dead_u0.fill_(v)
+        if updates.get("af_gain_c_per_tph") is not None:
+            v = max(0.0, float(updates["af_gain_c_per_tph"]))
+            cfg_patch["af_gain_c_per_tph"] = v
+            phys.k_af.fill_(v)
+        if updates.get("af_tau_s") is not None:
+            v = float(updates["af_tau_s"])
+            cfg_patch["af_tau_s"] = v
+            phys.tau_af0.fill_(v)
+        if updates.get("af_dead_s") is not None:
+            v = max(float(self.dt_seconds), float(updates["af_dead_s"]))
+            cfg_patch["af_dead_s"] = v
+            phys.dead_af0.fill_(v)
+        if updates.get("kinetics_alpha_temp") is not None:
+            v = max(0.0, float(updates["kinetics_alpha_temp"]))
+            cfg_patch["kinetics_alpha_temp"] = v
+            phys.alpha_temp.fill_(v)
+
+        if cfg_patch:
+            cfg = dc_replace(cfg, **cfg_patch)
+            self.v10_cfg = cfg
+            self.model.cfg = cfg
+            phys.cfg = cfg
+
+        # 同步重建替代燃料冲击响应核（供 build_compact_aux_10ch 特征使用）
+        _, self._v10_af_imp = _build_fopdt_step_np(
+            cfg.kernel_steps,
+            cfg.dt_seconds,
+            cfg.af_tau_s,
+            cfg.af_dead_s,
+            order=cfg.kernel_order,
+        )
+
+        # 同步更新 MPC 动态矩阵阻尼参考锚点（避免改 K_u/τ 后 move_gain_scale 偏离 1.0）
+        self.def_mpc["adapt_ref_gain_c_per_tph"] = float(cfg.coal_gain_c_per_tph)
+        self.def_mpc["adapt_ref_tau_s"] = float(cfg.coal_tau_s)
+        self.def_mpc["adapt_ref_dead_s"] = float(cfg.coal_dead_s)
+        if updates.get("pred_start_s") is not None:
+            self.def_mpc["pred_start_s"] = float(updates["pred_start_s"])
+
+    def get_step_response_config(self) -> dict[str, Any]:
+        """返回当前阶跃响应参数、模型默认参数以及 0~15min 单位阶跃响应预览曲线。"""
+        with self._model_lock:
+            cur = self._snapshot_step_response_params()
+            defaults = dict(self._default_step_response)
+            order = int(cur.get("kernel_order", 2))
+            s_u, _ = _build_fopdt_step_np(
+                self.horizon_steps, self.dt_seconds, float(cur["coal_tau_s"]), float(cur["coal_dead_s"]), order=order
+            )
+            s_af, _ = _build_fopdt_step_np(
+                self.horizon_steps, self.dt_seconds, float(cur["af_tau_s"]), float(cur["af_dead_s"]), order=order
+            )
+            coal_curve = [round(float(x * float(cur["coal_gain_c_per_tph"])), 3) for x in s_u]
+            af_curve = [round(float(x * float(cur["af_gain_c_per_tph"])), 3) for x in s_af]
+            horizon_s = [int(round((k + 1) * self.dt_seconds)) for k in range(self.horizon_steps)]
+            modified = any(
+                abs(float(cur[k]) - float(defaults[k])) > 1e-4
+                for k in ("coal_gain_c_per_tph", "coal_tau_s", "coal_dead_s", "af_gain_c_per_tph", "af_tau_s", "af_dead_s", "kinetics_alpha_temp", "pred_start_s")
+            )
+        return {
+            "editable": self.model_arch == "v10_compact",
+            "can_persist": self.config_path is not None,
+            "modified": modified,
+            "current": cur,
+            "defaults": defaults,
+            "preview_curve": {
+                "horizon_seconds": horizon_s,
+                "coal_unit_step_c": coal_curve,
+                "af_unit_step_c": af_curve,
+            },
+        }
+
+    def update_step_response(self, req: StepResponseUpdateRequest) -> dict[str, Any]:
+        """线程安全地热更新阶跃响应物理核，重置陈旧 IMC 状态并按需持久化至 YAML。"""
+        if self.model_arch != "v10_compact" or self.v10_cfg is None:
+            raise ValueError("当前模型架构不支持在线热修改阶跃响应参数")
+
+        with self._model_lock:
+            with self._ctrl_lock:
+                if req.reset_default:
+                    self._apply_step_response_values(self._default_step_response)
+                else:
+                    raw_updates = req.model_dump(exclude={"reset_default", "persist"}, exclude_none=True)
+                    if not raw_updates:
+                        raise ValueError("未提供任何待更新的阶跃响应参数")
+                    self._apply_step_response_values(raw_updates)
+
+                # 重置控制器内部 IMC 历史与决策缓存，杜绝旧核预测残留串味
+                self.controller.cfg = self._build_mpc_config(None)
+                self.controller.reset(prev_du=0.0)
+                self._last_ctrl_key = None
+                self._last_ctrl_result = None
+                self._last_dashboard_decision = None
+                self._last_ctrl_mono = None
+                cur = self._snapshot_step_response_params()
+
+            persisted = False
+            if req.persist and self.config_path is not None:
+                cfg_file = self.config_path
+                raw_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+                if req.reset_default:
+                    raw_cfg.pop("step_response", None)
+                else:
+                    raw_cfg["step_response"] = {
+                        k: cur[k]
+                        for k in (
+                            "coal_gain_c_per_tph",
+                            "coal_tau_s",
+                            "coal_dead_s",
+                            "af_gain_c_per_tph",
+                            "af_tau_s",
+                            "af_dead_s",
+                            "kinetics_alpha_temp",
+                            "pred_start_s",
+                        )
+                    }
+                def_mpc_y = raw_cfg.setdefault("default_mpc", {})
+                def_mpc_y["adapt_ref_gain_c_per_tph"] = float(cur["coal_gain_c_per_tph"])
+                def_mpc_y["adapt_ref_tau_s"] = float(cur["coal_tau_s"])
+                def_mpc_y["adapt_ref_dead_s"] = float(cur["coal_dead_s"])
+                def_mpc_y["pred_start_s"] = float(cur["pred_start_s"])
+                tmp_path = cfg_file.with_suffix(cfg_file.suffix + ".tmp")
+                tmp_path.write_text(
+                    yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+                tmp_path.replace(cfg_file)
+                persisted = True
+
+            logger.info(
+                "阶跃响应参数已热更新 (reset=%s, persist=%s): K_u=%.2f tau_u=%.0fs dead_u=%.0fs K_af=%.2f tau_af=%.0fs dead_af=%.0fs alpha_T=%.2f N1=%.0fs",
+                req.reset_default,
+                persisted,
+                cur["coal_gain_c_per_tph"],
+                cur["coal_tau_s"],
+                cur["coal_dead_s"],
+                cur["af_gain_c_per_tph"],
+                cur["af_tau_s"],
+                cur["af_dead_s"],
+                cur["kinetics_alpha_temp"],
+                cur["pred_start_s"],
+            )
+        out = self.get_step_response_config()
+        out["ok"] = True
+        out["persisted"] = persisted
+        return out
+
+    def get_mpc_weights_config(self) -> dict[str, Any]:
+        """返回当前生效的温度上下限惩罚权重 (w_low / w_high)、启动默认值及走廊刚度换算参考项。"""
+        with self._ctrl_lock:
+            cur = {
+                "w_low": round(float(self.def_mpc.get("w_low", 14.0)), 4),
+                "w_high": round(float(self.def_mpc.get("w_high", 11.0)), 4),
+            }
+            defaults = dict(self._default_mpc_weights)
+            context = {
+                "w_track": round(float(self.def_mpc.get("w_track", 2.5)), 4),
+                "mean_zone_weight": round(float(self.def_mpc.get("mean_zone_weight", 3.0)), 4),
+                "risk_weight": round(float(self.def_mpc.get("risk_weight", 0.15)), 4),
+                "risk_weight_low": round(
+                    float(self.def_mpc.get("risk_weight_low") if self.def_mpc.get("risk_weight_low") is not None else self.def_mpc.get("risk_weight", 0.15)),
+                    4,
+                ),
+                "risk_weight_high": round(
+                    float(self.def_mpc.get("risk_weight_high") if self.def_mpc.get("risk_weight_high") is not None else self.def_mpc.get("risk_weight", 0.15)),
+                    4,
+                ),
+                "temp_low_margin_c": round(float(self.def_mpc.get("temp_low_margin_c", 0.0)), 2),
+                "under_huber_delta_c": round(float(self.def_mpc.get("under_huber_delta_c", 25.0)), 2),
+                "over_huber_delta_c": round(float(self.def_mpc.get("over_huber_delta_c", 35.0)), 2),
+            }
+            modified = any(abs(float(cur[k]) - float(defaults[k])) > 1e-4 for k in ("w_low", "w_high"))
+        return {
+            "editable": True,
+            "can_persist": self.config_path is not None,
+            "modified": modified,
+            "current": cur,
+            "defaults": defaults,
+            "context": context,
+        }
+
+    def update_mpc_weights(self, req: MPCWeightsUpdateRequest) -> dict[str, Any]:
+        """线程安全地无扰热更新温度上下限权重 (w_low / w_high)，不重置 IMC 历史并按需持久化至 YAML。
+
+        公式:
+          L_zone = (1/P) * sum_i q_i * [w_high * φ_{δ_hi}(max(0, T_hat - T_hi)) + w_low * φ_{δ_lo}(max(0, T_lo - T_hat))]
+          等效全越界刚度系数 = (1 + risk_weight + mean_zone_weight) * w_low(或 w_high)
+        """
+        with self._ctrl_lock:
+            if req.reset_default:
+                new_low = float(self._default_mpc_weights["w_low"])
+                new_high = float(self._default_mpc_weights["w_high"])
+            else:
+                if req.w_low is None and req.w_high is None:
+                    raise ValueError("未提供任何待更新的温度权重参数 (w_low / w_high)")
+                new_low = float(req.w_low) if req.w_low is not None else float(self.def_mpc.get("w_low", 14.0))
+                new_high = float(req.w_high) if req.w_high is not None else float(self.def_mpc.get("w_high", 11.0))
+
+            self.def_mpc["w_low"] = round(new_low, 4)
+            self.def_mpc["w_high"] = round(new_high, 4)
+            # 无扰热更新控制器默认配置，保留连续 IMC 滤波状态，仅清空同拍去重与预览缓存以即时生效
+            self.controller.cfg = self._build_mpc_config(None)
+            self._last_ctrl_key = None
+            self._last_ctrl_result = None
+            self._last_dashboard_decision = None
+
+            persisted = False
+            if req.persist and self.config_path is not None:
+                cfg_file = self.config_path
+                raw_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+                def_mpc_y = raw_cfg.setdefault("default_mpc", {})
+                def_mpc_y["w_low"] = round(new_low, 4)
+                def_mpc_y["w_high"] = round(new_high, 4)
+                tmp_path = cfg_file.with_suffix(cfg_file.suffix + ".tmp")
+                tmp_path.write_text(
+                    yaml.safe_dump(raw_cfg, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+                tmp_path.replace(cfg_file)
+                persisted = True
+
+            logger.info(
+                "温度上下限权重已无扰热更新 (reset=%s, persist=%s): w_low=%.2f, w_high=%.2f",
+                req.reset_default,
+                persisted,
+                new_low,
+                new_high,
+            )
+
+        out = self.get_mpc_weights_config()
+        out["ok"] = True
+        out["persisted"] = persisted
+        return out
 
     def start(self, enable_backfill: bool | None = None, start_poller: bool = True) -> None:
         """启动引擎：执行可选 60min 历史回填并拉起后台定时采样线程。"""
@@ -446,21 +791,22 @@ class V9ControlEngine:
                 c1_mask.astype(np.float32),
             ]).astype(np.float32)
 
-            aux_10, o2_dev_now = build_compact_aux_10ch(
-                t_hist.astype(np.float32),
-                sp_hist.astype(np.float32),
-                u_hist.astype(np.float32),
-                exog_11,
-                self.v10_cfg,
-                af_imp_kernel=self._v10_af_imp,
-            )
-            out = self.model(
-                temp_hist_raw=torch.from_numpy(t_hist.astype(np.float32)).unsqueeze(0).to(self.device),
-                coal_hist_raw=torch.from_numpy(u_hist.astype(np.float32)).unsqueeze(0).to(self.device),
-                af_hist_raw=torch.from_numpy(af_hist).unsqueeze(0).to(self.device),
-                aux_10ch=torch.from_numpy(aux_10).unsqueeze(0).to(self.device),
-                o2_dev_now=torch.tensor([o2_dev_now], dtype=torch.float32, device=self.device),
-            )
+            with self._model_lock:
+                aux_10, o2_dev_now = build_compact_aux_10ch(
+                    t_hist.astype(np.float32),
+                    sp_hist.astype(np.float32),
+                    u_hist.astype(np.float32),
+                    exog_11,
+                    self.v10_cfg,
+                    af_imp_kernel=self._v10_af_imp,
+                )
+                out = self.model(
+                    temp_hist_raw=torch.from_numpy(t_hist.astype(np.float32)).unsqueeze(0).to(self.device),
+                    coal_hist_raw=torch.from_numpy(u_hist.astype(np.float32)).unsqueeze(0).to(self.device),
+                    af_hist_raw=torch.from_numpy(af_hist).unsqueeze(0).to(self.device),
+                    aux_10ch=torch.from_numpy(aux_10).unsqueeze(0).to(self.device),
+                    o2_dev_now=torch.tensor([o2_dev_now], dtype=torch.float32, device=self.device),
+                )
             tau_t_s = float(out["tau_t"][0].item())
             dead_t_s = float(out["dead_time_t"][0].item())
         else:
@@ -548,14 +894,19 @@ class V9ControlEngine:
                     elapsed_s = raw_elapsed
 
             self.controller.cfg = mpc_cfg
+            gap_threshold_s = max(30.0, 6.0 * self.control_step_s)
+            raw_gap_s = None if self._last_ctrl_mono is None else (solve_mono - self._last_ctrl_mono)
             auto_gap_reset = (
                 should_update_state
                 and elapsed_s is not None
-                and elapsed_s > max(30.0, 6.0 * self.control_step_s)
+                and elapsed_s > gap_threshold_s
             )
             if should_update_state and (req.reset_state or auto_gap_reset):
                 self.controller.reset(prev_du=0.0)
                 elapsed_s = None
+
+            # 看板只读预览若距离上次实控已超过 gap_threshold_s，禁止混入陈旧的 IMC 历史预测
+            use_imc_history = not (preview_only and raw_gap_s is not None and raw_gap_s > gap_threshold_s)
 
             u_target, info = self.controller.compute_action(
                 cur_temp_c=cur_temp,
@@ -568,6 +919,7 @@ class V9ControlEngine:
                 u_max_tph=mv_high,
                 elapsed_s=elapsed_s,
                 update_state=should_update_state,
+                use_imc_history=use_imc_history,
             )
 
         dmv = float(u_target - cur_mv)
@@ -638,6 +990,8 @@ class V9ControlEngine:
                 "dmv_max": mpc_cfg.du_max,
                 "temp_low": mpc_cfg.temp_low_c,
                 "temp_high": mpc_cfg.temp_high_c,
+                "w_low": mpc_cfg.w_low,
+                "w_high": mpc_cfg.w_high,
                 "sp": cur_sp,
             },
             "forecast": {
@@ -789,6 +1143,8 @@ class V9ControlEngine:
             "latest": st.get("latest"),
             "history": history,
             "decision": decision,
+            "step_response": self.get_step_response_config(),
+            "mpc_weights": self.get_mpc_weights_config(),
             "recent_decisions": recent_list[:30],
         }
 
@@ -824,7 +1180,7 @@ def create_app(
     Mock Provider 进行离线联调与单元测试。
     """
     cfg_dict = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
-    engine = V9ControlEngine(cfg_dict, provider=provider)
+    engine = V9ControlEngine(cfg_dict, provider=provider, config_path=config_path)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -879,6 +1235,56 @@ def create_app(
         """返回监控页面所需的只读历史输入、未来 15min 预测与未来决策计划快照。"""
         return JSONResponse(engine.get_dashboard_snapshot())
 
+    async def get_step_response(_request: Request) -> JSONResponse:
+        """读取当前生效的阶跃响应物理核参数与 0~15min 单位阶跃响应预览曲线。"""
+        return JSONResponse(engine.get_step_response_config())
+
+    async def post_step_response(request: Request) -> JSONResponse:
+        """热更新阶跃响应参数（尾煤/替代燃料 K、τ、θ 与温度加速系数），支持持久化与一键重置。"""
+        raw_body = await request.body()
+        if not raw_body or not raw_body.strip():
+            return JSONResponse({"detail": "请求体不能为空"}, status_code=400)
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"detail": f"请求体不是合法 JSON: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"detail": "请求体必须为 JSON 对象"}, status_code=400)
+        try:
+            req_model = StepResponseUpdateRequest.model_validate(parsed)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            updated = engine.update_step_response(req_model)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(updated)
+
+    async def get_mpc_weights(_request: Request) -> JSONResponse:
+        """读取当前生效的温度上下限惩罚权重 (w_low / w_high) 与默认值。"""
+        return JSONResponse(engine.get_mpc_weights_config())
+
+    async def post_mpc_weights(request: Request) -> JSONResponse:
+        """无扰热更新控制器温度上下限权重 (w_low / w_high)，支持 YAML 持久化与一键重置。"""
+        raw_body = await request.body()
+        if not raw_body or not raw_body.strip():
+            return JSONResponse({"detail": "请求体不能为空"}, status_code=400)
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"detail": f"请求体不是合法 JSON: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"detail": "请求体必须为 JSON 对象"}, status_code=400)
+        try:
+            req_model = MPCWeightsUpdateRequest.model_validate(parsed)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            updated = engine.update_mpc_weights(req_model)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(updated)
+
     async def control(request: Request) -> JSONResponse:
         """执行一次预测 + 前瞻控制求解；请求体可为空或仅传需要覆盖的配置项。"""
         raw_body = await request.body()
@@ -914,6 +1320,10 @@ def create_app(
             Route("/health", health, methods=["GET"]),
             Route("/v1/buffer/latest", buffer_latest, methods=["GET"]),
             Route("/v1/dashboard/snapshot", dashboard_snapshot, methods=["GET"]),
+            Route("/v1/step-response", get_step_response, methods=["GET"]),
+            Route("/v1/step-response", post_step_response, methods=["POST"]),
+            Route("/v1/mpc-weights", get_mpc_weights, methods=["GET"]),
+            Route("/v1/mpc-weights", post_mpc_weights, methods=["POST"]),
             Route("/v1/control", control, methods=["POST"]),
         ],
         lifespan=lifespan,
