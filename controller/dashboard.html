@@ -83,6 +83,52 @@
   }
   button:hover, select:hover { border-color: var(--blue); }
   button.active { background: rgba(56, 189, 248, 0.2); border-color: var(--blue); color: #fff; }
+  button.primary { background: rgba(34, 197, 94, 0.22); border-color: rgba(34, 197, 94, 0.65); color: #dcfce7; font-weight: 600; }
+  button.primary:hover { background: rgba(34, 197, 94, 0.34); border-color: var(--green); }
+  button.warn-btn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
+  button.warn-btn:hover { border-color: var(--amber); }
+  .sr-panel {
+    display: none;
+    background: var(--panel);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .sr-panel.open { display: block; }
+  .sr-body {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr;
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 980px) { .sr-body { grid-template-columns: 1fr; } }
+  .sr-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(110px, 1fr));
+    gap: 8px 10px;
+    margin-bottom: 10px;
+  }
+  @media (max-width: 720px) { .sr-grid { grid-template-columns: repeat(2, 1fr); } }
+  .sr-field { display: flex; flex-direction: column; gap: 3px; }
+  .sr-field label { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .sr-field input[type="number"] {
+    background: #0b1220;
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .sr-field input[type="number"]:focus { outline: none; border-color: var(--blue); }
+  .sr-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sr-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .sr-msg { font-size: 12px; color: var(--muted); }
+  .sr-msg.ok { color: var(--green); }
+  .sr-msg.err { color: var(--red); }
+  .sr-preview-box { background: #0b1220; border: 1px solid var(--panel-border); border-radius: 8px; padding: 8px 10px; }
+  .sr-preview-stats { font-size: 11.5px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
   .alert-bar {
     display: none;
     padding: 9px 14px;
@@ -133,8 +179,19 @@
   .swatch.dashed { background: transparent; border-top: 2px dashed; height: 0; }
   .swatch.band { height: 10px; opacity: 0.45; }
   .canvas-wrap { position: relative; width: 100%; }
-  .coal-split { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
-  @media (max-width: 900px) { .coal-split { grid-template-columns: 1fr; } }
+  .sync-crosshair {
+    position: absolute;
+    pointer-events: none;
+    display: none;
+    width: 1px;
+    border-left: 1px dashed rgba(250, 204, 21, 0.72);
+    z-index: 6;
+  }
+  .coal-zoom-wrap {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(51, 65, 85, 0.7);
+  }
   canvas { width: 100%; display: block; border-radius: 6px; background: #0b1220; }
   .tooltip {
     position: absolute;
@@ -226,6 +283,8 @@
         <option value="60">完整 60 分钟 + 未来 15 分钟</option>
         <option value="10">近 10 分钟 + 未来 15 分钟 (局部放大)</option>
       </select>
+      <button id="toggleSrBtn">⚙ 阶跃响应参数</button>
+      <button id="toggleMwBtn">⚖ 温度权重</button>
       <button id="toggleScenBtn" class="active">显示 K=5 剧本</button>
       <button id="pauseBtn">暂停刷新 (5s)</button>
       <button id="refreshBtn">立即刷新</button>
@@ -233,6 +292,108 @@
   </div>
 
   <div id="alertBar" class="alert-bar"></div>
+
+  <!-- 阶跃响应参数在线配置面板（可折叠） -->
+  <div id="srPanel" class="sr-panel">
+    <div class="chart-header" style="margin-bottom:10px;">
+      <div class="chart-title">
+        ⚙ 双燃料阶跃响应在线配置
+        <span id="srModBadge" class="badge" style="margin-left:6px;">模型默认</span>
+        <span style="color:var(--muted);font-size:11.5px;font-weight:400;margin-left:6px;">前后端剥离、在途尾迹与 MPC 动态矩阵同步热生效</span>
+      </div>
+      <button id="closeSrBtn" style="padding:3px 8px;">收起</button>
+    </div>
+    <div class="sr-body">
+      <div>
+        <div class="sr-grid">
+          <div class="sr-field">
+            <label><span>尾煤增益 K_u</span><span>℃/(t/h)</span></label>
+            <input id="srCoalGain" type="number" step="0.1" min="1" max="40">
+          </div>
+          <div class="sr-field">
+            <label><span>尾煤时间常数 τ_u0</span><span>s</span></label>
+            <input id="srCoalTau" type="number" step="5" min="30" max="900">
+          </div>
+          <div class="sr-field">
+            <label><span>尾煤纯滞后 θ_u0</span><span>s</span></label>
+            <input id="srCoalDead" type="number" step="5" min="15" max="120">
+          </div>
+          <div class="sr-field">
+            <label><span>温度加速 α_T</span><span>0=固定核</span></label>
+            <input id="srAlphaTemp" type="number" step="0.02" min="0" max="0.5">
+          </div>
+          <div class="sr-field">
+            <label><span>替代燃料 K_af</span><span>℃/(t/h)</span></label>
+            <input id="srAfGain" type="number" step="0.1" min="0" max="30">
+          </div>
+          <div class="sr-field">
+            <label><span>替代燃料 τ_af0</span><span>s</span></label>
+            <input id="srAfTau" type="number" step="5" min="30" max="900">
+          </div>
+          <div class="sr-field">
+            <label><span>替代燃料 θ_af0</span><span>s</span></label>
+            <input id="srAfDead" type="number" step="5" min="15" max="600">
+          </div>
+          <div class="sr-field">
+            <label><span>MPC 死区屏蔽 N1</span><span>s</span></label>
+            <input id="srPredStart" type="number" step="5" min="0" max="180">
+          </div>
+        </div>
+        <div class="sr-actions">
+          <button id="srApplyBtn" class="primary">应用并立即生效</button>
+          <button id="srResetBtn" class="warn-btn">恢复模型默认</button>
+          <label class="sr-check"><input id="srPersistChk" type="checkbox" checked> 同步写入 YAML（重启保留）</label>
+          <span id="srMsg" class="sr-msg"></span>
+        </div>
+      </div>
+      <div class="sr-preview-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-size:11.5px;color:var(--muted);">
+          <span>0~15min 单位阶跃响应预览 (+1 t/h)</span>
+          <span><span style="color:#38bdf8;">— 尾煤</span> &nbsp;<span style="color:#fb923c;">-- 替燃</span> &nbsp;<span style="color:#64748b;">··· 默认</span></span>
+        </div>
+        <canvas id="srPreviewCanvas" data-height="118" style="height:118px;"></canvas>
+        <div id="srPreviewStats" class="sr-preview-stats"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 温度上下限权重在线配置面板（可折叠，无扰热生效） -->
+  <div id="mwPanel" class="sr-panel">
+    <div class="chart-header" style="margin-bottom:10px;">
+      <div class="chart-title">
+        ⚖ 温度上下限越界惩罚权重在线配置 (w_low / w_high)
+        <span id="mwModBadge" class="badge" style="margin-left:6px;">启动默认</span>
+        <span style="color:var(--muted);font-size:11.5px;font-weight:400;margin-left:6px;">无扰热生效（保留连续 IMC 滤波）；若 APC 请求显式传入 w_low/w_high 则以请求优先</span>
+      </div>
+      <button id="closeMwBtn" style="padding:3px 8px;">收起</button>
+    </div>
+    <div class="sr-body">
+      <div>
+        <div class="sr-grid" style="grid-template-columns: repeat(2, minmax(180px, 1fr));">
+          <div class="sr-field">
+            <label><span>欠温惩罚权重 w_low（保下限 &lt; T_low）</span><span>0 ~ 200</span></label>
+            <input id="mwWLow" type="number" step="0.5" min="0" max="200">
+          </div>
+          <div class="sr-field">
+            <label><span>超温惩罚权重 w_high（压上限 &gt; T_high）</span><span>0 ~ 200</span></label>
+            <input id="mwWHigh" type="number" step="0.5" min="0" max="200">
+          </div>
+        </div>
+        <div class="sr-actions">
+          <button id="mwApplyBtn" class="primary">应用并立即生效</button>
+          <button id="mwResetBtn" class="warn-btn">恢复启动默认</button>
+          <label class="sr-check"><input id="mwPersistChk" type="checkbox" checked> 同步写入 YAML（重启保留）</label>
+          <span id="mwMsg" class="sr-msg"></span>
+        </div>
+      </div>
+      <div class="sr-preview-box">
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">
+          等效走廊刚度实时测算（含情景期望 1.0 + CVaR ρ + 绿线护栏 γ）
+        </div>
+        <div id="mwPreviewStats" class="sr-preview-stats" style="margin-top:0;flex-direction:column;gap:5px;line-height:1.5;"></div>
+      </div>
+    </div>
+  </div>
 
   <div class="kpi-grid">
     <div class="kpi-card">
@@ -282,15 +443,16 @@
     </div>
     <div class="canvas-wrap">
       <canvas id="tempCanvas" data-height="270" style="height:270px;"></canvas>
+      <div id="tempCrosshair" class="sync-crosshair"></div>
       <div id="tempTooltip" class="tooltip"></div>
     </div>
     <div id="scenBar" class="scen-bar"></div>
   </div>
 
-  <!-- 图 2: 尾煤输入 + 未来决策曲线（左：全局联动，右：未来控制时域精细放大） -->
+  <!-- 图 2: 尾煤输入 + 未来决策曲线（主图与① PV 严格同轴对齐，下方附未来控制时域局部放大） -->
   <div class="chart-panel">
     <div class="chart-header">
-      <div class="chart-title">② 尾煤流量：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来控制时域 MPC 优化决策曲线 (t/h)</div>
+      <div class="chart-title">② 尾煤流量（与① PV 严格同时间轴对齐）：历史输入 (`feed_set` / `feed_actual`) &rarr; 未来控制时域 MPC 优化决策曲线 (t/h)</div>
       <div class="legend">
         <span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>历史给定 feed_set</span>
         <span class="legend-item"><span class="swatch dashed" style="border-color:#2dd4bf;"></span>历史反馈 feed_actual</span>
@@ -299,15 +461,14 @@
         <span class="legend-item"><span class="dot" style="background:#facc15;width:9px;height:9px;"></span>本拍下发目标 mv_target</span>
       </div>
     </div>
-    <div class="coal-split">
-      <div class="canvas-wrap">
-        <canvas id="coalCanvas" data-height="225" style="height:225px;"></canvas>
-        <div id="coalTooltip" class="tooltip"></div>
-      </div>
-      <div class="canvas-wrap">
-        <canvas id="planZoomCanvas" data-height="225" style="height:225px;"></canvas>
-        <div id="planZoomTooltip" class="tooltip"></div>
-      </div>
+    <div class="canvas-wrap">
+      <canvas id="coalCanvas" data-height="215" style="height:215px;"></canvas>
+      <div id="coalCrosshair" class="sync-crosshair"></div>
+      <div id="coalTooltip" class="tooltip"></div>
+    </div>
+    <div class="canvas-wrap coal-zoom-wrap">
+      <canvas id="planZoomCanvas" data-height="135" style="height:135px;"></canvas>
+      <div id="planZoomTooltip" class="tooltip"></div>
     </div>
   </div>
 
@@ -331,7 +492,7 @@
   <div class="table-panel">
     <div class="chart-header" style="margin-bottom:8px;">
       <div class="chart-title">④ 近期 APC 控制决策记录（最新 30 拍，按时间倒序）</div>
-      <span style="color:var(--muted);font-size:11.5px;">本页面调用 `/v1/dashboard/snapshot` 严格只读，绝不干扰或推进线上控制状态</span>
+      <span style="color:var(--muted);font-size:11.5px;">定时刷新调用 `/v1/dashboard/snapshot` 严格只读；仅点击“应用”时通过 `/v1/step-response` 热更新阶跃核</span>
     </div>
     <table>
       <thead>
@@ -363,12 +524,34 @@
   let showScenarios = true;
   let lastData = null;
   let timerId = null;
+  let srMeta = null;
+  let srDirty = false;
+  let mwMeta = null;
+  let mwDirty = false;
   let knownUiVersion = null;
   const SCEN_COLORS = ["#f472b6", "#facc15", "#a78bfa", "#60a5fa", "#f87171"];
   const selectedScens = new Set();
   let hoveredScen = null;
   const seriesVis = { zone: true, hist: true, sp: true, freeMean: true, closed: true, band: true };
   let lastTempRenderArgs = null;
+  const syncAxisMeta = { temp: null, coal: null };
+
+  function updateSyncCrosshair(sec) {
+    for (const key of ["temp", "coal"]) {
+      const m = syncAxisMeta[key];
+      const el = $(key === "temp" ? "tempCrosshair" : "coalCrosshair");
+      if (!el) continue;
+      if (sec === null || !m || sec < m.xMin || sec > m.xMax) {
+        el.style.display = "none";
+        continue;
+      }
+      const px = m.pad.left + ((sec - m.xMin) / (m.xMax - m.xMin)) * m.plotW;
+      el.style.left = px.toFixed(1) + "px";
+      el.style.top = m.pad.top + "px";
+      el.style.height = m.plotH + "px";
+      el.style.display = "block";
+    }
+  }
 
   const $ = (id) => document.getElementById(id);
   const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(Number(v))) ? "--" : Number(v).toFixed(d);
@@ -399,6 +582,306 @@
     $("pauseBtn").classList.toggle("active", paused);
   });
   $("refreshBtn").addEventListener("click", () => fetchSnapshot());
+
+  // 阶跃响应在线配置面板交互与 0~15min 二阶 Erlang 曲线实时预览
+  const srInputIds = ["srCoalGain", "srCoalTau", "srCoalDead", "srAlphaTemp", "srAfGain", "srAfTau", "srAfDead", "srPredStart"];
+  function calcErlangStep(kGain, tauS, deadS, order = 2) {
+    const pts = [];
+    const tau = Math.max(Number(tauS) || 200, 1);
+    const dead = Math.max(Number(deadS) || 15, 0);
+    const kg = Number(kGain) || 0;
+    for (let k = 1; k <= 60; k++) {
+      const t = k * 15;
+      const eff = Math.max(0, t - dead);
+      let s = 0;
+      if (eff > 0) {
+        const z = eff / tau;
+        s = (order === 1) ? (1 - Math.exp(-z)) : (1 - (1 + z) * Math.exp(-z));
+      }
+      pts.push(kg * s);
+    }
+    return pts;
+  }
+
+  function readSrForm() {
+    return {
+      coal_gain_c_per_tph: parseFloat($("srCoalGain").value),
+      coal_tau_s: parseFloat($("srCoalTau").value),
+      coal_dead_s: parseFloat($("srCoalDead").value),
+      kinetics_alpha_temp: parseFloat($("srAlphaTemp").value),
+      af_gain_c_per_tph: parseFloat($("srAfGain").value),
+      af_tau_s: parseFloat($("srAfTau").value),
+      af_dead_s: parseFloat($("srAfDead").value),
+      pred_start_s: parseFloat($("srPredStart").value),
+    };
+  }
+
+  function fillSrForm(cur) {
+    if (!cur) return;
+    $("srCoalGain").value = cur.coal_gain_c_per_tph ?? "";
+    $("srCoalTau").value = cur.coal_tau_s ?? "";
+    $("srCoalDead").value = cur.coal_dead_s ?? "";
+    $("srAlphaTemp").value = cur.kinetics_alpha_temp ?? "";
+    $("srAfGain").value = cur.af_gain_c_per_tph ?? "";
+    $("srAfTau").value = cur.af_tau_s ?? "";
+    $("srAfDead").value = cur.af_dead_s ?? "";
+    $("srPredStart").value = cur.pred_start_s ?? "";
+  }
+
+  function drawSrPreview() {
+    if (!$("srPanel").classList.contains("open")) return;
+    const canvas = $("srPreviewCanvas");
+    const { ctx, w, h } = setupCanvas(canvas);
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 38, r: 10, t: 8, b: 20 };
+    const pw = Math.max(40, w - pad.l - pad.r);
+    const ph = Math.max(30, h - pad.t - pad.b);
+
+    const cur = readSrForm();
+    const order = srMeta?.current?.kernel_order ?? 2;
+    const coalPts = calcErlangStep(cur.coal_gain_c_per_tph, cur.coal_tau_s, cur.coal_dead_s, order);
+    const afPts = calcErlangStep(cur.af_gain_c_per_tph, cur.af_tau_s, cur.af_dead_s, order);
+    const def = srMeta?.defaults;
+    const defPts = def ? calcErlangStep(def.coal_gain_c_per_tph, def.coal_tau_s, def.coal_dead_s, order) : [];
+
+    const allVals = [0, 1, ...coalPts, ...afPts, ...defPts];
+    const yMax = Math.max(5, Math.ceil(Math.max(...allVals) * 1.12));
+    const sx = (idx) => pad.l + ((idx + 1) / 60) * pw;
+    const sy = (v) => pad.t + ph - (v / yMax) * ph;
+
+    // 网格与坐标
+    ctx.strokeStyle = "rgba(148,163,184,0.16)";
+    ctx.lineWidth = 1;
+    ctx.font = "10px -apple-system, sans-serif";
+    ctx.fillStyle = "#94a3b8";
+    for (let i = 0; i <= 3; i++) {
+      const yv = (yMax * i) / 3;
+      const py = sy(yv);
+      ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
+      ctx.textAlign = "right"; ctx.fillText(yv.toFixed(1), pad.l - 4, py + 3);
+    }
+    [3, 5, 10, 15].forEach((m) => {
+      const px = pad.l + (m / 15) * pw;
+      ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
+      ctx.textAlign = "center"; ctx.fillText(`${m}m`, px, h - 5);
+    });
+
+    function plotLine(pts, color, dash, width) {
+      if (!pts.length) return;
+      ctx.save();
+      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, sy(0));
+      pts.forEach((v, idx) => ctx.lineTo(sx(idx), sy(v)));
+      ctx.stroke();
+      ctx.restore();
+    }
+    plotLine(defPts, "#64748b", [2, 3], 1.2);
+    plotLine(afPts, "#fb923c", [5, 3], 1.5);
+    plotLine(coalPts, "#38bdf8", [], 2.2);
+
+    $("srPreviewStats").innerHTML =
+      `<span>尾煤 +3m/5m/10m/15m: <b style="color:#38bdf8">${fmt(coalPts[11], 2)} / ${fmt(coalPts[19], 2)} / ${fmt(coalPts[39], 2)} / ${fmt(coalPts[59], 2)} ℃</b></span>` +
+      `<span>替燃 +10m/15m: <b style="color:#fb923c">${fmt(afPts[39], 2)} / ${fmt(afPts[59], 2)} ℃</b></span>`;
+  }
+
+  function syncStepResponseUi(sr) {
+    if (!sr) return;
+    srMeta = sr;
+    const mod = Boolean(sr.modified);
+    const cur = sr.current || {};
+    $("toggleSrBtn").textContent = `⚙ 阶跃参数 (K=${fmt(cur.coal_gain_c_per_tph, 1)}, τ=${fmt(cur.coal_tau_s, 0)}s)`;
+    $("toggleSrBtn").classList.toggle("warn-btn", mod);
+    $("srModBadge").textContent = mod ? "已热调覆盖" : "模型默认";
+    $("srModBadge").className = mod ? "badge warn" : "badge ok";
+    const editable = Boolean(sr.editable);
+    srInputIds.forEach((id) => { $(id).disabled = !editable; });
+    $("srApplyBtn").disabled = !editable;
+    $("srResetBtn").disabled = !editable;
+    $("srPersistChk").disabled = !editable || !sr.can_persist;
+    if (!sr.can_persist) $("srPersistChk").checked = false;
+    if (!srDirty) {
+      fillSrForm(cur);
+      drawSrPreview();
+    }
+  }
+
+  function setSrMsg(text, cls = "") {
+    const el = $("srMsg");
+    el.textContent = text;
+    el.className = cls ? `sr-msg ${cls}` : "sr-msg";
+  }
+
+  $("toggleSrBtn").addEventListener("click", () => {
+    const panel = $("srPanel");
+    panel.classList.toggle("open");
+    $("toggleSrBtn").classList.toggle("active", panel.classList.contains("open"));
+    if (panel.classList.contains("open")) {
+      if (!srDirty && srMeta?.current) fillSrForm(srMeta.current);
+      drawSrPreview();
+    }
+  });
+  $("closeSrBtn").addEventListener("click", () => {
+    $("srPanel").classList.remove("open");
+    $("toggleSrBtn").classList.remove("active");
+  });
+  srInputIds.forEach((id) => {
+    $(id).addEventListener("input", () => {
+      srDirty = true;
+      setSrMsg("参数已编辑（未应用）");
+      drawSrPreview();
+    });
+  });
+
+  async function submitStepResponse(payload, actionLabel) {
+    setSrMsg(`${actionLabel}中...`);
+    try {
+      const resp = await fetch("/v1/step-response", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await resp.json();
+      if (!resp.ok) {
+        const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+        throw new Error(detail || `HTTP ${resp.status}`);
+      }
+      srDirty = false;
+      syncStepResponseUi(body);
+      setSrMsg(`${actionLabel}成功${body.persisted ? "（已写入 YAML）" : "（仅内存生效）"}`, "ok");
+      await fetchSnapshot();
+    } catch (err) {
+      setSrMsg(`${actionLabel}失败: ${err.message}`, "err");
+    }
+  }
+
+  $("srApplyBtn").addEventListener("click", () => {
+    const vals = readSrForm();
+    for (const [k, v] of Object.entries(vals)) {
+      if (!Number.isFinite(v)) {
+        setSrMsg(`参数 ${k} 非法，请填写有效数值`, "err");
+        return;
+      }
+    }
+    vals.persist = Boolean($("srPersistChk").checked);
+    submitStepResponse(vals, "应用");
+  });
+
+  $("srResetBtn").addEventListener("click", () => {
+    submitStepResponse({ reset_default: true, persist: Boolean($("srPersistChk").checked) }, "恢复默认");
+  });
+
+  // 温度上下限惩罚权重 (w_low / w_high) 在线无扰配置面板交互
+  const mwInputIds = ["mwWLow", "mwWHigh"];
+  function readMwForm() {
+    return {
+      w_low: parseFloat($("mwWLow").value),
+      w_high: parseFloat($("mwWHigh").value),
+    };
+  }
+  function fillMwForm(cur) {
+    if (!cur) return;
+    $("mwWLow").value = cur.w_low ?? "";
+    $("mwWHigh").value = cur.w_high ?? "";
+  }
+  function renderMwPreview() {
+    const cur = readMwForm();
+    const ctx = mwMeta?.context || { w_track: 2.5, mean_zone_weight: 3.0, risk_weight: 0.15, under_huber_delta_c: 25, over_huber_delta_c: 35 };
+    const def = mwMeta?.defaults || {};
+    const mult = 1.0 + Number(ctx.risk_weight ?? 0.15) + Number(ctx.mean_zone_weight ?? 3.0);
+    const wTrack = Math.max(Number(ctx.w_track ?? 2.5), 1e-6);
+    const wl = Number.isFinite(cur.w_low) ? cur.w_low : 0;
+    const wh = Number.isFinite(cur.w_high) ? cur.w_high : 0;
+    const effLo = wl * mult;
+    const effHi = wh * mult;
+    const ratioStr = wh > 1e-6 ? `${(wl / wh).toFixed(2)} : 1` : "∞ : 1";
+    const satLo = wl * 2.0 * Number(ctx.under_huber_delta_c ?? 25);
+    const satHi = wh * 2.0 * Number(ctx.over_huber_delta_c ?? 35);
+    $("mwPreviewStats").innerHTML =
+      `<div>欠温等效刚度: <b style="color:#38bdf8">${effLo.toFixed(1)}</b>（相对 SP 追踪 w_track=${fmt(wTrack, 1)} 约 <b>${(effLo / wTrack).toFixed(1)}×</b>） | 饱和梯度上限: <b>${satLo.toFixed(0)}</b></div>` +
+      `<div>超温等效刚度: <b style="color:#fb923c">${effHi.toFixed(1)}</b>（相对 SP 追踪约 <b>${(effHi / wTrack).toFixed(1)}×</b>） | 饱和梯度上限: <b>${satHi.toFixed(0)}</b></div>` +
+      `<div>非对称比 w_low : w_high = <b style="color:#f8fafc">${ratioStr}</b> | 启动默认: L=${fmt(def.w_low, 1)} / H=${fmt(def.w_high, 1)}</div>`;
+  }
+  function setMwMsg(text, cls = "") {
+    const el = $("mwMsg");
+    el.textContent = text;
+    el.className = cls ? `sr-msg ${cls}` : "sr-msg";
+  }
+  function syncMpcWeightsUi(mw) {
+    if (!mw) return;
+    mwMeta = mw;
+    const mod = Boolean(mw.modified);
+    const cur = mw.current || {};
+    $("toggleMwBtn").textContent = `⚖ 温度权重 (L=${fmt(cur.w_low, 1)} / H=${fmt(cur.w_high, 1)})`;
+    $("toggleMwBtn").classList.toggle("warn-btn", mod);
+    $("mwModBadge").textContent = mod ? "已热调覆盖" : "启动默认";
+    $("mwModBadge").className = mod ? "badge warn" : "badge ok";
+    const editable = Boolean(mw.editable);
+    mwInputIds.forEach((id) => { $(id).disabled = !editable; });
+    $("mwApplyBtn").disabled = !editable;
+    $("mwResetBtn").disabled = !editable;
+    $("mwPersistChk").disabled = !editable || !mw.can_persist;
+    if (!mw.can_persist) $("mwPersistChk").checked = false;
+    if (!mwDirty) {
+      fillMwForm(cur);
+      renderMwPreview();
+    }
+  }
+  $("toggleMwBtn").addEventListener("click", () => {
+    const panel = $("mwPanel");
+    panel.classList.toggle("open");
+    $("toggleMwBtn").classList.toggle("active", panel.classList.contains("open"));
+    if (panel.classList.contains("open")) {
+      if (!mwDirty && mwMeta?.current) fillMwForm(mwMeta.current);
+      renderMwPreview();
+    }
+  });
+  $("closeMwBtn").addEventListener("click", () => {
+    $("mwPanel").classList.remove("open");
+    $("toggleMwBtn").classList.remove("active");
+  });
+  mwInputIds.forEach((id) => {
+    $(id).addEventListener("input", () => {
+      mwDirty = true;
+      setMwMsg("权重已编辑（未应用）");
+      renderMwPreview();
+    });
+  });
+  async function submitMpcWeights(payload, actionLabel) {
+    setMwMsg(`${actionLabel}中...`);
+    try {
+      const resp = await fetch("/v1/mpc-weights", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await resp.json();
+      if (!resp.ok) {
+        const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+        throw new Error(detail || `HTTP ${resp.status}`);
+      }
+      mwDirty = false;
+      syncMpcWeightsUi(body);
+      setMwMsg(`${actionLabel}成功${body.persisted ? "（已写入 YAML）" : "（仅内存生效）"}`, "ok");
+      await fetchSnapshot();
+    } catch (err) {
+      setMwMsg(`${actionLabel}失败: ${err.message}`, "err");
+    }
+  }
+  $("mwApplyBtn").addEventListener("click", () => {
+    const vals = readMwForm();
+    for (const [k, v] of Object.entries(vals)) {
+      if (!Number.isFinite(v) || v < 0 || v > 200) {
+        setMwMsg(`参数 ${k} 非法，须在 [0, 200] 区间内`, "err");
+        return;
+      }
+    }
+    vals.persist = Boolean($("mwPersistChk").checked);
+    submitMpcWeights(vals, "应用");
+  });
+  $("mwResetBtn").addEventListener("click", () => {
+    submitMpcWeights({ reset_default: true, persist: Boolean($("mwPersistChk").checked) }, "恢复默认");
+  });
   $("histWindow").addEventListener("change", () => { if (lastData) renderAll(lastData); });
   $("toggleScenBtn").addEventListener("click", () => {
     showScenarios = !showScenarios;
@@ -656,6 +1139,7 @@
     const pad = { left: 56, right: 20, top: 14, bottom: 26 };
     const plotW = w - pad.left - pad.right;
     const plotH = h - pad.top - pad.bottom;
+    syncAxisMeta.temp = { pad, plotW, plotH, xMin, xMax };
 
     const app = dec ? (dec.applied_config || {}) : {};
     const tLow = app.temp_low ?? 880;
@@ -855,11 +1339,13 @@
       const my = ev.clientY - rect.top;
       if (mx < pad.left || mx > pad.left + plotW || my < pad.top || my > pad.top + plotH) {
         tip.style.display = "none";
+        updateSyncCrosshair(null);
         canvas.style.cursor = "default";
         if (hoveredScen !== null) { hoveredScen = null; redrawTempCanvasOnly(); }
         return;
       }
       const sec = xMin + ((mx - pad.left) / plotW) * (xMax - xMin);
+      updateSyncCrosshair(sec);
       const hitScen = findNearestScenarioAt(mx, my);
       canvas.style.cursor = (hitScen !== null) ? "pointer" : "default";
       if (hitScen !== hoveredScen) {
@@ -902,6 +1388,7 @@
     };
     canvas.onmouseleave = () => {
       tip.style.display = "none";
+      updateSyncCrosshair(null);
       canvas.style.cursor = "default";
       if (hoveredScen !== null) {
         hoveredScen = null;
@@ -936,6 +1423,7 @@
     const pad = { left: 56, right: 20, top: 14, bottom: 26 };
     const plotW = w - pad.left - pad.right;
     const plotH = h - pad.top - pad.bottom;
+    syncAxisMeta.coal = { pad, plotW, plotH, xMin, xMax };
 
     const app = dec ? (dec.applied_config || {}) : {};
     const mvLo = app.mv_low ?? histF.s.mv_low?.slice(-1)[0] ?? 2;
@@ -1011,7 +1499,7 @@
           + `<div>生效限幅: [${fmt(mvLo, 1)}, ${fmt(mvHi, 1)}]</div>`;
       }
       return null;
-    });
+    }, updateSyncCrosshair);
   }
 
   function computePlanTicks(xMax, plotW) {
@@ -1175,12 +1663,17 @@
     return best;
   }
 
-  function bindHover(canvas, tip, pad, plotW, xMin, xMax, htmlFn) {
+  function bindHover(canvas, tip, pad, plotW, xMin, xMax, htmlFn, onSecChange = null) {
     canvas.onmousemove = (ev) => {
       const rect = canvas.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
-      if (mx < pad.left || mx > pad.left + plotW) { tip.style.display = "none"; return; }
+      if (mx < pad.left || mx > pad.left + plotW) {
+        tip.style.display = "none";
+        if (onSecChange) onSecChange(null);
+        return;
+      }
       const sec = xMin + ((mx - pad.left) / plotW) * (xMax - xMin);
+      if (onSecChange) onSecChange(sec);
       const html = htmlFn(sec);
       if (!html) { tip.style.display = "none"; return; }
       tip.innerHTML = html;
@@ -1189,7 +1682,10 @@
       tip.style.left = Math.max(4, left) + "px";
       tip.style.top = "10px";
     };
-    canvas.onmouseleave = () => { tip.style.display = "none"; };
+    canvas.onmouseleave = () => {
+      tip.style.display = "none";
+      if (onSecChange) onSecChange(null);
+    };
   }
 
   function renderAll(data) {
@@ -1242,7 +1738,9 @@
     else if (curT > tHigh) { $("kpiTempState").textContent = "超温预警"; $("kpiTempState").style.color = "#ef4444"; }
     else { $("kpiTempState").textContent = "走廊内"; $("kpiTempState").style.color = "#22c55e"; }
     const diffStr = (Number.isFinite(Number(curT)) && Number.isFinite(Number(sp))) ? fmt(curT - sp, 1) : "--";
-    $("kpiTempSub").textContent = `安全走廊: ${fmt(tLow, 0)} ~ ${fmt(tHigh, 0)} ℃ | 偏差: ${diffStr} ℃`;
+    const wLoShow = app.w_low ?? data.mpc_weights?.current?.w_low;
+    const wHiShow = app.w_high ?? data.mpc_weights?.current?.w_high;
+    $("kpiTempSub").textContent = `走廊: ${fmt(tLow, 0)}~${fmt(tHigh, 0)}℃ | 偏差: ${diffStr}℃ | 权重 L=${fmt(wLoShow, 1)}/H=${fmt(wHiShow, 1)}`;
 
     if (dec && dec.ok) {
       const dmvStr = (dec.dmv >= 0 ? "+" : "") + fmt(dec.dmv, 3);
@@ -1272,6 +1770,10 @@
       $("kpiAge").textContent = `数据新鲜度 ${fmt(h.data_age_s, 1)}s`;
       $("kpiHealthSub").textContent = `推理 ${fmt(diag.infer_ms, 1)}ms + QP ${fmt(diag.qp_ms, 1)}ms | 缺失核心点: ${miss.length}`;
     }
+
+    // 同步阶跃响应参数与温度上下限权重 UI（未处于编辑态时刷新）
+    if (data.step_response) syncStepResponseUi(data.step_response);
+    if (data.mpc_weights) syncMpcWeightsUi(data.mpc_weights);
 
     // 绘图
     const histMin = parseInt($("histWindow").value, 10) || 20;
