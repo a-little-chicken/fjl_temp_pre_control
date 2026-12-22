@@ -1,0 +1,41 @@
+序号,信号名,位号,节点,角色,单位,倍率,说明
+1,decompose_temp,PA_441RPCK_TT.PV,dcs,核心目标,℃,1.0,分解炉出口温度主测点；90d P50=891.4℃；开窑期(>850℃)std=15.4℃ P95-P5=44.6℃ -> V10.1 平稳档
+2,decompose_press,PA_441RPCK_PP.PV,dcs,协变量,Pa,1.0,窑尾分解炉出口负压；90d P50=-430.5 Pa
+3,feed_set_1,NA_761RS01_SV.VALUE,dcs,操纵量1,t/h,1.0,1#尾煤秤给定；与PN_761RS01_AI8.PV相关 r=0.988；拉数自动与feed_set_2求和
+4,feed_set_2,NA_761RS02_SV.VALUE,dcs,操纵量2,t/h,1.0,2#尾煤秤给定(主力秤)；与PN_761RS02_AI8.PV相关 r=0.959；拉数自动与feed_set_1求和
+5,feed_actual_1,PN_761RS01_AI8.PV,dcs,物理核驱动输入1,t/h,1.0,1#尾煤秤流量反馈；拉数自动与feed_actual_2求和
+6,feed_actual_2,PN_761RS02_AI8.PV,dcs,物理核驱动输入2,t/h,1.0,2#尾煤秤流量反馈(主力)；拉数自动与feed_actual_1求和；双秤和 P50=8.6 / P99=19.8 / max=23.8 t/h
+7,wmc_high_limit_1,APC_K61_MVH.VALUE,dcs,未来已知协变量1,t/h,1.0,尾煤APC回路1上限(90d P50=23.5)；与wmc_high_limit_2求和作为总上限
+8,wmc_high_limit_2,APC_K62_MVH.VALUE,dcs,未来已知协变量2,t/h,1.0,尾煤APC回路2上限(90d P50=25.0)；与wmc_high_limit_1求和作为总上限
+9,wmc_low_limit_1,APC_K61_MVL.VALUE,dcs,未来已知协变量1,t/h,1.0,尾煤APC回路1下限(90d P50=0.5)；与wmc_low_limit_2求和作为总下限
+10,wmc_low_limit_2,APC_K62_MVL.VALUE,dcs,未来已知协变量2,t/h,1.0,尾煤APC回路2下限(90d P50=0.0)；与wmc_low_limit_1求和作为总下限
+11,wmc_auto_switch_1,APC_K61_AUTO.VALUE,dcs,全自动掩码1,0/1,1.0,尾煤APC回路1手自动开关(90d 自动占比~13%待确认)；双路取max判自动
+12,wmc_auto_switch_2,APC_K62_AUTO.VALUE,dcs,全自动掩码2,0/1,1.0,尾煤APC回路2手自动开关；双路取max判自动
+13,decompose_temp_sp,APC_K61_SV.VALUE,dcs,未来已知协变量,℃,1.0,分解炉出口温度设定值(90d P50=895.0)；与RTO_CalcinerExitTemp_Rec r=0.996 等价
+14,alt_fuel_1,AI631WF01.PV,dcs,物理核扰动输入1,t/h,1.0,替代燃料631WF01皮带秤反馈(90d P50=7.97)；拉数自动与alt_fuel_2求和
+15,alt_fuel_2,AI631WF02_LL.PV,dcs,物理核扰动输入2,t/h,1.0,替代燃料631WF02皮带秤反馈(90d P50=8.70)；与WF01相关仅 r=0.63(双皮带独立)；拉数自动与alt_fuel_1求和
+16,c5b_valve,AI631DG02ZT01.PV,dcs,协变量,%,1.0,阶梯炉侧分料阀开度反馈(90d P50=39.8 [29.9,55.2])
+17,sat_temp,PA_471YTZ_TT.PV,dcs,协变量+开窑判据,℃,1.0,二次风温/窑头罩温度(90d P50=1217.1)
+18,kiln_current_1,AI461KL01MT01I.PV,dcs,协变量1,A,1.0,窑主机电枢电流(90d P50=627.6A)；与从机 r=0.997；拉数自动与kiln_current_2求和
+19,kiln_current_2,AI461KL01MT02I.PV,dcs,协变量2,A,1.0,窑从机电枢电流；拉数自动与kiln_current_1求和
+20,kiln_feed,NA_431RS01_SI.VALUE,dcs,热平衡协变量,t/h,1.0,入窑生料投料量(90d P50=475.2 t/h)；与PN_431RS01_AI8 r=0.914
+21,ladder_pressure,AI631SB01_PP01.PV,dcs,协变量,Pa,1.0,阶梯炉负压主测点(90d P50=-342.8 Pa)
+22,ladder_t9,AI631SB01_TT09.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉左侧气体温度(90d P50=1030.4)
+23,ladder_t10,AI631SB01_TT10.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉右侧气体温度(90d P50=1036.1)
+24,ladder_t11,AI631SB01_TT11.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉顶部左侧气体温度(90d P50=879.6)
+25,ladder_t12,AI631SB01_TT12.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉顶部右侧气体温度(90d P50=980.9)
+26,ladder_mid_t8,AI631SB01_TT08.PV,dcs,辅助参考(不进高温聚合),℃,1.0,阶梯炉前部气体温度(90d P50=670.2)
+27,kiln_head_feed,PN_761RS03_AI8.PV,dcs,辅助参考,t/h,1.0,窑头煤粉秤流量反馈(90d P50=16.7 t/h)
+28,kiln_inlet_temp,PA_441YS_TT.PV,dcs,辅助参考,℃,1.0,烟室温度(90d P50=1088.8)
+29,rto_calciner_on,RTO_Allow_SP03.VALUE,dcs,投运状态,0/1,1.0,分解炉出口温度RTO投运状态(90d 冻结在1约96%)
+30,rto_calciner_min,RTO_CalcinerExitTemp_Min.VALUE,dcs,未来已知协变量,℃,1.0,分解炉温度RTO下限(90d P50=885.0 [780.7,910])
+31,rto_calciner_max,RTO_CalcinerExitTemp_Max.VALUE,dcs,未来已知协变量,℃,1.0,分解炉温度RTO上限(90d P50=895.0 [876.9,915])
+——,——,——,——,——,——,——,——（以下为 2026-12-16 双窗核验发现的排除/禁用位号，拉数脚本自动跳过）——
+X1,c1_o2,NA_AI441C1_O2.VALUE,dcs,禁用,%,1.0,预热器C1出口O2：90d 100%恒定0.549%(uniq=1)死表，建议走--o2-mode off
+X2,decomp_o2,NA_AI441PR_O2.VALUE,dcs,禁用,%,1.0,分解炉出口O2：90d P50=5.9 但波动异常大(P1=3.3/P99=22.9 std=6.4)噪表嫌疑，建议走--o2-mode off（待人工确认）
+X3,ladder_t3,AI631SB01_TT03.PV,dcs,禁用,℃,1.0,阶梯炉TT03：90d 100%恒定150.0℃坏偶，禁用
+X4,decompose_temp_bad,PA_441RP01_TT.PV,dcs,禁用,℃,1.0,分解炉底部温度：90d 100%恒定1362.8℃坏点，禁用
+X5,alt_fuel_5min,NA_TDRL_5MIN.VALUE,dcs,禁用,t/h,1.0,替代燃料皮带秤5分钟均值：90d 100%恒定19.55死点，禁用
+X6,apc_ftemp_sp,APC_Ftemp_SP.VALUE,dcs,禁用,℃,1.0,分解炉出口温度设定值(备用)：90d 100%恒定0.0死点，禁用
+X7,ladder_cold_t1_t7,AI631SB01_TT01~07.PV,dcs,禁用,℃,1.0,低温区热偶(耐火材料/铰刀温度 30~231℃)，不纳入模型
+X8,ai443wf01,AI443WF01_F.PV,dcs,禁用,t/h,1.0,443WF01替代燃料皮带秤反馈：InfluxDB 近90天无数据，禁用

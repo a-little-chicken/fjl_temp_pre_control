@@ -62,3 +62,15 @@ sites:
     scale_note: "单秤 (1.0)"
     config_file: "controller/service_config_yc.yaml"
     enabled: true
+
+  # 崇左汇鑫：S1/S2/S3 已完成，新 RTO 接入待 G5 重启窗口确认后启用（enabled 先置 false）
+  - id: "huixin"
+    name: "汇鑫"
+    full_name: "崇左汇鑫"
+    base_url: "http://192.168.111.223:8091"
+    model_version_hint: "V10.1 Full (72K, 待锁模)"
+    o2_mode_hint: "off (纯温度)"
+    control_step_s: 5.0
+    scale_note: "双秤求和总限幅 (1.0)"
+    config_file: "controller/service_config_hx.yaml"
+    enabled: false

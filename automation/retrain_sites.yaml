@@ -68,3 +68,22 @@ sites:
     train_epochs: 12
     rto_host: "root@192.168.99.131"
     auto_deploy: false
+
+  # 崇左汇鑫（S1/S2/S3 进行中）：enabled=false，待 Full 锁模 + S4 五维验收通过、
+  # 现场 RTO 主机与 InfluxDB 转发端口确认后开启
+  - id: "huixin"
+    name: "汇鑫"
+    enabled: false
+    cron: "0 2 * * 1"
+    schedule_label: "每周一 02:00"
+    influx_relay: "192.168.111.221:8086"
+    tags_csv: "/opt/wwl_temp/hx_fjl/controller/hx_tags.csv"
+    data_gz: "/opt/wwl_temp/hx_fjl/hx_5s_all.csv.gz"
+    work_dir: "/opt/wwl_temp/hx_fjl"
+    champion_version: "V10.1 Full (72K, 20261222)"
+    champion_ckpt: "/opt/wwl_temp/hx_fjl/run_hx_v10_1_full_20261222/best.pt"
+    o2_mode: "off"
+    control_step_s: 5.0
+    train_epochs: 12
+    rto_host: "root@192.168.111.223"
+    auto_deploy: false

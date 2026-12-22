@@ -1,0 +1,111 @@
+# 崇左汇鑫水泥分解炉尾煤预测+控制子服务配置文件
+# 对接崇左汇鑫公司 IIoT 平台与 InfluxDB（参考 iiot-platform skill 交互协议）
+# 工艺口径：双尾煤秤求和 (NA_761RS01/RS02)、分料阀 AI631DG02ZT01.PV、阶梯炉高温热偶 t9/t10/t11/t12、
+#           无可用 O2 传感器模式 (o2_mode=off，C1_O2 死表 100% 恒定 0.549%)
+# 数据来源：controller/hx_tags.csv（29 活跃位号 + 8 禁用行）；S1 DATASET_AUDIT_PASS
+# 物理核：K_u=7.9 ℃/(t/h) / τ_u0=310s / θ_u0=60s（S2 四路辨识 + 条件偏相关仲裁无偏区间 [5.5,12.0]）
+#        K_af=3.22 ℃/(t/h)（|β2|=0.6153 × K_u × af_gain_scale 0.55）/ τ_af=160s / θ_af=210s
+
+service:
+  host: "0.0.0.0"
+  port: 8091
+  device: "cpu"  # 纯 CPU 端到端实测 ~8ms（推理）+ ~13ms（MPC），普通工控机无需 GPU
+  model_arch: "v10_compact"  # V10.1 极简 72K 双燃料燃烧动力学 TCN + 光滑基多情景预测器（无 O2 纯温度动力学）
+  model_checkpoint: "model_1116/hx_v10_1_full_20261222/best.pt"
+  # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V10.1
+  poll_seconds: 5.0
+  control_step_seconds: 5.0
+  model_step_seconds: 15.0
+  history_steps: 240
+  max_temp_jump_c: 10.0  # 5s 单拍主温度允许最大突变幅值，叠加 3 拍 Hampel 中位剔除热电偶尖峰
+  max_data_age_seconds: 30.0
+  min_control_interval_seconds: 2.5
+  enable_actuator_pending_comp: true
+  # 汇鑫双尾煤秤限幅：APC_K61/K62_MVL/MVH 两秤已在拉数与实时层自动求和为总量限幅，故保持 1.0
+  mv_limit_scale: 1.0
+  trace_log_path: "logs/hx_control_trace.jsonl"
+  enable_influx_backfill: true
+
+# IIoT 实时接口与 InfluxDB 历史库配置（敏感密码通过环境变量 INFLUX_PASSWORD 注入，不在仓库明文存放）
+iiot:
+  company: "崇左汇鑫"
+  iot_base_url: "http://192.168.111.223"
+  read_latest_path: "/iot/api/measure-point/read/latest"
+  http_timeout_s: 3.0
+  influxdb:
+    host: "192.168.111.221"
+    port: 8086
+    user: "root"
+    password_env: "INFLUX_PASSWORD"
+    database: "iot_data"
+    timeout_s: 10
+
+# 现场测点位号映射（源自 controller/hx_tags.csv 定稿；o2_mode=off 厂不配 c1_o2）
+# 全厂 29 个活跃测点 nodeCode 均为 DCS（hongshi-cement MCP iiot.v2_catalog 已核实）
+tags:
+  decompose_temp:    {node: "DCS", tag: "PA_441RPCK_TT.PV"}     # 分解炉出口温度 (℃)
+  decompose_press:   {node: "DCS", tag: "PA_441RPCK_PP.PV"}     # 分解炉出口负压 (Pa)
+  feed_set_1:        {node: "DCS", tag: "NA_761RS01_SV.VALUE"}  # 1#尾煤秤给定 (t/h，与秤2求和为 feed_set)
+  feed_set_2:        {node: "DCS", tag: "NA_761RS02_SV.VALUE"}  # 2#尾煤秤给定 (t/h，主力秤)
+  feed_actual_1:     {node: "DCS", tag: "PN_761RS01_AI8.PV"}    # 1#尾煤秤流量反馈 (t/h，与秤2求和)
+  feed_actual_2:     {node: "DCS", tag: "PN_761RS02_AI8.PV"}    # 2#尾煤秤流量反馈 (t/h，主力秤)
+  alt_fuel_1:        {node: "DCS", tag: "AI631WF01.PV"}         # 替代燃料631WF01皮带秤反馈 (t/h，与 WF02 求和)
+  alt_fuel_2:        {node: "DCS", tag: "AI631WF02_LL.PV"}      # 替代燃料631WF02皮带秤反馈 (t/h)
+  c5b_valve:         {node: "DCS", tag: "AI631DG02ZT01.PV"}     # 阶梯炉侧分料阀开度反馈 (%)
+  sat_temp:          {node: "DCS", tag: "PA_471YTZ_TT.PV"}      # 二次风温/窑头罩温度 (℃) + 开窑判据
+  kiln_current_1:    {node: "DCS", tag: "AI461KL01MT01I.PV"}    # 窑主电机电枢电流 (A，与从机求和)
+  kiln_current_2:    {node: "DCS", tag: "AI461KL01MT02I.PV"}    # 窑从机电枢电流 (A)
+  kiln_feed:         {node: "DCS", tag: "NA_431RS01_SI.VALUE"}  # 入窑生料投料量 (t/h)
+  ladder_pressure:   {node: "DCS", tag: "AI631SB01_PP01.PV"}    # 阶梯炉负压主测点 (Pa)
+  ladder_t9:         {node: "DCS", tag: "AI631SB01_TT09.PV"}    # 阶梯炉左侧气体温度高温偶 (℃)
+  ladder_t10:        {node: "DCS", tag: "AI631SB01_TT10.PV"}    # 阶梯炉右侧气体温度高温偶 (℃)
+  ladder_t11:        {node: "DCS", tag: "AI631SB01_TT11.PV"}    # 阶梯炉顶部左侧气体温度高温偶 (℃)
+  ladder_t12:        {node: "DCS", tag: "AI631SB01_TT12.PV"}    # 阶梯炉顶部右侧气体温度高温偶 (℃)
+  # 以下 APC 设定/限幅点位为可选读取；调用 /v1/control 时传入的参数优先级更高
+  decompose_temp_sp: {node: "DCS", tag: "APC_K61_SV.VALUE"}     # 分解炉出口温度设定 (℃)
+  mv_low_1:          {node: "DCS", tag: "APC_K61_MVL.VALUE"}    # 尾煤回路1下限 (t/h，与回路2求和为 mv_low)
+  mv_low_2:          {node: "DCS", tag: "APC_K62_MVL.VALUE"}    # 尾煤回路2下限 (t/h)
+  mv_high_1:         {node: "DCS", tag: "APC_K61_MVH.VALUE"}    # 尾煤回路1上限 (t/h，与回路2求和为 mv_high)
+  mv_high_2:         {node: "DCS", tag: "APC_K62_MVH.VALUE"}    # 尾煤回路2上限 (t/h)
+
+# 控制器默认参数（每次调用 POST /v1/control 时可实时传参覆盖）
+default_mpc:
+  mode: "scenario"
+  pred_horizon: 60       # 完整 900s (15 分钟) 预测与看板展示视野（5s 下展开为 180 步）
+  pred_start_s: 60.0     # 汇鑫尾煤纯滞后 θ_u0 = 60s，屏蔽不可控死区 N1
+  pred_end_s: 600.0      # 优化有效预测终点 N2 = 10 分钟（严守短窗红线，10~15 分钟仅做看板预警）
+  ctrl_horizon: 3
+  move_block_seconds: [5.0, 15.0, 30.0, 40.0]  # 5s 厂短控制时域总长 90s（M/N2 ≈ 15%）
+  dmv_max: 0.30          # 5s 单拍缺省速率上限（仅兜底，以 APC 请求传入的 dmv_max 为准）
+  dmv_deadband: 0.01
+  temp_low: 880.0
+  temp_high: 930.0
+  mv_low: 2.0            # 双秤总下限缺省（90d P50=2.0 t/h；实时按 mv_low_1+mv_low_2 求和覆盖）
+  mv_high: 40.0          # 双秤总上限缺省（90d P50=40.0 t/h）
+  sp: 895.0              # 分解炉温度设定缺省（90d P50=895.0℃）
+  w_track: 2.5
+  w_low: 14.0
+  w_high: 11.0
+  temp_low_margin_c: 3.0  # APC 若已传窄走廊下限（如 890℃）请改为 0.0，防双重收窄
+  over_huber_delta_c: 35.0
+  under_huber_delta_c: 25.0
+  # 汇鑫温和积极档阻尼：calc_mpc_damping.py 能量比标定 E_site=40.16 / E_xingye=392.85 => ρ=0.1022
+  # w_move = 2×75×0.1022 ≈ 15.3, w_accel = 2×8×0.1022 ≈ 1.6（严禁套用兴业 75/8）
+  w_move: 15.3
+  w_accel: 1.6
+  risk_beta: 0.00008
+  risk_weight: 0.15
+  mean_zone_weight: 3.0
+  horizon_decay: 0.030
+  pred_filter_alpha: 0.55
+  pred_filter_alpha_max: 0.70
+  imc_innov_low_c: 4.0
+  imc_innov_high_c: 15.0
+  robust_gain_scales: [1.0, 1.28]
+  robust_gain_weights: [0.65, 0.35]
+  adapt_move_damping: true
+  adapt_move_min_scale: 0.45
+  adapt_move_max_scale: 1.60
+  adapt_ref_gain_c_per_tph: 7.9
+  adapt_ref_tau_s: 310.0
+  adapt_ref_dead_s: 60.0
