@@ -30,6 +30,7 @@ from typing import Any
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
+from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -56,8 +57,41 @@ from controller.plant_simulator import (
     compute_closed_loop_kpi,
 )
 
-plt.rcParams["font.sans-serif"] = ["Arial Unicode MS", "PingFang SC", "SimHei", "DejaVu Sans"]
-plt.rcParams["axes.unicode_minus"] = False
+
+def _configure_cjk_font() -> None:
+    """自动注册 Linux/macOS 系统已安装的中文字体，彻底避免服务器出图出现方块乱码。"""
+    candidate_files = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    registered_names: list[str] = []
+    for fpath in candidate_files:
+        if Path(fpath).is_file():
+            try:
+                font_manager.fontManager.addfont(fpath)
+                prop = font_manager.FontProperties(fname=fpath)
+                name = prop.get_name()
+                if name and name not in registered_names:
+                    registered_names.append(name)
+            except Exception:
+                continue
+    plt.rcParams["font.sans-serif"] = registered_names + [
+        "Noto Sans CJK SC",
+        "Noto Sans CJK JP",
+        "Droid Sans Fallback",
+        "WenQuanYi Zen Hei",
+        "Arial Unicode MS",
+        "PingFang SC",
+        "SimHei",
+        "DejaVu Sans",
+    ]
+    plt.rcParams["axes.unicode_minus"] = False
+
+
+_configure_cjk_font()
 
 
 def build_exog_11_from_df15(df15: pd.DataFrame) -> np.ndarray:
@@ -451,6 +485,15 @@ def evaluate_free_pk_tail(
     start_idx = max(239, int(np.searchsorted(ts.to_numpy(), cutoff.to_datetime64())))
     origins = np.arange(start_idx, len(df15) - 61, int(stride), dtype=np.int64)
     origins = origins[(bp[origins + 61] - bp[origins - 239]) == 0]
+    # 若最近 tail_days 恰逢停窑检修无有效开窑窗，自动回退至最后一个开窑时刻向前取 tail_days 保证公平 PK
+    if len(origins) == 0:
+        all_o = np.arange(239, len(df15) - 61, int(stride), dtype=np.int64)
+        all_o = all_o[(bp[all_o + 61] - bp[all_o - 239]) == 0]
+        if len(all_o) > 0:
+            last_valid_ts = ts.iloc[int(all_o[-1])]
+            fb_cutoff = last_valid_ts - pd.Timedelta(days=float(tail_days))
+            fb_start = max(239, int(np.searchsorted(ts.to_numpy(), fb_cutoff.to_datetime64())))
+            origins = all_o[all_o >= fb_start]
     if len(origins) == 0:
         return {"windows": 0, "free_w_rmse": None, "free_rmse_15m": None, "map_free_rmse": None}
 
@@ -561,12 +604,27 @@ def main() -> None:
         d_cl_fh = round(
             cl_res["V10_AdaptON"]["FastHarsh"]["rmse_sp"] - ch_cl_res["V10_AdaptON"]["FastHarsh"]["rmse_sp"], 3
         )
-        # 晋级准则：近期盲测自由精度未恶化 (d_free <= +0.20℃) 且至少一项核心指标改善（自由误差或闭环 Nominal/FastHarsh 降低）
-        promote = (
-            (d_free is not None and d_free <= 0.20)
-            and (d_free < 0.0 or d_cl_nom < 0.0 or d_cl_fh < 0.0)
-            and d_cl_fh <= 0.50
-        )
+        # 严格五维一票否决晋级门禁：防盲测空窗 / NaN 突发回放 / CPU 超时导致的假阳性晋级
+        veto_reasons: list[str] = []
+        if cand_off:
+            blind_n = int(((cand_off.get("splits") or {}).get("blind") or {}).get("samples") or 0)
+            if blind_n <= 0:
+                veto_reasons.append("离线盲测集 blind 有效窗数为 0（疑似近期数据全空或停窑）")
+        if not np.isfinite(replay.get("actual_delta_c", float("nan"))) or not np.isfinite(replay.get("v10_cl_delta_c", float("nan"))):
+            veto_reasons.append("突发事件回放存在 NaN（数据存在断层或缺失）")
+        cpu_p50_val = replay.get("cpu_p50_ms")
+        if isinstance(cpu_p50_val, (int, float)) and float(cpu_p50_val) > 20.0:
+            veto_reasons.append(f"CPU P50 推理延迟 {cpu_p50_val:.2f}ms 超过 20ms 硬门槛")
+        if d_free is None:
+            veto_reasons.append("近期同卷自由精度为空")
+        elif d_free > 0.20:
+            veto_reasons.append(f"同卷自由精度劣化 {d_free:+.3f}℃ (> +0.20℃)")
+        if d_cl_fh > 0.50:
+            veto_reasons.append(f"闭环 FastHarsh 劣化 {d_cl_fh:+.3f}℃ (> +0.50℃)")
+        if not (d_free is not None and (d_free < 0.0 or d_cl_nom < 0.0 or d_cl_fh < 0.0)):
+            veto_reasons.append("三项核心 PK 指标均无改善")
+
+        promote = len(veto_reasons) == 0
         pk_report = {
             "champion_ckpt": str(ch_path),
             "challenger_ckpt": str(ckpt_path),
@@ -578,6 +636,7 @@ def main() -> None:
             "challenger_cl_adapt_on": cl_res["V10_AdaptON"],
             "delta_cl_nominal_rmse_c": d_cl_nom,
             "delta_cl_fastharsh_rmse_c": d_cl_fh,
+            "veto_reasons": veto_reasons,
             "verdict": "PROMOTE_CHALLENGER" if promote else "HOLD_CHAMPION",
         }
 
@@ -602,11 +661,13 @@ def main() -> None:
         print(f"离线加权 ({cand_off['total_windows']} 窗): CL={cand_off['weighted_cl']}℃ | Auto={cand_off['weighted_auto']}℃ | "
               f"15m={cand_off['weighted_15m']}℃ | Free={cand_off['weighted_free']}℃ | MAP={cand_off['weighted_map']}℃", flush=True)
     if pk_report:
+        df_s = f"{pk_report['delta_free_w_rmse_c']:+.3f}℃" if pk_report.get("delta_free_w_rmse_c") is not None else "N/A"
+        dn_s = f"{pk_report['delta_cl_nominal_rmse_c']:+.3f}℃" if pk_report.get("delta_cl_nominal_rmse_c") is not None else "N/A"
+        dfh_s = f"{pk_report['delta_cl_fastharsh_rmse_c']:+.3f}℃" if pk_report.get("delta_cl_fastharsh_rmse_c") is not None else "N/A"
         print(
             f"同卷 PK ({pk_report['challenger_tail_free']['windows']} 窗 / 近{args.pk_days:g}天): "
             f"Free={pk_report['challenger_tail_free']['free_w_rmse']} vs 现役 {pk_report['champion_tail_free']['free_w_rmse']} "
-            f"(Δ={pk_report['delta_free_w_rmse_c']:+.3f}℃) | 闭环 Nom Δ={pk_report['delta_cl_nominal_rmse_c']:+.3f}℃ | "
-            f"FastHarsh Δ={pk_report['delta_cl_fastharsh_rmse_c']:+.3f}℃ => 判定: {pk_report['verdict']}",
+            f"(Δ={df_s}) | 闭环 Nom Δ={dn_s} | FastHarsh Δ={dfh_s} => 判定: {pk_report['verdict']}",
             flush=True,
         )
     print(f"突发回放 ({replay_clean['anchor_ts']}, +{replay_clean['horizon_min']}m): 实测={replay_clean['actual_delta_c']:+.2f}℃ | "

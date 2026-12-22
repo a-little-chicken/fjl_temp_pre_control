@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>分解炉尾煤 · 多厂运行总览</title>
+<link rel="stylesheet" href="/static/portal_theme.css" />
+<style>
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .sites-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(390px, 1fr));
+    gap: 14px;
+  }
+  .site-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 0.15s, transform 0.12s;
+  }
+  .site-card:hover { border-color: var(--line-strong); transform: translateY(-1px); }
+  .site-card.offline { border-color: rgba(248, 113, 113, 0.28); }
+  .site-card.warn { border-color: rgba(251, 191, 36, 0.34); }
+  .site-card.cors { border-color: rgba(56, 189, 248, 0.3); }
+
+  .site-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .site-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .site-name { font-size: 17px; font-weight: 700; color: var(--text); text-decoration: none; letter-spacing: -0.01em; }
+  .site-name:hover { color: var(--blue); }
+  .site-url { color: var(--text-3); font-size: 11px; font-family: var(--mono); }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .kpi {
+    background: var(--panel-elev);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 9px 10px;
+  }
+  .kpi-label { font-size: 11px; color: var(--text-3); margin-bottom: 3px; }
+  .kpi-val { font-size: 15px; font-weight: 700; color: var(--text); white-space: nowrap; font-family: var(--mono); }
+  .kpi-unit { font-size: 10.5px; font-weight: 400; color: var(--text-3); margin-left: 2px; font-family: inherit; }
+
+  .spark-wrap {
+    background: var(--panel-elev);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 8px 10px 6px;
+  }
+  .spark-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); margin-bottom: 4px; }
+  .spark-wrap canvas { width: 100%; height: 74px; display: block; }
+
+  .info-box {
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .info-box strong { color: #bae6fd; }
+  .offline-box {
+    background: rgba(248, 113, 113, 0.06);
+    border: 1px solid rgba(248, 113, 113, 0.24);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    color: #fca5a5;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .site-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-top: 10px; border-top: 1px solid var(--line);
+    font-size: 11px; color: var(--text-3); flex-wrap: wrap;
+  }
+  .foot-actions { display: flex; align-items: center; gap: 10px; }
+  .drill-cta {
+    color: #bae6fd; font-weight: 500; font-size: 12px; text-decoration: none;
+    padding: 4px 10px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+  .drill-cta:hover { background: rgba(56, 189, 248, 0.22); color: #fff; }
+  .ext-link { color: var(--text-2); text-decoration: none; font-size: 11.5px; }
+  .ext-link:hover { color: var(--text); }
+
+  @media (max-width: 640px) {
+    .sites-grid { grid-template-columns: 1fr; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 3.2 4 5.2 4 9a4 4 0 1 1-8 0c0-2.1 1-3.8 2-5.2"/><path d="M4 19h16"/></svg>
+        </div>
+        <div class="brand-text">
+          <h1 id="portalTitle">分解炉尾煤 · 统一控制台</h1>
+          <div class="brand-sub">多厂实时运行总览与本地直连下钻</div>
+        </div>
+      </div>
+      <div class="top-right">
+        <span class="pill-status info" id="serverTimeBadge"><span class="dot"></span>初始化中...</span>
+        <nav class="seg-nav">
+          <a href="/" class="active">运行总览</a>
+          <a href="/params/">参数矩阵</a>
+          <a href="/retrain/">APC 运维</a>
+          <a class="dsh-ext" href="http://192.168.173.208:3080/" target="_blank" rel="noopener">dsh 对话 ↗</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-strip">
+      <div class="kpi-tile">
+        <div class="k-label">纳管子公司</div>
+        <div class="k-value" id="sumTotal">-</div>
+        <div class="k-sub">统一入口 · 按需下钻</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="k-label">当前可达服务</div>
+        <div class="k-value" style="color:var(--green);" id="sumOnline">-</div>
+        <div class="k-sub" id="sumOnlineSub">由浏览器本地直连探测</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="k-label">开窑运行中</div>
+        <div class="k-value" style="color:var(--blue);" id="sumRunning">-</div>
+        <div class="k-sub">读取到完整快照时统计</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="k-label">不可达 / 超时</div>
+        <div class="k-value" style="color:var(--red);" id="sumOffline">-</div>
+        <div class="k-sub">检查本地网段或 VPN</div>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <span class="pill-status muted" id="modeBadge"><span class="dot"></span>模式：本地直连</span>
+      </div>
+      <div class="toolbar-right">
+        <button id="toggleModeBtn" type="button">切换为 sa-208 代理</button>
+        <button id="toggleAutoBtn" class="active" type="button">自动刷新: 开 (5s)</button>
+        <button id="refreshNowBtn" type="button">立即刷新</button>
+      </div>
+    </div>
+
+    <div class="sites-grid" id="sitesGrid"></div>
+
+    <div class="foot-note" id="footerHint">
+      当前为<strong>本地直连模式</strong>，不依赖 <code>sa-208</code> 访问各厂 RTO；点击「进入完整看板」打开全屏直连下钻视图。
+    </div>
+  </main>
+
+<script>
+  let portalConfig = null;
+  let fetchMode = localStorage.getItem("fjl_portal_mode") || "direct";
+  let refreshSeconds = 5;
+  let autoRefresh = true;
+  let timerId = null;
+
+  function fmtNum(v, digits = 1) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
+    return Number(v).toFixed(digits);
+  }
+  function esc(s) {
+    return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+  function nowTimeStr() {
+    const d = new Date(), p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  function extractSparkline(history, maxPoints = 60) {
+    if (!history || typeof history !== "object" || Array.isArray(history)) return [];
+    const src = (history.series && typeof history.series === "object") ? history.series : history;
+    const t = Array.isArray(src.decompose_temp) ? src.decompose_temp : [];
+    const sp = Array.isArray(src.decompose_temp_sp) ? src.decompose_temp_sp : [];
+    if (!t.length) return [];
+    const step = Math.max(1, Math.ceil(t.length / maxPoints));
+    const pts = [];
+    for (let i = 0; i < t.length; i += step) pts.push({ pv: t[i], sp: sp[i] });
+    if ((t.length - 1) % step !== 0) pts.push({ pv: t[t.length - 1], sp: sp[t.length - 1] });
+    return pts;
+  }
+  function statusBadgeHtml(site) {
+    if (!site.reachable) return `<span class="pill-status err"><span class="dot"></span>${fetchMode === "direct" ? "本地不可达" : "sa-208 不可达"}</span>`;
+    if (site.status === "cors_reachable") return '<span class="pill-status ok"><span class="dot"></span>本地可达 · 直连</span>';
+    if (site.status === "warming") return '<span class="pill-status warn"><span class="dot"></span>回填预热中</span>';
+    if (site.status === "warn") return '<span class="pill-status warn"><span class="dot"></span>数据陈旧</span>';
+    if (site.kiln_state === "shutdown") return '<span class="pill-status muted"><span class="dot"></span>在线 · 停窑/检修</span>';
+    return '<span class="pill-status ok"><span class="dot"></span>在线 · 开窑运行</span>';
+  }
+  function drawSparkline(canvas, points) {
+    if (!canvas || !Array.isArray(points) || points.length < 2) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(120, Math.floor(rect.width)), h = Math.max(60, Math.floor(rect.height));
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
+    const vals = [];
+    for (const p of points) {
+      if (p.pv != null) vals.push(Number(p.pv));
+      if (p.sp != null) vals.push(Number(p.sp));
+    }
+    if (vals.length < 2) {
+      ctx.fillStyle = "#6b7280"; ctx.font = "11px sans-serif"; ctx.fillText("暂无有效温度曲线", 8, h / 2 + 4); return;
+    }
+    let ymin = Math.min(...vals), ymax = Math.max(...vals);
+    const pad = Math.max(2, (ymax - ymin) * 0.14); ymin -= pad; ymax += pad;
+    const px = (i) => 4 + (i / (points.length - 1)) * (w - 8);
+    const py = (v) => 4 + (1 - (v - ymin) / (ymax - ymin)) * (h - 8);
+    ctx.strokeStyle = "rgba(255,255,255,0.06)"; ctx.lineWidth = 1;
+    for (const f of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(0, h * f); ctx.lineTo(w, h * f); ctx.stroke(); }
+    ctx.save(); ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 1.2; ctx.setLineDash([4, 3]); ctx.beginPath();
+    let s0 = false;
+    points.forEach((p, i) => { if (p.sp == null) return; s0 ? ctx.lineTo(px(i), py(Number(p.sp))) : (ctx.moveTo(px(i), py(Number(p.sp))), s0 = true); });
+    ctx.stroke(); ctx.restore();
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.7; ctx.beginPath();
+    let s1 = false;
+    points.forEach((p, i) => { if (p.pv == null) return; s1 ? ctx.lineTo(px(i), py(Number(p.pv))) : (ctx.moveTo(px(i), py(Number(p.pv))), s1 = true); });
+    ctx.stroke();
+    ctx.fillStyle = "#6b7280"; ctx.font = "10px ui-monospace, monospace";
+    ctx.fillText(ymax.toFixed(0) + "℃", 4, 11); ctx.fillText(ymin.toFixed(0) + "℃", 4, h - 3);
+  }
+  async function probeSiteDirect(site, timeoutMs) {
+    const t0 = performance.now(), ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(`${site.base_url}/v1/dashboard/snapshot`, { cache: "no-store", signal: ctrl.signal });
+      clearTimeout(timer);
+      const latency = Math.round(performance.now() - t0);
+      if (!resp.ok) return { ...site, reachable: false, status: "offline", kiln_state: "unknown", latency_ms: latency, error: `HTTP ${resp.status}`, metrics: {}, sparkline: [] };
+      const d = await resp.json(), h = d.health || {}, l = d.latest || {}, dec = d.decision || {};
+      const pv = l.decompose_temp ?? null, sat = l.sat_temp ?? null, dataAge = h.core_data_age_s ?? h.data_age_s ?? null;
+      const ready = Boolean(h.ready), stale = Boolean(dec.stale_warning) || (dataAge !== null && dataAge > 30);
+      const kilnState = pv === null ? "unknown" : (pv > 800 && (sat === null || sat > 800) ? "running" : "shutdown");
+      return {
+        ...site, reachable: true, status: !ready ? "warming" : (stale ? "warn" : "online"), kiln_state: kilnState,
+        latency_ms: latency, error: null, server_time: d.server_time || null,
+        model_version: h.model_version || site.model_version, o2_mode: h.o2_mode || site.o2_mode,
+        control_step_s: h.control_step_s || site.control_step_s, data_age_s: dataAge,
+        poll_ok_count: h.poll_ok_count, poll_err_count: h.poll_err_count,
+        metrics: { pv, sp: l.decompose_temp_sp ?? null, mv_actual: l.feed_actual ?? null, mv_target: dec.mv_target ?? null, alt_fuel: l.alt_fuel ?? null, kiln_feed: l.kiln_feed ?? null },
+        sparkline: extractSparkline(d.history, 60),
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      if (err && err.name === "TypeError") {
+        const t1 = performance.now(), ctrl2 = new AbortController(), timer2 = setTimeout(() => ctrl2.abort(), timeoutMs);
+        try {
+          await fetch(`${site.base_url}/health`, { mode: "no-cors", cache: "no-store", signal: ctrl2.signal });
+          clearTimeout(timer2);
+          return { ...site, reachable: true, status: "cors_reachable", kiln_state: "unknown", latency_ms: Math.round(performance.now() - t1), error: null, metrics: {}, sparkline: [] };
+        } catch (e2) { clearTimeout(timer2); }
+      }
+      return {
+        ...site, reachable: false, status: "offline", kiln_state: "unknown", latency_ms: Math.round(performance.now() - t0),
+        error: err && err.name === "AbortError" ? `连接超时 (>${(timeoutMs / 1000).toFixed(1)}s)` : "本地网络不可达或连接被拒绝",
+        metrics: {}, sparkline: [],
+      };
+    }
+  }
+  function updateModeUi() {
+    const isDirect = fetchMode === "direct";
+    document.getElementById("modeBadge").innerHTML = `<span class="dot"></span>${isDirect ? "模式：本地直连" : "模式：经 sa-208 代理"}`;
+    document.getElementById("toggleModeBtn").textContent = isDirect ? "切换为 sa-208 代理" : "切换为本地直连";
+    document.getElementById("sumOnlineSub").textContent = isDirect ? "由你的浏览器本地直连探测" : "由 sa-208 后端代理探测";
+  }
+  function renderOverview(data) {
+    document.getElementById("serverTimeBadge").innerHTML = `<span class="dot"></span>刷新于 ${esc(data.server_time || nowTimeStr())}`;
+    refreshSeconds = data.refresh_seconds || 5;
+    document.getElementById("toggleAutoBtn").textContent = autoRefresh ? `自动刷新: 开 (${refreshSeconds}s)` : "自动刷新: 关";
+    const s = data.summary || {};
+    document.getElementById("sumTotal").textContent = s.total ?? "-";
+    document.getElementById("sumOnline").textContent = s.online ?? "-";
+    document.getElementById("sumRunning").textContent = s.running ?? "-";
+    document.getElementById("sumOffline").textContent = s.offline ?? "-";
+
+    const sites = data.sites || [];
+    document.getElementById("sitesGrid").innerHTML = sites.map((site) => {
+      const m = site.metrics || {};
+      const drillHref = fetchMode === "direct" ? (site.drill_url || `/drill/${site.id}/`) : (site.proxy_drill_url || `/sites/${site.id}/`);
+      const cls = !site.reachable ? "offline" : (site.status === "warn" ? "warn" : (site.status === "cors_reachable" ? "cors" : ""));
+      let bodyHtml = "";
+      if (site.status === "cors_reachable") {
+        bodyHtml = `<div class="info-box"><strong>本地浏览器直连已通</strong><br />目标厂未返回跨域头 (CORS)，总览暂不读取曲线；点击右下角「进入完整看板」即可直连加载实时画面。</div>`;
+      } else if (site.reachable) {
+        bodyHtml = `
+          <div class="kpi-grid">
+            <div class="kpi"><div class="kpi-label">炉温 PV / SP</div><div class="kpi-val">${fmtNum(m.pv, 1)}<span class="kpi-unit">/ ${fmtNum(m.sp, 0)}</span></div></div>
+            <div class="kpi"><div class="kpi-label">尾煤 / 目标</div><div class="kpi-val">${fmtNum(m.mv_actual, 2)}<span class="kpi-unit">/ ${fmtNum(m.mv_target, 2)}</span></div></div>
+            <div class="kpi"><div class="kpi-label">替代燃料</div><div class="kpi-val">${fmtNum(m.alt_fuel, 2)}<span class="kpi-unit">t/h</span></div></div>
+            <div class="kpi"><div class="kpi-label">入窑生料</div><div class="kpi-val">${fmtNum(m.kiln_feed, 0)}<span class="kpi-unit">t/h</span></div></div>
+          </div>
+          <div class="spark-wrap">
+            <div class="spark-head">
+              <span>近 60min 炉温（<span style="color:var(--blue);">PV</span> / <span style="color:var(--amber);">SP</span>）</span>
+              <span>延迟 ${fmtNum(site.data_age_s, 1)}s · 采样 ${site.poll_ok_count ?? "-"}</span>
+            </div>
+            <canvas id="spark-${esc(site.id)}"></canvas>
+          </div>`;
+      } else {
+        bodyHtml = `<div class="offline-box"><strong>${fetchMode === "direct" ? "本地浏览器无法直连" : "sa-208 无法访问"}</strong><br />原因：${esc(site.error || "连接失败")}</div>`;
+      }
+      return `
+        <div class="site-card ${cls}">
+          <div class="site-head">
+            <div class="site-title">
+              <a class="site-name" href="${esc(drillHref)}">${esc(site.name)}</a>
+              ${statusBadgeHtml(site)}
+            </div>
+            <span class="site-url">${esc(site.base_url.replace(/^https?:\/\//, ""))}</span>
+          </div>
+          <div class="meta-row">
+            <span class="tag">${esc(site.model_version || "-")}</span>
+            <span class="tag">O2: ${esc(site.o2_mode || "-")}</span>
+            <span class="tag">${fmtNum(site.control_step_s, 0)}s</span>
+            <span class="tag">${esc(site.scale_note || "-")}</span>
+          </div>
+          ${bodyHtml}
+          <div class="site-foot">
+            <span>耗时 ${fmtNum(site.latency_ms, 0)}ms${site.server_time ? ` · ${esc(site.server_time)}` : ""}</span>
+            <div class="foot-actions">
+              <a class="ext-link" href="${esc(site.base_url)}/" target="_blank" rel="noopener">新标签 ↗</a>
+              <a class="drill-cta" href="${esc(drillHref)}">进入完整看板 →</a>
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+    for (const site of sites) {
+      if (!site.reachable || site.status === "cors_reachable") continue;
+      drawSparkline(document.getElementById(`spark-${site.id}`), site.sparkline || []);
+    }
+  }
+  async function loadOverview(force = false) {
+    try {
+      if (!portalConfig) {
+        const r = await fetch("/api/portal/config", { cache: "no-store" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        portalConfig = await r.json();
+        if (!localStorage.getItem("fjl_portal_mode") && portalConfig.fetch_mode) fetchMode = portalConfig.fetch_mode;
+        refreshSeconds = portalConfig.refresh_seconds || 5;
+        updateModeUi();
+      }
+      if (fetchMode === "proxy") {
+        const r = await fetch(`/api/portal/overview${force ? "?refresh=1" : ""}`, { cache: "no-store" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const data = await r.json();
+        data.sites = (data.sites || []).map((s) => ({ ...s, proxy_drill_url: `/sites/${s.id}/`, drill_url: `/drill/${s.id}/` }));
+        renderOverview(data); return;
+      }
+      const timeoutMs = Math.max(1500, Math.round((portalConfig.upstream_timeout_s || 3.0) * 1000));
+      const sites = await Promise.all(portalConfig.sites.map((s) => probeSiteDirect(s, timeoutMs)));
+      renderOverview({
+        title: portalConfig.title, server_time: nowTimeStr(), refresh_seconds: portalConfig.refresh_seconds,
+        summary: { total: sites.length, online: sites.filter((s) => s.reachable).length, running: sites.filter((s) => s.reachable && s.kiln_state === "running").length, offline: sites.filter((s) => !s.reachable).length },
+        sites,
+      });
+    } catch (err) {
+      document.getElementById("serverTimeBadge").innerHTML = `<span class="dot"></span>加载失败: ${esc(err.message)}`;
+    }
+  }
+  function schedule() { if (timerId) clearInterval(timerId); timerId = setInterval(() => { if (autoRefresh) loadOverview(false); }, refreshSeconds * 1000); }
+  document.getElementById("toggleModeBtn").addEventListener("click", () => { fetchMode = fetchMode === "direct" ? "proxy" : "direct"; localStorage.setItem("fjl_portal_mode", fetchMode); updateModeUi(); loadOverview(true); });
+  document.getElementById("toggleAutoBtn").addEventListener("click", () => { autoRefresh = !autoRefresh; const b = document.getElementById("toggleAutoBtn"); b.classList.toggle("active", autoRefresh); b.textContent = autoRefresh ? `自动刷新: 开 (${refreshSeconds}s)` : "自动刷新: 关"; });
+  document.getElementById("refreshNowBtn").addEventListener("click", () => loadOverview(true));
+  window.addEventListener("resize", () => loadOverview(false));
+  updateModeUi(); loadOverview(true).then(schedule);
+</script>
+</body>
+</html>

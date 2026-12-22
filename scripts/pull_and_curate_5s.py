@@ -249,6 +249,26 @@ def pull_chunks_from_influx(
         database=str(inf_cfg["db"]),
         timeout=600,
     )
+    # 屏蔽本机系统代理，直连工厂内网 InfluxDB，避免经本地代理引发超时
+    if hasattr(client, "_session") and client._session is not None:
+        client._session.trust_env = False
+
+    # 当边推边删模式断点重跑时，预查询远端已存在周块（体积 > 2KB）以自动跳过
+    remote_done: set[str] = set()
+    if push_remote and not keep_local and ":" in push_remote:
+        r_host, r_dir = push_remote.split(":", 1)
+        try:
+            r_ls = subprocess.run(
+                ["ssh", "-o", "ConnectTimeout=10", r_host,
+                 f"mkdir -p '{r_dir}' && find '{r_dir}' -maxdepth 1 -name 'seg_*.csv.gz' -size +2k -printf '%f\\n' 2>/dev/null || true"],
+                capture_output=True, text=True, check=False,
+            )
+            if r_ls.returncode == 0:
+                remote_done = {ln.strip() for ln in r_ls.stdout.splitlines() if ln.strip()}
+                if remote_done:
+                    log(f"远端已存在 {len(remote_done)} 个已完成周块，将自动断点跳过")
+        except Exception as exc:  # noqa: BLE001
+            log(f"检查远端已完成周块失败（忽略）: {exc}")
 
     # 自动探测有效表名（遵循 iiot-platform: device_data_numeric -> iot_data -> data）
     use_table = table
@@ -270,6 +290,10 @@ def pull_chunks_from_influx(
     while cur < end_dt:
         nxt = min(cur + timedelta(days=int(seg_days)), end_dt)
         out_path = chunks_dir / f"seg_{idx:03d}_{cur:%Y%m%d}.csv.gz"
+        if out_path.name in remote_done:
+            log(f"[{idx:03d}] 跳过远端已完成周块: {out_path.name}")
+            cur, idx = nxt, idx + 1
+            continue
         if out_path.exists() and out_path.stat().st_size > 2048:
             log(f"[{idx:03d}] 跳过已完成周块: {out_path.name}")
             out_files.append(out_path)
@@ -385,12 +409,16 @@ def curate_wide_5s_dataset(
     full_idx = pd.date_range(wide.index[0], wide.index[-1], freq="5s")
     wide = wide.reindex(full_idx)
 
-    # 2. 双尾煤秤口径合并 & 单秤限幅折算
-    if "feed_set" not in wide.columns and "feed_set_1" in wide.columns and "feed_set_2" in wide.columns:
-        wide["feed_set"] = wide["feed_set_1"].fillna(0.0) + wide["feed_set_2"].fillna(0.0)
-    # 公式: feed_actual[t/h] = feed_actual_1 + feed_actual_2（双秤反馈求和，与 feed_set 口径一致）
-    if "feed_actual" not in wide.columns and "feed_actual_1" in wide.columns and "feed_actual_2" in wide.columns:
-        wide["feed_actual"] = wide["feed_actual_1"].fillna(0.0) + wide["feed_actual_2"].fillna(0.0)
+    # 2. 双秤/双机口径合并 & 单秤限幅折算
+    # 公式: total[t/h or A] = part_1 + part_2（兼容双尾煤秤、双替代燃料秤、双窑主电机与双APC上下限）
+    for base_col in ("feed_set", "feed_actual", "alt_fuel", "kiln_current", "wmc_low_limit", "wmc_high_limit"):
+        c1, c2 = f"{base_col}_1", f"{base_col}_2"
+        if base_col not in wide.columns and c1 in wide.columns and c2 in wide.columns:
+            wide[base_col] = wide[c1].fillna(0.0) + wide[c2].fillna(0.0)
+    if "wmc_auto_switch" not in wide.columns and "wmc_auto_switch_1" in wide.columns and "wmc_auto_switch_2" in wide.columns:
+        wide["wmc_auto_switch"] = np.maximum(
+            wide["wmc_auto_switch_1"].fillna(0.0), wide["wmc_auto_switch_2"].fillna(0.0)
+        )
     if float(mv_limit_scale) != 1.0:
         for lc in ("wmc_low_limit", "wmc_high_limit"):
             if lc in wide.columns:
@@ -427,16 +455,31 @@ def curate_wide_5s_dataset(
     if short_ffill_limit > 0:
         wide = wide.ffill(limit=int(short_ffill_limit))
 
-    # 7. 若为增量追加模式：与既有标准宽表合并、对比新旧分布漂移、按需执行滚动天数裁剪
+    # 7. 若为增量追加模式：强校验标准英文列对齐与新增段非空率，杜绝中文点表污染既有宽表
     drift_summary: dict[str, Any] = {}
     if append_to is not None:
         if not append_to.exists():
             raise FileNotFoundError(f"--append-to 指定的既有宽表不存在: {append_to}")
+        required_std = ("decompose_temp", "feed_actual", "sat_temp")
+        missing_std = [c for c in required_std if c not in wide.columns]
+        if missing_std:
+            raise ValueError(
+                f"新增拉数宽表缺少标准英文核心列 {missing_std}（疑似点表仍为中文信号名），"
+                "已拦截合并以防污染既有宽表！请先将 tags.csv 的信号名统一为标准英文 Schema。"
+            )
         old_df = pd.read_csv(append_to, low_memory=False)
         old_df["time"] = pd.to_datetime(old_df["time"], errors="raise")
         old_df = old_df.set_index("time").sort_index()
         old_last_ts = old_df.index[-1]
         new_only = wide.loc[wide.index > old_last_ts]
+        if len(new_only) > 0:
+            for req_c in required_std:
+                non_null_ratio = float(new_only[req_c].notna().mean())
+                if non_null_ratio < 0.50:
+                    raise ValueError(
+                        f"新增增量段 ({len(new_only):,} 行) 的 {req_c} 非空率仅 {non_null_ratio:.1%} (<50%)，"
+                        "已拦截合并！请核查点表位号、节点或 InfluxDB 链路是否异常。"
+                    )
         for chk_col in ("decompose_temp", "feed_actual", "alt_fuel", "c1_o2"):
             if chk_col in old_df.columns and chk_col in new_only.columns and len(new_only) > 0:
                 old_v = old_df[chk_col].dropna()
@@ -577,6 +620,7 @@ def main() -> None:
     p.add_argument("--delete-local-chunks", action="store_true", help="推送成功后删除本地周块省空间")
     p.add_argument("--append-to", default=None, help="增量更新模式：既有标准 5s 宽表路径（自动从其末时刻向后增量拉取并合并）")
     p.add_argument("--retain-days", type=float, default=None, help="可选：滚动窗口保留天数（如 365，仅保留末尾 N 天防文件无限膨胀）")
+    p.add_argument("--pull-only", action="store_true", help="仅拉取（并可选推送至远端），跳过本地合并整理防 16GB 本地机 OOM")
     p.add_argument("--curate-only", action="store_true", help="跳过拉数，仅合并整理周块并质检")
     p.add_argument("--audit-only", action="store_true", help="跳过拉数与整理，仅对 --out-csv 执行 6 项入训质检")
     p.add_argument("--min-windows", type=int, default=10000, help="质检门槛 3 最小 75m 完整窗口数")
@@ -619,6 +663,9 @@ def main() -> None:
             push_remote=args.push_remote,
             keep_local=not bool(args.delete_local_chunks),
         )
+        if args.pull_only:
+            log("--pull-only 模式：周块拉取与推送全部完成，请在算力机执行 --curate-only 合并质检。")
+            return
 
     curate_wide_5s_dataset(
         chunks_dir=chunks_dir,

@@ -1,0 +1,23 @@
+{
+  "name": "dsh-plugin-fjl-retrain",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness sidebar plugin: embed FJL multi-plant retraining pipeline & 8091 console",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
+    }
+  },
+  "license": "MIT"
+}

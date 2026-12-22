@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>APC 自动化运维</title>
+<link rel="stylesheet" href="/static/portal_theme.css" />
+<style>
+  .page { max-width: 1240px; margin: 0 auto; padding: 28px 28px 48px; }
+
+  .hero-row {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap; padding-bottom: 20px;
+    border-bottom: 1px solid var(--line); margin-bottom: 6px;
+  }
+  .hero-title { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; color: #fff; }
+  .hero-stats { display: flex; align-items: center; gap: 18px; margin-top: 6px; font-size: 12.5px; color: var(--text-2); flex-wrap: wrap; }
+  .hero-stats b { color: var(--text); font-weight: 600; margin-right: 3px; }
+  .hero-stats b.amber { color: var(--amber); }
+  .hero-stats b.blue { color: var(--blue); }
+  .hero-stats b.green { color: var(--green); }
+  .sep { width: 3px; height: 3px; border-radius: 50%; background: var(--text-3); opacity: 0.6; }
+
+  .btn-primary {
+    background: #f1f3f5; color: #111214; border: 1px solid #f1f3f5;
+    border-radius: 7px; padding: 6px 13px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: opacity 0.15s;
+  }
+  .btn-primary:hover { opacity: 0.88; }
+  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-ghost {
+    background: transparent; color: var(--text-2); border: 1px solid transparent;
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .btn-ghost:hover { background: rgba(255,255,255,0.06); color: var(--text); }
+  .btn-ghost.ok:hover { color: var(--green); background: rgba(52,211,153,0.1); }
+  .btn-ghost.warn:hover { color: var(--amber); background: rgba(251,191,36,0.1); }
+  .btn-ghost.danger { color: #f87171; }
+  .btn-ghost.danger:hover { color: #fecaca; background: rgba(239,68,68,0.14); }
+  .btn-ghost.active-tab { color: var(--blue); background: rgba(56,189,248,0.1); }
+
+  .plant-list { display: flex; flex-direction: column; }
+  .plant-block { border-bottom: 1px solid var(--line); }
+  .plant-row {
+    display: grid; grid-template-columns: 235px minmax(340px, 1fr) auto;
+    align-items: center; gap: 22px; padding: 18px 4px;
+    transition: background 0.15s;
+  }
+  .plant-row:hover { background: rgba(255,255,255,0.015); }
+  .p-name-line { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .p-name { font-size: 15.5px; font-weight: 600; color: #fff; }
+  .p-state { font-size: 11px; color: var(--text-3); display: inline-flex; align-items: center; gap: 5px; }
+  .p-state .sdot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+  .p-state.ok { color: var(--green); } .p-state.ok .sdot { background: var(--green); }
+  .p-state.wait_review { color: var(--amber); } .p-state.wait_review .sdot { background: var(--amber); }
+  .p-state.running { color: var(--blue); } .p-state.running .sdot { background: var(--blue); }
+  .p-state.failed { color: var(--red); } .p-state.failed .sdot { background: var(--red); }
+  .p-meta { font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
+  .p-meta .mono { font-size: 11px; color: var(--text-3); }
+  .p-meta .stale { color: var(--amber); }
+  .p-meta .pulling { color: var(--blue); font-weight: 500; }
+
+  .stepper { display: grid; grid-template-columns: repeat(6, 1fr); position: relative; padding-top: 2px; }
+  .stepper::before {
+    content: ""; position: absolute; top: 7px; left: 8%; right: 8%;
+    height: 1px; background: rgba(255,255,255,0.12); z-index: 0;
+  }
+  .step { display: flex; flex-direction: column; align-items: center; text-align: center; position: relative; z-index: 1; gap: 7px; }
+  .step-dot {
+    width: 11px; height: 11px; border-radius: 50%; background: #1a1d22;
+    border: 1.5px solid rgba(255,255,255,0.22); transition: transform 0.15s, border-color 0.15s;
+  }
+  .step:hover .step-dot { transform: scale(1.22); }
+  .step.ok .step-dot { background: var(--green); border-color: var(--green); box-shadow: 0 0 8px rgba(52,211,153,0.45); }
+  .step.running .step-dot { background: var(--blue); border-color: var(--blue); box-shadow: 0 0 10px rgba(56,189,248,0.55); }
+  .step.queued .step-dot { background: #1a1d22; border-color: var(--blue); border-style: dashed; }
+  .step.wait_review .step-dot, .step.wait_deploy .step-dot { background: var(--amber); border-color: var(--amber); box-shadow: 0 0 8px rgba(251,191,36,0.45); }
+  .step.fail .step-dot { background: var(--red); border-color: var(--red); }
+  .step.skip .step-dot { background: transparent; border-style: dashed; border-color: var(--text-3); }
+  .step-label { font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+  .step.ok .step-label { color: var(--text); }
+  .step.wait_review .step-label, .step.wait_deploy .step-label { color: var(--amber); }
+  .step.skip .step-label { color: var(--text-3); }
+
+  .p-actions { display: flex; align-items: center; gap: 2px; justify-content: flex-end; white-space: nowrap; }
+  .act-div { width: 1px; height: 14px; background: var(--line); margin: 0 4px; }
+
+  /* 行内可展开日志与四联图诊断区（极简细线） */
+  .plant-detail {
+    display: none; padding: 12px 14px 16px; margin: 0 4px 14px;
+    background: #14161a; border: 1px solid var(--line); border-radius: 8px;
+  }
+  .plant-detail.open { display: block; }
+  .detail-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 10px; font-size: 11.5px; color: var(--text-2); flex-wrap: wrap;
+  }
+  .detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .detail-grid.has-img { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); }
+  .log-box {
+    margin: 0; padding: 10px 12px; border-radius: 6px; background: #0e1013;
+    border: 1px solid rgba(255,255,255,0.06); color: #cbd5e1;
+    font-family: var(--mono); font-size: 11px; line-height: 1.55;
+    max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .report-img-wrap {
+    border: 1px solid rgba(255,255,255,0.06); border-radius: 6px; overflow: hidden;
+    background: #0e1013; display: flex; flex-direction: column;
+  }
+  .report-img-wrap img { width: 100%; height: auto; display: block; cursor: zoom-in; }
+  .diag-banner {
+    margin: 0 4px 12px; padding: 9px 12px; border-radius: 7px; font-size: 11.5px; line-height: 1.55;
+    background: rgba(251,191,36,0.07); border: 1px solid rgba(251,191,36,0.28); color: #fde68a;
+  }
+  .diag-banner strong { color: #fbbf24; }
+  .diag-banner ul { margin: 4px 0 0; padding-left: 16px; color: var(--text-2); }
+
+  .history-sec { margin-top: 34px; }
+  .history-hd { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; gap: 10px; flex-wrap: wrap; }
+  .history-hd h2 { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .history-hd span { font-size: 11.5px; color: var(--text-3); }
+  .clean-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .clean-table th {
+    background: transparent; color: var(--text-3); font-weight: 500; font-size: 11.5px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); position: static; text-align: left;
+  }
+  .clean-table td { padding: 11px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); color: var(--text-2); }
+  .clean-table tbody tr:hover td { background: rgba(255,255,255,0.02); }
+  .empty-row { text-align: center; padding: 28px 12px !important; color: var(--text-3) !important; font-size: 12px; }
+  .delta-good { color: var(--green); font-weight: 600; }
+  .delta-bad { color: var(--red); font-weight: 600; }
+
+  /* 滑出式 AI 助手抽屉（真实 dsh SSE 流式） */
+  .drawer-backdrop {
+    position: fixed; inset: 0; z-index: 90; background: rgba(0,0,0,0.52);
+    backdrop-filter: blur(3px); opacity: 0; pointer-events: none; transition: opacity 0.18s ease;
+  }
+  .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 100;
+    width: min(540px, 95vw); background: #16181c; border-left: 1px solid var(--line-strong);
+    box-shadow: -12px 0 40px rgba(0,0,0,0.45); display: flex; flex-direction: column;
+    transform: translateX(100%); transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 16px; border-bottom: 1px solid var(--line);
+  }
+  .drawer-hd-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .drawer-hd h3 { margin: 0; font-size: 14px; font-weight: 600; color: #fff; }
+  .drawer-ctx { font-size: 11px; color: var(--text-3); }
+  .drawer-hd-right { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .drawer-ext { font-size: 11px; color: var(--text-3); text-decoration: none; padding: 4px 7px; border-radius: 5px; }
+  .drawer-ext:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+  .drawer-msgs { flex: 1 1 auto; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+
+  .msg {
+    max-width: 94%; padding: 10px 13px; border-radius: 10px;
+    font-size: 12.5px; line-height: 1.6; word-break: break-word;
+  }
+  .msg.user { align-self: flex-end; background: #252932; color: #f1f3f5; border: 1px solid var(--line-strong); white-space: pre-wrap; }
+  .msg.assistant { align-self: flex-start; width: 94%; background: rgba(255,255,255,0.025); color: var(--text); border: 1px solid var(--line); }
+  .msg-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+  .tool-chip {
+    font-family: var(--mono); font-size: 10px; color: var(--blue);
+    background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.25);
+    padding: 1px 6px; border-radius: 4px;
+  }
+  .tool-chip.calling { color: var(--amber); background: rgba(251,191,36,0.1); border-color: rgba(251,191,36,0.3); }
+
+  /* Markdown 排版 */
+  .md h1, .md h2, .md h3, .md h4 { margin: 10px 0 6px; color: #fff; font-weight: 600; line-height: 1.35; }
+  .md h1:first-child, .md h2:first-child, .md h3:first-child { margin-top: 0; }
+  .md h1 { font-size: 15px; } .md h2 { font-size: 13.5px; } .md h3, .md h4 { font-size: 12.5px; color: #e2e8f0; }
+  .md p { margin: 6px 0; }
+  .md p:first-child { margin-top: 0; } .md p:last-child { margin-bottom: 0; }
+  .md ul, .md ol { margin: 6px 0; padding-left: 18px; }
+  .md li { margin: 3px 0; }
+  .md strong { color: #fff; font-weight: 600; }
+  .md code {
+    font-family: var(--mono); font-size: 11px; color: #e2e8f0;
+    background: rgba(255,255,255,0.07); padding: 1px 5px; border-radius: 4px;
+  }
+  .md pre {
+    margin: 8px 0; padding: 10px 12px; border-radius: 7px; overflow-x: auto;
+    background: #111214; border: 1px solid var(--line);
+  }
+  .md pre code { background: transparent; padding: 0; font-size: 11px; }
+  .md blockquote {
+    margin: 6px 0; padding: 4px 10px; border-left: 2px solid var(--line-strong);
+    color: var(--text-2); background: rgba(255,255,255,0.02);
+  }
+  .md table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 11.5px; }
+  .md th, .md td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  .md th { background: rgba(255,255,255,0.04); color: var(--text-2); font-weight: 600; position: static; }
+  .md hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+
+  .drawer-ft-wrap { border-top: 1px solid var(--line); padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .img-preview-bar { display: none; flex-wrap: wrap; gap: 8px; }
+  .img-preview-bar.has-items { display: flex; }
+  .img-thumb { position: relative; width: 58px; height: 58px; border-radius: 6px; overflow: hidden; border: 1px solid var(--line-strong); background: #111214; }
+  .img-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .img-thumb button {
+    position: absolute; top: 2px; right: 2px; width: 16px; height: 16px; border: 0; border-radius: 50%;
+    background: rgba(0,0,0,0.75); color: #fff; font-size: 10px; line-height: 16px; cursor: pointer; padding: 0;
+  }
+  .msg-imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .msg-imgs img { max-width: 220px; max-height: 150px; border-radius: 6px; border: 1px solid var(--line-strong); display: block; cursor: zoom-in; }
+  .drawer-ft { display: flex; gap: 8px; align-items: flex-end; }
+  .drawer-ft textarea {
+    flex: 1 1 auto; min-height: 38px; max-height: 110px; resize: vertical;
+    background: #111214; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 12.5px; outline: none;
+  }
+  .drawer-ft textarea:focus { border-color: var(--line-strong); }
+
+  @media (max-width: 960px) {
+    .plant-row { grid-template-columns: 1fr; gap: 14px; }
+    .p-actions { justify-content: flex-start; flex-wrap: wrap; }
+    .detail-grid.has-img { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner" style="max-width:1240px;padding:10px 28px;">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 3.2 4 5.2 4 9a4 4 0 1 1-8 0c0-2.1 1-3.8 2-5.2"/><path d="M4 19h16"/></svg>
+        </div>
+        <div class="brand-text"><h1>APC 自动化运维</h1></div>
+      </div>
+      <div class="top-right">
+        <span style="font-size:11px;color:var(--text-3);" id="updatedBadge">同步中</span>
+        <nav class="seg-nav">
+          <a href="/">总览</a>
+          <a href="/params/">参数</a>
+          <a href="/retrain/" class="active">APC 运维</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="hero-row">
+      <div>
+        <h2 class="hero-title">APC 自动化运维</h2>
+        <div class="hero-stats">
+          <span><b id="sumSites">3</b> 家子公司</span>
+          <span class="sep"></span>
+          <span><b class="amber" id="sumWait">0</b> 待确认</span>
+          <span class="sep"></span>
+          <span><b class="blue" id="sumRun">0</b> 运行中</span>
+          <span class="sep"></span>
+          <span><b class="green" id="sumHist">0</b> 条 PK 台账</span>
+        </div>
+      </div>
+      <button class="btn-primary" type="button" onclick="askDsh('brief','','三厂')">AI 助手</button>
+    </section>
+
+    <section class="plant-list" id="flowsContainer"></section>
+
+    <section class="history-sec">
+      <div class="history-hd">
+        <h2>重训前后精度台账</h2>
+        <span>现役冠军 → 挑战者（负值绿色表示 RMSE / 耗时改善）</span>
+      </div>
+      <table class="clean-table">
+        <thead>
+          <tr>
+            <th>时间</th><th>子公司</th><th>轮次</th>
+            <th>free_w_rmse (℃)</th><th>cl_w_rmse (℃)</th>
+            <th>FastHarsh (℃)</th><th>CPU P50 (ms)</th><th>判定</th>
+          </tr>
+        </thead>
+        <tbody id="historyBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop" onclick="closeDrawer()"></div>
+  <aside class="drawer" id="chatDrawer" aria-label="AI 助手对话">
+    <div class="drawer-hd">
+      <div class="drawer-hd-left">
+        <h3 id="drawerTitle">AI 助手</h3>
+        <div class="drawer-ctx" id="drawerCtx">dsh 原生内核 · SSE 流式</div>
+      </div>
+      <div class="drawer-hd-right">
+        <button class="btn-ghost" type="button" onclick="clearCurrentChat()" title="清空当前会话上下文">清空</button>
+        <a class="drawer-ext" id="fullDshLink" href="#" target="_blank" rel="noopener">完整 dsh ↗</a>
+        <button class="btn-ghost" type="button" onclick="closeDrawer()" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div class="drawer-msgs" id="drawerMsgs"></div>
+    <div class="drawer-ft-wrap">
+      <div class="img-preview-bar" id="imgPreviewBar"></div>
+      <div class="drawer-ft">
+        <input type="file" id="drawerImgInput" accept="image/*" multiple style="display:none;" onchange="handleImgFiles(this.files); this.value='';" />
+        <button class="btn-ghost" type="button" onclick="document.getElementById('drawerImgInput').click()" title="上传图片（也支持直接粘贴截图）" style="padding:7px 9px;">图片</button>
+        <textarea id="drawerInput" placeholder="输入问题或直接粘贴截图（回车发送，Shift+Enter 换行）..."></textarea>
+        <button class="btn-primary" id="drawerSendBtn" type="button" onclick="sendChatInput()">发送</button>
+      </div>
+    </div>
+  </aside>
+
+<script>
+  const SHORT_LABELS = {
+    T1_pull: "拉数质检",
+    T2_policy: "漂移核查",
+    T3_train: "GPU 训练",
+    T4_pk: "同卷 PK",
+    T5_review: "待确认",
+    T6_release: "锁模发布",
+  };
+  document.getElementById("fullDshLink").href = `http://${window.location.hostname || "192.168.173.208"}:3080/`;
+
+  function esc(s) {
+    return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+
+  // 安全 Markdown 渲染器
+  function renderMd(raw) {
+    const codeBlocks = [];
+    let text = String(raw ?? "").replace(/\r\n/g, "\n");
+    text = text.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => {
+      codeBlocks.push(`<pre><code>${esc(code.trimEnd())}</code></pre>`);
+      return `\u0000CB${codeBlocks.length - 1}\u0000`;
+    });
+    const inline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    const lines = text.split("\n"), out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i], trim = line.trim();
+      if (!trim) { i++; continue; }
+      if (/^\u0000CB\d+\u0000$/.test(trim)) { out.push(trim); i++; continue; }
+      if (/^---+$/.test(trim)) { out.push("<hr />"); i++; continue; }
+      const hMatch = trim.match(/^(#{1,4})\s+(.*)$/);
+      if (hMatch) { out.push(`<h${hMatch[1].length}>${inline(hMatch[2])}</h${hMatch[1].length}>`); i++; continue; }
+      if (trim.startsWith(">")) {
+        const bq = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) { bq.push(inline(lines[i].trim().replace(/^>\s?/, ""))); i++; }
+        out.push(`<blockquote>${bq.join("<br />")}</blockquote>`); continue;
+      }
+      if (trim.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])) {
+        const parseRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().includes("|")) { rows.push(parseRow(lines[i])); i++; }
+        out.push(`<table><thead><tr>${headers.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+        continue;
+      }
+      if (/^[-*]\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) { items.push(`<li>${inline(lines[i].trim().replace(/^[-*]\s+/, ""))}</li>`); i++; }
+        out.push(`<ul>${items.join("")}</ul>`); continue;
+      }
+      if (/^\d+\.\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) { items.push(`<li>${inline(lines[i].trim().replace(/^\d+\.\s+/, ""))}</li>`); i++; }
+        out.push(`<ol>${items.join("")}</ol>`); continue;
+      }
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|>|[-*]\s|\d+\.\s|---|\u0000CB)/.test(lines[i].trim())) {
+        if (lines[i].trim().includes("|") && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])) break;
+        pLines.push(inline(lines[i].trim()));
+        i++;
+      }
+      out.push(`<p>${pLines.join("<br />")}</p>`);
+    }
+    return out.join("").replace(/\u0000CB(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] || "");
+  }
+
+  function fmtDelta(before, after, delta, digits = 2) {
+    if (before == null && after == null) return "—";
+    const b = before != null ? Number(before).toFixed(digits) : "-";
+    const a = after != null ? Number(after).toFixed(digits) : "-";
+    if (delta == null) return `${b} → ${a}`;
+    const d = Number(delta), cls = d < 0 ? "delta-good" : (d > 0 ? "delta-bad" : ""), sign = d > 0 ? "+" : "";
+    return `${b} → ${a} <span class="${cls}">(${sign}${d.toFixed(digits)})</span>`;
+  }
+
+  function stateInfo(run) {
+    if (!run) return { cls: "", text: "待首次运行" };
+    const st = run.overall_status;
+    if (st === "release_ready") return { cls: "ok", text: "发布包就绪" };
+    if (st === "approved") return { cls: "ok", text: "已批准晋级" };
+    if (st === "wait_review") return { cls: "wait_review", text: "待确认" };
+    if (st === "running") return { cls: "running", text: "执行中" };
+    if (st === "dry_run_ok") return { cls: "", text: "体检通过" };
+    if (st === "hold") return { cls: "", text: "维持现役" };
+    if (st === "skipped") return { cls: "", text: "本周已跳过" };
+    if (st === "cancelled") return { cls: "failed", text: "已中止" };
+    if (st === "failed") return { cls: "failed", text: "异常" };
+    return { cls: "", text: st || "未知" };
+  }
+
+  // ===== 行内日志与四联图展开状态 =====
+  const openDetailSites = new Set();
+  async function toggleDetail(siteId) {
+    if (openDetailSites.has(siteId)) {
+      openDetailSites.delete(siteId);
+    } else {
+      openDetailSites.add(siteId);
+    }
+    const el = document.getElementById("detail-" + siteId);
+    if (el) el.classList.toggle("open", openDetailSites.has(siteId));
+    const btn = document.getElementById("logbtn-" + siteId);
+    if (btn) btn.classList.toggle("active-tab", openDetailSites.has(siteId));
+    if (openDetailSites.has(siteId)) await refreshSiteLog(siteId);
+  }
+
+  async function refreshSiteLog(siteId) {
+    const pre = document.getElementById("log-" + siteId);
+    if (!pre) return;
+    try {
+      const resp = await fetch(`/api/portal/retrain/log/${encodeURIComponent(siteId)}?tail=80`);
+      const data = await resp.json();
+      pre.textContent = data.ok ? (data.log_tail || "（日志为空）") : (data.message || "尚无执行日志");
+      pre.scrollTop = pre.scrollHeight;
+    } catch (e) {
+      pre.textContent = "加载日志失败：" + e.message;
+    }
+  }
+
+  // ===== 确定性运维操作（直接调用后端领域引擎，零 LLM 不确定性） =====
+  async function triggerAction(siteId, siteName, action) {
+    const labels = { pull: "增量拉数拼接", retrain: "完整周度重训 (T1→T5)", release: "T6 全量锁模打包" };
+    if (!confirm(`确认启动【${siteName}】的「${labels[action] || action}」任务？`)) return;
+    const resp = await fetch("/api/portal/retrain/trigger", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ site_id: siteId, action, mode: "full" }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      alert(data.message || data.detail || "触发失败");
+    } else {
+      openDetailSites.add(siteId);
+    }
+    loadData();
+  }
+
+  async function cancelSiteRun(siteId, siteName) {
+    const reason = prompt(`中止【${siteName}】当前运行任务的备注：`, "看板人工中止");
+    if (reason === null) return;
+    const resp = await fetch("/api/portal/retrain/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ site_id: siteId, reason }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) alert(data.message || data.detail || "中止失败");
+    loadData();
+  }
+
+  async function submitDecision(siteId, action) {
+    const labelMap = { approve: "批准晋级", hold: "维持现役", skip: "跳过本周重训" };
+    const reason = prompt(`「${labelMap[action]}」备注：`, action === "skip" ? "停窑检修" : "确认");
+    if (reason === null) return;
+    const resp = await fetch("/api/portal/retrain/decision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ site_id: siteId, action, reason, operator: "portal_ui" }),
+    });
+    if (!resp.ok) { alert("操作失败: HTTP " + resp.status); return; }
+    loadData();
+  }
+
+  // ===== AI 助手抽屉（服务端持久化托管 dsh 任务：退出/刷新/切换页面再进 100% 恢复实时进度） =====
+  let currentScope = "brief";
+  let currentSessionId = null;
+  let chatHistory = [];
+  let activeChatJob = null;
+  let activeChatScopes = new Set();
+  let chatPollTimer = null;
+  let lastRenderedSig = "";
+  let lastStateChangedAt = null;
+  let pendingImages = [];  // 待发送的 base64 dataURL 数组
+
+  function renderPendingImages() {
+    const bar = document.getElementById("imgPreviewBar");
+    if (!bar) return;
+    bar.classList.toggle("has-items", pendingImages.length > 0);
+    bar.innerHTML = pendingImages.map((du, idx) =>
+      `<div class="img-thumb"><img src="${du}" alt="待发送图片" /><button type="button" onclick="removePendingImg(${idx})">✕</button></div>`
+    ).join("");
+  }
+  function removePendingImg(idx) {
+    pendingImages.splice(idx, 1);
+    renderPendingImages();
+  }
+  function handleImgFiles(fileList) {
+    for (const f of Array.from(fileList || [])) {
+      if (!f.type || !f.type.startsWith("image/")) continue;
+      if (pendingImages.length >= 4) break;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string" && pendingImages.length < 4) {
+          pendingImages.push(reader.result);
+          renderPendingImages();
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+  }
+
+  function updateCtxMeta() {
+    const sidTxt = currentSessionId ? currentSessionId.slice(0, 20) + "…" : "新会话";
+    const busyTxt = activeChatJob ? ` · 执行中 (${activeChatJob.elapsed_s || 0}s)` : "";
+    document.getElementById("drawerCtx").textContent = `dsh 服务端托管 · ${sidTxt} · ${chatHistory.length} 条${busyTxt}`;
+    document.getElementById("drawerSendBtn").disabled = Boolean(activeChatJob);
+  }
+
+  function renderDrawerMessages(forceScroll = false) {
+    const box = document.getElementById("drawerMsgs");
+    const sig = JSON.stringify({
+      n: chatHistory.length,
+      last: chatHistory.length ? chatHistory[chatHistory.length - 1].content.slice(0, 40) : "",
+      job: activeChatJob ? [activeChatJob.job_id, activeChatJob.status_text, activeChatJob.elapsed_s, activeChatJob.tools] : null,
+    });
+    if (sig === lastRenderedSig) return;
+    lastRenderedSig = sig;
+
+    const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+    box.innerHTML = "";
+    for (const m of chatHistory) appendChatBubble(m.role, m.content, m.tools_used || [], m.images || []);
+
+    if (activeChatJob) {
+      const liveDiv = document.createElement("div");
+      liveDiv.className = "msg assistant md";
+      const toolsHtml = (activeChatJob.tools || []).map((t) => {
+        const cls = t.phase === "call" ? "tool-chip calling" : "tool-chip";
+        const suf = t.phase === "call" ? " …" : " ✓";
+        return `<span class="${cls}">${esc(t.name)}${suf}</span>`;
+      }).join("");
+      liveDiv.innerHTML = `<div class="msg-tools">${toolsHtml}</div><div class="md-body"><p style="color:var(--text-2)">${esc(activeChatJob.status_text || "dsh 后台执行中…")} <span style="color:var(--text-3);font-family:var(--mono);font-size:11px;">(${esc(activeChatJob.elapsed_s || 0)}s)</span></p></div>`;
+      box.appendChild(liveDiv);
+    }
+    if (forceScroll || nearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  async function syncScopeChat(scope, forceScroll = false) {
+    try {
+      const resp = await fetch(`/api/portal/chat/status/${encodeURIComponent(scope)}`, { cache: "no-store" });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (scope !== currentScope) return data;
+      const wasRunning = Boolean(activeChatJob);
+      currentSessionId = data.session_id || null;
+      chatHistory = Array.isArray(data.messages) ? data.messages : [];
+      activeChatJob = data.running ? data.active_job : null;
+      updateCtxMeta();
+      renderDrawerMessages(forceScroll);
+
+      if (data.last_state_changed_at && data.last_state_changed_at !== lastStateChangedAt) {
+        lastStateChangedAt = data.last_state_changed_at;
+        loadData();
+      } else if (wasRunning && !activeChatJob) {
+        loadData();
+      }
+
+      if (chatPollTimer) { clearTimeout(chatPollTimer); chatPollTimer = null; }
+      if (activeChatJob && document.getElementById("chatDrawer").classList.contains("open")) {
+        chatPollTimer = setTimeout(() => syncScopeChat(scope, false), 1500);
+      }
+      return data;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function clearCurrentChat() {
+    if (chatPollTimer) { clearTimeout(chatPollTimer); chatPollTimer = null; }
+    await fetch(`/api/portal/chat/clear/${encodeURIComponent(currentScope)}`, { method: "POST" });
+    currentSessionId = null;
+    chatHistory = [];
+    activeChatJob = null;
+    lastRenderedSig = "";
+    document.getElementById("drawerMsgs").innerHTML = "";
+    updateCtxMeta();
+    loadData();
+  }
+
+  function openDrawer(title) {
+    document.getElementById("drawerTitle").textContent = title || "AI 助手";
+    document.getElementById("drawerBackdrop").classList.add("open");
+    document.getElementById("chatDrawer").classList.add("open");
+    setTimeout(() => document.getElementById("drawerInput").focus(), 180);
+  }
+  function closeDrawer() {
+    if (chatPollTimer) { clearTimeout(chatPollTimer); chatPollTimer = null; }
+    document.getElementById("drawerBackdrop").classList.remove("open");
+    document.getElementById("chatDrawer").classList.remove("open");
+  }
+
+  function appendChatBubble(role, text, toolsUsed = [], images = []) {
+    const box = document.getElementById("drawerMsgs");
+    const div = document.createElement("div");
+    div.className = "msg " + role + (role === "assistant" ? " md" : "");
+    if (role === "assistant") {
+      const tw = toolsUsed && toolsUsed.length
+        ? `<div class="msg-tools">${toolsUsed.map((t) => `<span class="tool-chip">${esc(t)}</span>`).join("")}</div>`
+        : "";
+      div.innerHTML = tw + renderMd(text);
+    } else {
+      const imgsHtml = images && images.length
+        ? `<div class="msg-imgs">${images.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="上传截图" /></a>`).join("")}</div>`
+        : "";
+      div.innerHTML = imgsHtml + `<div>${esc(text)}</div>`;
+    }
+    box.appendChild(div);
+    return div;
+  }
+
+  async function sendPromptToDrawer(prompt, images = []) {
+    const scope = currentScope;
+    if ((!prompt && !images.length) || activeChatJob) return;
+    document.getElementById("drawerSendBtn").disabled = true;
+    try {
+      const resp = await fetch("/api/portal/chat/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, prompt, session_id: currentSessionId, images }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        alert(data.detail || "启动 AI 助手任务失败");
+        document.getElementById("drawerSendBtn").disabled = false;
+        return;
+      }
+      lastRenderedSig = "";
+      await syncScopeChat(scope, true);
+    } catch (err) {
+      alert("请求异常：" + err.message);
+      document.getElementById("drawerSendBtn").disabled = false;
+    }
+  }
+
+  function sendChatInput() {
+    const el = document.getElementById("drawerInput"), val = el.value.trim();
+    const imgs = pendingImages.slice();
+    if (!val && !imgs.length) return;
+    el.value = "";
+    pendingImages = [];
+    renderPendingImages();
+    sendPromptToDrawer(val, imgs);
+  }
+
+  async function askDsh(kind, siteId, siteName) {
+    const scope = kind === "brief" ? "brief" : siteId;
+    const title = kind === "brief" ? "AI 助手 · 全局总览" : `AI 助手 · ${siteName}`;
+    currentScope = scope;
+    lastRenderedSig = "";
+    activeChatJob = null;
+    openDrawer(title);
+    const data = await syncScopeChat(scope, true);
+    // 仅在服务端无历史且无运行中任务时自动发引导提问；已有运行中任务则直接恢复进度
+    if (data && !data.running && (!data.messages || data.messages.length === 0)) {
+      const prompt = kind === "brief"
+        ? "调用 fjl_list_retrain_status、fjl_check_influx_relay 和 fjl_get_accuracy_history，输出紧凑的 Markdown 表格快速预览兴业、永州、宜春三家厂的状态、数据新鲜度、连通性、精度变化与待确认事项。"
+        : `调用 fjl_list_retrain_status 和 fjl_get_accuracy_history(site_id="${siteId}")，用简洁 Markdown 分析${siteName}当前数据新鲜度、物理核参数、重训进度、前后精度差异与下一步建议。`;
+      sendPromptToDrawer(prompt);
+    }
+  }
+
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+  document.getElementById("drawerInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChatInput(); }
+  });
+  document.getElementById("drawerInput").addEventListener("paste", (e) => {
+    const items = (e.clipboardData && e.clipboardData.items) || [];
+    const files = [];
+    for (const it of items) {
+      if (it.kind === "file" && it.type && it.type.startsWith("image/")) {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) handleImgFiles(files);
+  });
+
+  function renderFlows(data) {
+    const stages = data.stages || [], sites = data.sites || [];
+    document.getElementById("flowsContainer").innerHTML = sites.map((site) => {
+      const run = site.latest_run, stInfo = stateInfo(run), stageMap = (run && run.stages) || {};
+      const fresh = site.data_freshness || {};
+      const isRunning = run && run.overall_status === "running";
+      const isApproved = run && run.overall_status === "approved";
+      const isOpen = openDetailSites.has(site.id);
+
+      const dots = stages.map((st) => {
+        const info = stageMap[st.id] || {}, status = info.status || "pending", tip = info.summary || "等待触发";
+        return `<div class="step ${esc(status)}" title="${esc(st.label + "：" + tip)}"><span class="step-dot"></span><span class="step-label">${esc(SHORT_LABELS[st.id] || st.label)}</span></div>`;
+      }).join("");
+
+      let freshHtml = "";
+      if (fresh.exists) {
+        const tsTxt = fresh.last_ts ? fresh.last_ts.slice(0, 16) : (fresh.is_gz ? `gz (${fresh.mtime.slice(0, 10)})` : "未知");
+        const lagCls = fresh.lag_days != null && fresh.lag_days > 7 ? "stale" : "";
+        const lagTxt = fresh.lag_days != null ? ` · 落后 ${fresh.lag_days} 天` : "";
+        const pullBadge = fresh.pull_status === "running"
+          ? ` <span class="pulling">· 增量拉数中…</span>`
+          : "";
+        freshHtml = `<div class="p-meta">数据：<span class="mono ${lagCls}">${esc(tsTxt)}${esc(lagTxt)}</span>${pullBadge}</div>`;
+      }
+
+      const kern = run && run.physics_kernel;
+      const kernHtml = kern && kern.coal_gain != null
+        ? `<span>物理核 (${esc(kern.source)}): K=${esc(kern.coal_gain)} / τ=${esc(kern.coal_tau)}s / θ=${esc(kern.coal_dead)}s / O2=${esc(kern.o2_mode)}</span>`
+        : `<span>物理核：训练时自动从现役权重继承</span>`;
+      const imgHtml = run && run.report_png
+        ? `<div class="report-img-wrap"><a href="${esc(run.report_png)}" target="_blank" rel="noopener"><img src="${esc(run.report_png)}" alt="PK 四联验收图" /></a></div>`
+        : "";
+      const noteHtml = run && run.review_note ? `<div class="p-meta" style="color:var(--text-2);margin-top:2px;">备注：${esc(run.review_note)}</div>` : "";
+      const diag = run && run.diagnosis;
+      const diagHtml = diag && diag.needs_attention && Array.isArray(diag.findings) && diag.findings.length
+        ? `<div class="diag-banner"><strong>自动劣化归因：</strong><ul>${diag.findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>${diag.actions && diag.actions.length ? `<div style="margin-top:4px;color:var(--text-3);">建议：${esc(diag.actions.join("；"))}</div>` : ""}</div>`
+        : "";
+
+      const opsHtml = isRunning
+        ? `<button class="btn-ghost danger" type="button" onclick="cancelSiteRun('${esc(site.id)}','${esc(site.name)}')">中止</button>`
+        : `<button class="btn-ghost" type="button" onclick="triggerAction('${esc(site.id)}','${esc(site.name)}','pull')">拉数</button>
+           <button class="btn-ghost" type="button" onclick="triggerAction('${esc(site.id)}','${esc(site.name)}','retrain')">重训</button>`
+          + (isApproved ? `<button class="btn-ghost ok" type="button" onclick="triggerAction('${esc(site.id)}','${esc(site.name)}','release')">锁模打包</button>` : "");
+
+      return `
+        <article class="plant-block">
+          <div class="plant-row">
+            <div>
+              <div class="p-name-line">
+                <span class="p-name">${esc(site.name)}</span>
+                <span class="p-state ${stInfo.cls}"><span class="sdot"></span>${esc(stInfo.text)}</span>
+              </div>
+              <div class="p-meta">${esc(site.schedule_label)} · O2 ${esc(site.o2_mode)}</div>
+              <div class="p-meta"><span class="mono">${esc(site.champion_version)}</span></div>
+              ${freshHtml}
+              ${noteHtml}
+            </div>
+            <div class="stepper">${dots}</div>
+            <div class="p-actions">
+              ${opsHtml}
+              <span class="act-div"></span>
+              <button class="btn-ghost ${isOpen ? "active-tab" : ""}" id="logbtn-${esc(site.id)}" type="button" onclick="toggleDetail('${esc(site.id)}')">日志</button>
+              <button class="btn-ghost ${activeChatScopes.has(site.id) ? "active-tab" : ""}" type="button" onclick="askDsh('site','${esc(site.id)}','${esc(site.name)}')">${activeChatScopes.has(site.id) ? "AI 助手 · 执行中" : "AI 助手"}</button>
+              <span class="act-div"></span>
+              <button class="btn-ghost ok" type="button" onclick="submitDecision('${esc(site.id)}','approve')">批准</button>
+              <button class="btn-ghost" type="button" onclick="submitDecision('${esc(site.id)}','hold')">维持</button>
+              <button class="btn-ghost warn" type="button" onclick="submitDecision('${esc(site.id)}','skip')">跳过</button>
+            </div>
+          </div>
+          ${diagHtml}
+          <div class="plant-detail ${isOpen ? "open" : ""}" id="detail-${esc(site.id)}">
+            <div class="detail-hd">
+              ${kernHtml}
+              <button class="btn-ghost" type="button" onclick="refreshSiteLog('${esc(site.id)}')">刷新日志</button>
+            </div>
+            <div class="detail-grid ${imgHtml ? "has-img" : ""}">
+              <pre class="log-box" id="log-${esc(site.id)}">正在加载日志…</pre>
+              ${imgHtml}
+            </div>
+          </div>
+        </article>`;
+    }).join("");
+
+    for (const sid of openDetailSites) refreshSiteLog(sid);
+  }
+
+  function renderHistory(history) {
+    const body = document.getElementById("historyBody");
+    if (!history || !history.length) {
+      body.innerHTML = `<tr><td colspan="8" class="empty-row">暂无 PK 记录 — 首次周日自动重训完成后写入 Before / After / Delta</td></tr>`;
+      return;
+    }
+    body.innerHTML = history.map((row) => {
+      const b = row.accuracy_before || {}, a = row.accuracy_after || {}, d = row.accuracy_delta || {};
+      const dec = row.decision || "PENDING";
+      const decCls = dec === "PROMOTE_CHALLENGER" ? "delta-good" : (dec === "HOLD_CHAMPION" ? "delta-bad" : "");
+      return `<tr>
+        <td class="mono">${esc((row.recorded_at || "").slice(5, 16))}</td>
+        <td><strong style="color:#fff;">${esc(row.site_name || row.site_id)}</strong></td>
+        <td class="mono">${esc(row.run_id || "-")}</td>
+        <td class="mono">${fmtDelta(b.free_w_rmse_c, a.free_w_rmse_c, d.free_w_rmse_c, 2)}</td>
+        <td class="mono">${fmtDelta(b.cl_w_rmse_c, a.cl_w_rmse_c, d.cl_w_rmse_c, 2)}</td>
+        <td class="mono">${fmtDelta(b.fastharsh_rmse_c, a.fastharsh_rmse_c, d.fastharsh_rmse_c, 2)}</td>
+        <td class="mono">${fmtDelta(b.cpu_p50_ms, a.cpu_p50_ms, d.cpu_p50_ms, 1)}</td>
+        <td class="${decCls}">${esc(dec)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  let pollTimer = null;
+  async function loadData() {
+    try {
+      const [resp, actResp] = await Promise.all([
+        fetch("/api/portal/retrain", { cache: "no-store" }),
+        fetch("/api/portal/chat/active", { cache: "no-store" }).catch(() => null),
+      ]);
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      if (actResp && actResp.ok) {
+        const actData = await actResp.json();
+        activeChatScopes = new Set(actData.active_scopes || []);
+      }
+      const s = data.summary || {};
+      document.getElementById("sumSites").textContent = s.site_count ?? 3;
+      document.getElementById("sumWait").textContent = s.waiting_review_count ?? 0;
+      const activeCnt = (s.running_count || 0) + (s.pulling_count || 0);
+      document.getElementById("sumRun").textContent = activeCnt;
+      document.getElementById("sumHist").textContent = s.history_count ?? 0;
+      document.getElementById("updatedBadge").textContent = (data.server_time || "").slice(11, 19) + " 同步";
+      renderFlows(data);
+      renderHistory(data.history || []);
+      if (pollTimer) clearTimeout(pollTimer);
+      if (activeCnt > 0 || activeChatScopes.size > 0) pollTimer = setTimeout(loadData, 5000);
+    } catch (err) {
+      document.getElementById("updatedBadge").textContent = "加载失败";
+    }
+  }
+  loadData();
+</script>
+</body>
+</html>

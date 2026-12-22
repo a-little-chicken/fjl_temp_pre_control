@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>分解炉尾煤 · 多厂参数管控矩阵</title>
+<link rel="stylesheet" href="/static/portal_theme.css" />
+<style>
+  .checks-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .check-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    box-shadow: var(--shadow-sm);
+  }
+  .check-card.warn { border-color: rgba(251, 191, 36, 0.34); }
+  .check-card.err { border-color: rgba(248, 113, 113, 0.38); }
+  .check-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .check-name { font-size: 14.5px; font-weight: 700; color: var(--text); }
+  .check-file { font-size: 11px; color: var(--text-3); font-family: var(--mono); margin-top: 2px; }
+  .check-list { display: flex; flex-wrap: wrap; gap: 5px; }
+  .check-actions { display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px solid var(--line); }
+  .mini-link {
+    font-size: 11.5px; color: #bae6fd; text-decoration: none;
+    padding: 3px 9px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+  .mini-link:hover { background: rgba(56, 189, 248, 0.22); color: #fff; }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 14px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius-lg); margin-bottom: 12px;
+  }
+  .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  table { min-width: 820px; }
+  tr.group-row td {
+    background: #14161a;
+    color: var(--text-2);
+    font-weight: 600;
+    font-size: 11.5px;
+    letter-spacing: 0.03em;
+    padding: 8px 14px;
+  }
+  .param-label { font-weight: 600; color: var(--text); }
+  .param-key { font-size: 11px; color: var(--text-3); font-family: var(--mono); margin-top: 2px; }
+  .param-desc { font-size: 11px; color: var(--text-2); margin-top: 2px; max-width: 280px; line-height: 1.4; }
+  td.val-cell { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; color: var(--text); }
+  td.val-diff {
+    background: rgba(251, 191, 36, 0.08);
+    color: #fde68a;
+    box-shadow: inset 2px 0 0 rgba(251, 191, 36, 0.65);
+  }
+  td.val-miss { color: var(--text-3); font-style: italic; }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c1.5 3.2 4 5.2 4 9a4 4 0 1 1-8 0c0-2.1 1-3.8 2-5.2"/><path d="M4 19h16"/></svg>
+        </div>
+        <div class="brand-text">
+          <h1>分解炉尾煤 · 统一控制台</h1>
+          <div class="brand-sub">多厂参数对比矩阵与红线合规体检</div>
+        </div>
+      </div>
+      <div class="top-right">
+        <span class="pill-status info" id="updatedBadge"><span class="dot"></span>加载中...</span>
+        <nav class="seg-nav">
+          <a href="/">运行总览</a>
+          <a href="/params/" class="active">参数矩阵</a>
+          <a href="/retrain/">APC 运维</a>
+          <a class="dsh-ext" href="http://192.168.173.208:3080/" target="_blank" rel="noopener">dsh 对话 ↗</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-strip">
+      <div class="kpi-tile"><div class="k-label">已纳管配置</div><div class="k-value" id="sumSites">-</div><div class="k-sub">来自各厂权威 YAML 快照</div></div>
+      <div class="kpi-tile"><div class="k-label">核对参数总数</div><div class="k-value" id="sumTotal">-</div><div class="k-sub">模型 / 时域 / 阻尼 / 走廊 / IMC</div></div>
+      <div class="kpi-tile"><div class="k-label">跨厂差异项</div><div class="k-value" style="color:var(--amber);" id="sumDiff">-</div><div class="k-sub">左侧琥珀线标示偏离兴业基准</div></div>
+      <div class="kpi-tile"><div class="k-label">待关注 / 红线厂</div><div class="k-value" style="color:var(--blue);" id="sumWarn">-</div><div class="k-sub">自动校验 N2、控制窗与自适应阻尼</div></div>
+    </section>
+
+    <div class="checks-grid" id="checksGrid"></div>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <button id="onlyDiffBtn" type="button">仅看差异项</button>
+        <select id="groupFilter"><option value="all">全部分组</option></select>
+        <input id="searchInput" type="text" placeholder="搜索参数名 / key / 说明..." />
+      </div>
+      <div class="toolbar-right">
+        <button id="exportCsvBtn" type="button">导出 CSV</button>
+        <button id="reloadBtn" type="button">重新读取</button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table id="matrixTable">
+        <thead id="matrixHead"></thead>
+        <tbody id="matrixBody"></tbody>
+      </table>
+    </div>
+
+    <div class="foot-note">
+      直接读取 <code>service_config*.yaml</code> 快照进行零网络依赖横向对比与红线体检；需要调整线上阶跃核或 MPC 权重时，点击上方卡片的「进入调参看板 →」。
+    </div>
+  </main>
+
+<script>
+  let matrixData = null, onlyDiff = false;
+  function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+  function fmtVal(v) { if (v == null) return "—"; if (Array.isArray(v)) return "[" + v.join(", ") + "]"; if (typeof v === "boolean") return v ? "true" : "false"; return String(v); }
+  function renderChecks(sites) {
+    document.getElementById("checksGrid").innerHTML = sites.map((s) => {
+      const cls = s.health_level === "err" ? "err" : (s.health_level === "warn" ? "warn" : "");
+      const badges = (s.checks || []).map((c) => `<span class="pill-status ${c.level}"><span class="dot"></span>${esc(c.msg)}</span>`).join("");
+      return `
+        <div class="check-card ${cls}">
+          <div class="check-head">
+            <div>
+              <div class="check-name">${esc(s.name)} <span style="font-size:11.5px;font-weight:400;color:var(--text-3);">${esc(s.scale_note || "")}</span></div>
+              <div class="check-file">${esc(s.config_file || "")}</div>
+            </div>
+            <span class="pill-status ${s.health_level}"><span class="dot"></span>${s.health_level === "ok" ? "合规" : (s.health_level === "err" ? "红线异常" : "待关注")}</span>
+          </div>
+          <div class="check-list">${badges}</div>
+          <div class="check-actions">
+            <span class="mono" style="font-size:11px;color:var(--text-3);">${esc(s.base_url.replace(/^https?:\/\//, ""))}</span>
+            <a class="mini-link" href="${esc(s.drill_url)}">进入调参看板 →</a>
+          </div>
+        </div>`;
+    }).join("");
+  }
+  function renderTable() {
+    if (!matrixData) return;
+    const sites = matrixData.sites || [], groupVal = document.getElementById("groupFilter").value, kw = document.getElementById("searchInput").value.trim().toLowerCase();
+    document.getElementById("matrixHead").innerHTML = `<tr><th style="min-width:260px;">参数项 / 物理含义</th><th style="width:76px;">单位</th>${sites.map((s) => `<th>${esc(s.name)}${s.id === "xingye" ? ' <span class="tag" style="margin-left:4px;">基准</span>' : ""}</th>`).join("")}</tr>`;
+    const parts = [];
+    for (const grp of matrixData.groups || []) {
+      if (groupVal !== "all" && grp.id !== groupVal) continue;
+      const rows = (grp.rows || []).filter((r) => (!onlyDiff || r.has_diff) && (!kw || r.label.toLowerCase().includes(kw) || r.key.toLowerCase().includes(kw) || (r.desc || "").toLowerCase().includes(kw)));
+      if (!rows.length) continue;
+      parts.push(`<tr class="group-row"><td colspan="${sites.length + 2}">${esc(grp.title)} · ${rows.length} 项</td></tr>`);
+      for (const r of rows) {
+        const refStr = fmtVal(r.ref_value);
+        const cells = sites.map((s) => {
+          const raw = r.values[s.id], txt = fmtVal(raw);
+          const cls = ["val-cell", raw == null ? "val-miss" : "", (r.has_diff && s.id !== "xingye" && txt !== refStr) ? "val-diff" : ""].filter(Boolean).join(" ");
+          return `<td class="${cls}">${esc(txt)}</td>`;
+        }).join("");
+        parts.push(`<tr><td><div class="param-label">${esc(r.label)} ${r.has_diff ? '<span class="pill-status warn" style="padding:0 6px;font-size:10px;">差异</span>' : ""}</div><div class="param-key">${esc(r.key)}</div><div class="param-desc">${esc(r.desc)}</div></td><td style="color:var(--text-3);">${esc(r.unit || "-")}</td>${cells}</tr>`);
+      }
+    }
+    document.getElementById("matrixBody").innerHTML = parts.length ? parts.join("") : '<tr><td colspan="10" style="text-align:center;color:var(--text-3);padding:28px;">没有匹配的参数项</td></tr>';
+  }
+  function exportCsv() {
+    if (!matrixData) return;
+    const sites = matrixData.sites || [], escC = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const lines = [["分组","参数名","配置路径","单位","存在差异",...sites.map((s)=>s.name)].join(",")];
+    for (const g of matrixData.groups || []) for (const r of g.rows || []) lines.push([g.title, r.label, r.key, r.unit, r.has_diff ? "是" : "否", ...sites.map((s)=>fmtVal(r.values[s.id]))].map(escC).join(","));
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" })); a.download = "fjl_mpc_params_matrix.csv"; a.click();
+  }
+  async function loadMatrix() {
+    try {
+      const r = await fetch("/api/portal/params", { cache: "no-store" }); if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      matrixData = await r.json();
+      document.getElementById("updatedBadge").innerHTML = `<span class="dot"></span>读取于 ${esc(matrixData.server_time || "-")}`;
+      const s = matrixData.summary || {};
+      document.getElementById("sumSites").textContent = `${s.config_loaded_count ?? 0} / ${s.site_count ?? 0}`;
+      document.getElementById("sumTotal").textContent = s.total_params ?? "-";
+      document.getElementById("sumDiff").textContent = s.diff_params ?? "-";
+      document.getElementById("sumWarn").textContent = s.warn_sites ?? "-";
+      const sel = document.getElementById("groupFilter"), prev = sel.value || "all";
+      sel.innerHTML = '<option value="all">全部分组</option>' + (matrixData.groups || []).map((g)=>`<option value="${esc(g.id)}">${esc(g.title)}</option>`).join("");
+      sel.value = prev;
+      renderChecks(matrixData.sites || []); renderTable();
+    } catch (err) { document.getElementById("updatedBadge").innerHTML = `<span class="dot"></span>加载失败: ${esc(err.message)}`; }
+  }
+  document.getElementById("onlyDiffBtn").addEventListener("click", () => { onlyDiff = !onlyDiff; document.getElementById("onlyDiffBtn").classList.toggle("active", onlyDiff); renderTable(); });
+  document.getElementById("groupFilter").addEventListener("change", renderTable);
+  document.getElementById("searchInput").addEventListener("input", renderTable);
+  document.getElementById("exportCsvBtn").addEventListener("click", exportCsv);
+  document.getElementById("reloadBtn").addEventListener("click", loadMatrix);
+  loadMatrix();
+</script>
+</body>
+</html>

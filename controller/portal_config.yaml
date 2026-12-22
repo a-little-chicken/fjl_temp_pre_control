@@ -1,0 +1,64 @@
+# 分解炉尾煤预测控制多厂统一聚合看板配置文件
+# 部署目标：sa-208 (192.168.173.208:8091)
+# 安全边界：仅聚合只读监控快照与可选调参接口，严格禁止代理 POST /v1/control 写控制指令。
+
+portal:
+  title: "分解炉尾煤预测控制 · 多厂总控看板"
+  host: "0.0.0.0"
+  port: 8091
+  # 默认拉取模式：direct = 浏览器本地直连各厂 8091（不依赖 sa-208 连 RTO）；proxy = 经 sa-208 后端代理
+  fetch_mode: "direct"
+  # 前端总览页默认自动刷新周期（秒）
+  refresh_seconds: 5
+  # 访问单厂 /health 与 /v1/dashboard/snapshot 的 HTTP 超时（秒）
+  upstream_timeout_s: 3.0
+  # 后端快照短缓存 TTL（秒），防止多浏览器并发打开总览页压垮现场 RTO
+  cache_ttl_s: 2.0
+  # 是否允许通过聚合看板透传在线热调接口（POST /v1/step-response, POST /v1/mpc-weights）
+  allow_tuning: true
+
+# 已接入子公司注册表（与 AGENTS.md / controller/service_config*.yaml 保持一致）
+sites:
+  - id: "xingye"
+    name: "兴业"
+    full_name: "兴业红狮"
+    base_url: "http://192.168.172.224:8091"
+    model_version_hint: "V10.1 Full (73K)"
+    o2_mode_hint: "on (C1_O2)"
+    control_step_s: 5.0
+    scale_note: "单秤 (1.0)"
+    config_file: "controller/service_config.yaml"
+    enabled: true
+
+  - id: "yongzhou"
+    name: "永州"
+    full_name: "永州红狮"
+    base_url: "http://192.168.159.227:8091"
+    model_version_hint: "V10.1 Full (72K)"
+    o2_mode_hint: "off (纯温度)"
+    control_step_s: 5.0
+    scale_note: "双秤求和 (1.0)"
+    config_file: "controller/service_config_yz.yaml"
+    enabled: true
+
+  - id: "yingpeng"
+    name: "鹰鹏"
+    full_name: "鹰鹏水泥"
+    base_url: "http://192.168.165.16:8091"
+    model_version_hint: "V9 Full (26ch)"
+    o2_mode_hint: "off (无气体)"
+    control_step_s: 5.0
+    scale_note: "双秤 / 单秤限幅 (2.0)"
+    config_file: "controller/service_config_yp.yaml"
+    enabled: true
+
+  - id: "yichun"
+    name: "宜春"
+    full_name: "宜春红狮"
+    base_url: "http://192.168.99.131:8091"
+    model_version_hint: "V10.2 Full (73K)"
+    o2_mode_hint: "off (纯温度)"
+    control_step_s: 10.0
+    scale_note: "单秤 (1.0)"
+    config_file: "controller/service_config_yc.yaml"
+    enabled: true

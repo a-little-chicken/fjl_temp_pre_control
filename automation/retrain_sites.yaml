@@ -1,0 +1,70 @@
+# 分解炉尾煤预测模型每周自动化重训编排配置（兴业 / 永州 / 宜春）
+# 运行宿主机：sa-208 (192.168.173.208, 2×RTX 2080 Ti, /usr/bin/python3 torch 2.5.1+cu121)
+# 所有数据路径与现役模型路径均为 2026-12-21 在 sa-208 实测核对的真实路径。
+
+schedule_policy:
+  cadence: "weekly"
+  review_window: "每周一确认是否更新线上模型"
+  gpu_serial_lock: true
+  auto_deploy: false
+
+paths:
+  code_root: "/opt/wwl_temp/fjl_v10_compact"
+  pull_script: "/opt/wwl_temp/fjl_portal/scripts/pull_and_curate_5s.py"
+  python_bin: "/usr/bin/python3"
+  runs_root: "/opt/wwl_temp/fjl_retrain_runs"
+  history_jsonl: "/opt/wwl_temp/fjl_retrain_runs/retrain_history.jsonl"
+  gpu_lock_file: "/opt/wwl_temp/fjl_retrain_runs/.gpu.lock"
+  retain_days: 365
+
+sites:
+  - id: "xingye"
+    name: "兴业"
+    enabled: true
+    cron: "0 21 * * 0"
+    schedule_label: "每周日 21:00"
+    influx_relay: "127.0.0.1:19172"
+    tags_csv: "/opt/wwl_temp/fjl_temp_rl/xingye_tags.csv"
+    data_gz: "/opt/wwl_temp/fjl_temp_rl/fjl_5s_all.csv"
+    work_dir: "/opt/wwl_temp/fjl_v10_compact"
+    champion_version: "V10.1 Full (73K, 20261126)"
+    champion_ckpt: "/opt/wwl_temp/fjl_v10_compact/run_v10_1_full_20261126/best.pt"
+    o2_mode: "on"
+    control_step_s: 5.0
+    train_epochs: 12
+    rto_host: "root@192.168.172.224"
+    auto_deploy: false
+
+  - id: "yongzhou"
+    name: "永州"
+    enabled: true
+    cron: "0 23 * * 0"
+    schedule_label: "每周日 23:00"
+    influx_relay: "127.0.0.1:19159"
+    tags_csv: "/opt/wwl_temp/yz_fjl_2026/controller/yongzhou_tags.csv"
+    data_gz: "/opt/wwl_temp/yz_fjl_2026/yz_5s_all.csv.gz"
+    work_dir: "/opt/wwl_temp/yz_fjl_2026"
+    champion_version: "V10.1 Full (72K, 20261207)"
+    champion_ckpt: "/opt/wwl_temp/yz_fjl_2026/run_yz_v10_1_full_k67_20261207/best.pt"
+    o2_mode: "off"
+    control_step_s: 5.0
+    train_epochs: 12
+    rto_host: "root@192.168.159.227"
+    auto_deploy: false
+
+  - id: "yichun"
+    name: "宜春"
+    enabled: true
+    cron: "0 1 * * 1"
+    schedule_label: "每周一 01:00"
+    influx_relay: "127.0.0.1:19099"
+    tags_csv: "/opt/wwl_temp/yc_fjl_2026/controller/yichun_tags.csv"
+    data_gz: "/opt/wwl_temp/yc_fjl_2026/yc_5s_all.csv"
+    work_dir: "/opt/wwl_temp/yc_fjl_2026"
+    champion_version: "V10.2 Full (73K, 20261209)"
+    champion_ckpt: "/opt/wwl_temp/yc_fjl_2026/run_yc_v10_2_full_k98_glob_p10_20261209/best.pt"
+    o2_mode: "off"
+    control_step_s: 10.0
+    train_epochs: 12
+    rto_host: "root@192.168.99.131"
+    auto_deploy: false
