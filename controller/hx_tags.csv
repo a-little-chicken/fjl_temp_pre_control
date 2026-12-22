@@ -18,7 +18,7 @@
 17,sat_temp,PA_471YTZ_TT.PV,dcs,协变量+开窑判据,℃,1.0,二次风温/窑头罩温度(90d P50=1217.1)
 18,kiln_current_1,AI461KL01MT01I.PV,dcs,协变量1,A,1.0,窑主机电枢电流(90d P50=627.6A)；与从机 r=0.997；拉数自动与kiln_current_2求和
 19,kiln_current_2,AI461KL01MT02I.PV,dcs,协变量2,A,1.0,窑从机电枢电流；拉数自动与kiln_current_1求和
-20,kiln_feed,NA_431RS01_SI.VALUE,dcs,热平衡协变量,t/h,1.0,入窑生料投料量(90d P50=475.2 t/h)；与PN_431RS01_AI8 r=0.914
+20,kiln_feed,NA_431RS01_FK.VALUE,dcs,热平衡协变量,t/h,1.0,入窑生料投料量(全年12月覆盖 P50≈421 t/h)；与 SI.VALUE(NA_431RS01_SI.VALUE) 重叠期同刻完全一致(差值均值-0.0001、r=0.99884)，SI 在 2026-08-20 前 100% 空故改用 FK
 21,ladder_pressure,AI631SB01_PP01.PV,dcs,协变量,Pa,1.0,阶梯炉负压主测点(90d P50=-342.8 Pa)
 22,ladder_t9,AI631SB01_TT09.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉左侧气体温度(90d P50=1030.4)
 23,ladder_t10,AI631SB01_TT10.PV,dcs,高温热偶聚合,℃,1.0,阶梯炉右侧气体温度(90d P50=1036.1)

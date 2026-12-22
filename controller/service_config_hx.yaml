@@ -3,15 +3,17 @@
 # 工艺口径：双尾煤秤求和 (NA_761RS01/RS02)、分料阀 AI631DG02ZT01.PV、阶梯炉高温热偶 t9/t10/t11/t12、
 #           无可用 O2 传感器模式 (o2_mode=off，C1_O2 死表 100% 恒定 0.549%)
 # 数据来源：controller/hx_tags.csv（29 活跃位号 + 8 禁用行）；S1 DATASET_AUDIT_PASS
+# kiln_feed 口径修正：SI.VALUE 在 2026-08-20 前 100% 空（训练段 92.9% NaN），改用 FK.VALUE 全年覆盖（重叠期 r=0.99884）
 # 物理核：K_u=7.9 ℃/(t/h) / τ_u0=310s / θ_u0=60s（S2 四路辨识 + 条件偏相关仲裁无偏区间 [5.5,12.0]）
-#        K_af=3.22 ℃/(t/h)（|β2|=0.6153 × K_u × af_gain_scale 0.55）/ τ_af=160s / θ_af=210s
+#        K_af=2.915 ℃/(t/h)（Full 锁模热平衡重估 |β2|=0.6709 × K_u × af_gain_scale 0.55）/ τ_af=160s / θ_af=210s
+#        af_gain_scale 0.75 已试跑否决（加权 cl 12.6286 / free 14.9591 均劣于 0.55 的 12.5594 / 14.6504）
 
 service:
   host: "0.0.0.0"
   port: 8091
   device: "cpu"  # 纯 CPU 端到端实测 ~8ms（推理）+ ~13ms（MPC），普通工控机无需 GPU
   model_arch: "v10_compact"  # V10.1 极简 72K 双燃料燃烧动力学 TCN + 光滑基多情景预测器（无 O2 纯温度动力学）
-  model_checkpoint: "model_1116/hx_v10_1_full_20261222/best.pt"
+  model_checkpoint: "model_1116/hx_v10_1_full_kf_20261222/best.pt"
   # 5s 高频多速率架构：每 5s 采集并写入 720 步 (60min) 环形队列；推理时按步长 3 锚定最新拍切出 240 步×15s 喂 V10.1
   poll_seconds: 5.0
   control_step_seconds: 5.0
@@ -23,7 +25,7 @@ service:
   enable_actuator_pending_comp: true
   # 汇鑫双尾煤秤限幅：APC_K61/K62_MVL/MVH 两秤已在拉数与实时层自动求和为总量限幅，故保持 1.0
   mv_limit_scale: 1.0
-  trace_log_path: "logs/hx_control_trace.jsonl"
+  trace_log_path: "logs/control_trace.jsonl"
   enable_influx_backfill: true
 
 # IIoT 实时接口与 InfluxDB 历史库配置（敏感密码通过环境变量 INFLUX_PASSWORD 注入，不在仓库明文存放）
@@ -55,7 +57,7 @@ tags:
   sat_temp:          {node: "DCS", tag: "PA_471YTZ_TT.PV"}      # 二次风温/窑头罩温度 (℃) + 开窑判据
   kiln_current_1:    {node: "DCS", tag: "AI461KL01MT01I.PV"}    # 窑主电机电枢电流 (A，与从机求和)
   kiln_current_2:    {node: "DCS", tag: "AI461KL01MT02I.PV"}    # 窑从机电枢电流 (A)
-  kiln_feed:         {node: "DCS", tag: "NA_431RS01_SI.VALUE"}  # 入窑生料投料量 (t/h)
+  kiln_feed:         {node: "DCS", tag: "NA_431RS01_FK.VALUE"}  # 入窑生料投料量 (t/h；FK 全年覆盖，与 SI 重叠期 r=0.99884 同口径)
   ladder_pressure:   {node: "DCS", tag: "AI631SB01_PP01.PV"}    # 阶梯炉负压主测点 (Pa)
   ladder_t9:         {node: "DCS", tag: "AI631SB01_TT09.PV"}    # 阶梯炉左侧气体温度高温偶 (℃)
   ladder_t10:        {node: "DCS", tag: "AI631SB01_TT10.PV"}    # 阶梯炉右侧气体温度高温偶 (℃)

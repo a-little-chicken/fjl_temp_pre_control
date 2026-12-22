@@ -1,0 +1,16 @@
+[CL 6.0h] V10_AdaptOFF  | Nominal   | RMSE_SP=27.45 | 走廊=79.9% | >930=13.5% | <880= 6.5% | |d2u|=0.0473 | scale=[1.00,1.00]
+[CL 6.0h] V10_AdaptOFF  | FastHarsh | RMSE_SP=27.01 | 走廊=73.3% | >930=17.2% | <880= 9.5% | |d2u|=0.0554 | scale=[1.00,1.00]
+[CL 6.0h] V10_AdaptOFF  | SlowLow   | RMSE_SP=30.23 | 走廊=82.6% | >930=11.9% | <880= 5.5% | |d2u|=0.0448 | scale=[1.00,1.00]
+[CL 6.0h] V10_AdaptON   | Nominal   | RMSE_SP=27.53 | 走廊=80.2% | >930=13.6% | <880= 6.2% | |d2u|=0.0461 | scale=[0.71,1.60]
+/home/sa/.local/lib/python3.10/site-packages/scipy/optimize/_slsqp_py.py:435: RuntimeWarning: Values in x were outside bounds during a minimize step, clipping to bounds
+  fx = wrapped_fun(x)
+/home/sa/.local/lib/python3.10/site-packages/scipy/optimize/_slsqp_py.py:439: RuntimeWarning: Values in x were outside bounds during a minimize step, clipping to bounds
+  g = append(wrapped_grad(x), 0.0)
+[CL 6.0h] V10_AdaptON   | FastHarsh | RMSE_SP=27.17 | 走廊=73.3% | >930=17.4% | <880= 9.4% | |d2u|=0.0552 | scale=[0.70,1.59]
+[CL 6.0h] V10_AdaptON   | SlowLow   | RMSE_SP=30.29 | 走廊=82.6% | >930=11.9% | <880= 5.5% | |d2u|=0.0437 | scale=[0.72,1.60]
+
+=== 标准验收摘要（可直接贴入汇报） ===
+模型模式 : V10.1 | O2 传感器=无传感器 (off)
+离线加权 (4269 窗): CL=11.1035℃ | Auto=10.3324℃ | 15m=11.8977℃ | Free=12.6438℃ | MAP=10.9052℃
+突发回放 (2026-12-04 21:47:45, +15.0m): 实测=-48.32℃ | 闭环=-16.46℃ | 自由=-61.06℃ | CPU P50=7.89ms / P95=9.19ms
+验收报告已生成: /opt/wwl_temp/hx_fjl/run_hx_v10_1_full_kf_20261222/v10_acceptance_summary.json & /opt/wwl_temp/hx_fjl/run_hx_v10_1_full_kf_20261222/v10_acceptance_report.png
