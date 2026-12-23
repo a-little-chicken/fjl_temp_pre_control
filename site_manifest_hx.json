@@ -34,7 +34,12 @@
     "w_accel": 1.6,
     "pred_start_s": 60.0,
     "pred_end_s": 600.0,
-    "move_block_seconds": [5.0, 15.0, 30.0, 40.0],
+    "move_block_seconds": [
+      5.0,
+      15.0,
+      30.0,
+      40.0
+    ],
     "horizon_decay": 0.03,
     "dmv_max": 0.3,
     "damping_calc_flag": "MPC_DAMPING_CALC_OK"
@@ -68,6 +73,8 @@
     "S5 六绿：/health status=ok ready=true company=崇左汇鑫 site_label=崇左汇鑫 model_arch=v10_compact o2_mode=off poll_err_count=0 missing_critical_tags=[] buffer_len=720/718 ladder_total=4；/v1/control ok=true mv_target 9.38→9.41 dmv 0.48~0.51；trace stale=false miss=[] tau_s 347~350（[232.5,409.2] 达标）r_scale 0.726~0.741（[0.45,1.60]）；infer_ms 11~19 / qp_ms 19~39 / total_ms 35~56；/dashboard 200（80KB，O2=无传感器）；/v1/buffer/latest ready=true",
     "S6: automation/retrain_sites.yaml 已登记 huixin enabled=true、cron 每周一 02:00、influx_relay 127.0.0.1:19111、data_gz /opt/wwl_temp/hx_fjl/hx_5s_all.csv.gz（FK 版已就地替换）、champion_ckpt run_hx_v10_1_full_kf_20261222/best.pt、rto_host root@192.168.111.246；controller/portal_config.yaml huixin enabled=true base_url http://192.168.111.246:8091",
     "待办：sa-208 上 /opt/wwl_temp/fjl_v10_compact/controller/service.py 仍为旧版（缺 MPCWeightsUpdateRequest / risk_weight_low / temp_low_margin_c），后续重训/热调路径需同步最新 controller/*.py；INFLUX_PASSWORD 仅存于 /home/sa/.config/fjl/influx.env 与 RTO supervisord environment，未入库",
-    "待办：汇鑫 RTO 从 sa-208 不可直连，自动化重训后的 auto_deploy 仍为 false，热切换需人工经本机/跳板通道执行远端备份 + 干跑 + 重启"
+    "待办：汇鑫 RTO 从 sa-208 不可直连，自动化重训后的 auto_deploy 仍为 false，热切换需人工经本机/跳板通道执行远端备份 + 干跑 + 重启",
+    "S4 澄清：验收 6h 段 std(T)=34.7℃ 不是汇鑫常态波动，而是 eval_v10_acceptance.py::find_volatile_auto_segment 在「数据末尾 35%」内按 score=std+20×auto 打分选出的**最波动窗**（2026-11-18 11:07:15）。实测全年开窑 std=19.93℃、开窑+自动 18.3℃、近 60 天 14.9℃、6h 滚动窗 std P50=11.9/P90=20.4/P95=23.7/P99=36.0，std>=34.7 的窗仅占 1.17%；该窗内 15:48~16:14 有一次断煤事件（feed_actual 9.71→0.15→9.1 t/h，T 1072→943℃），剔除 313 拍(7.2%)后 std 降为 17.63℃。按 SOP 该段属「最恶劣工况压测」而非「平均工况」",
+    "S4 补充：重跑一次典型窗口（--cl-start 2026-12-01 08:00:00，近 60 天常态 std(T)=15.03℃、旧控 rmse_sp=15.08、走廊 88.8%、d2u 0.1738）→ V10.1 AdaptON Nominal rmse 17.00(+1.92 劣于旧控)/走廊 83.8%/d2u 0.0402(−76.9%)，FastHarsh 20.40(+5.32)/75.1%，SlowLow 15.26(+0.18)/88.2% → 结论修正为：V10.1 的收益在**强波动段**（rmse −16~25%、d2u −78~83%），在**平稳段**对 SP 跟踪不占优（因旧控本身在窄走廊内已够好），核心价值转为抑振与执行器保护；该结论需在现场投运后做 A/B 复核"
   ]
 }
