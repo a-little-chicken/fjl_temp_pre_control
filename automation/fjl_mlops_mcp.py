@@ -16,6 +16,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from mlflow_bridge import MLflowBridge
 import retrain_service as svc
 from retrain_store import load_retrain_config
 
@@ -217,6 +218,29 @@ def _build_tools_schema() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "fjl_mlflow_list_versions",
+            "description": "[MLflow Registry] 查询指定子公司在 MLflow 模型注册表中的全部版本及 @champion / @challenger / @release / @rollback 别名。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"site_id": {"type": "string", "enum": site_ids}},
+                "required": ["site_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "fjl_mlflow_compare_runs",
+            "description": "[MLflow Tracking] 横向对比指定子公司最近 N 次训练/重训实验的物理核参数与五维指标趋势。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                    "limit": {"type": "integer", "default": 5},
+                },
+                "required": ["site_id"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -295,6 +319,13 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             coal_dead=float(args["coal_dead"]),
             control_dt_s=float(args.get("control_dt_s") or 5.0),
         )
+    if name == "fjl_mlflow_list_versions":
+        return MLflowBridge(timeout_s=3.0).get_site_registry_summary(str(args["site_id"]))
+    if name == "fjl_mlflow_compare_runs":
+        sid = str(args["site_id"])
+        lim = max(1, min(20, int(args.get("limit") or 5)))
+        runs = MLflowBridge(timeout_s=3.0).search_runs(f"fjl/{sid}", max_results=lim)
+        return {"ok": True, "site_id": sid, "count": len(runs), "runs": runs}
     raise ValueError(f"未知工具: {name}")
 
 

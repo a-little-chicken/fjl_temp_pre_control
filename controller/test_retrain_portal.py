@@ -224,7 +224,9 @@ def test_fjl_mlops_mcp_stdio_protocol(tmp_path: Path) -> None:
     assert len(lines) == 3
     assert lines[0]["result"]["serverInfo"]["version"] == "2.0.0"
     tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-    assert len(tool_names) == 14
+    assert len(tool_names) == 16
+    assert "fjl_mlflow_list_versions" in tool_names
+    assert "fjl_mlflow_compare_runs" in tool_names
     assert "fjl_cancel_run" in tool_names
     assert "fjl_trigger_release_build" in tool_names
     assert "fjl_audit_dataset" in tool_names

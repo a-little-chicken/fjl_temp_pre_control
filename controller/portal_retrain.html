@@ -241,6 +241,12 @@
     padding: 1px 6px; border-radius: 4px;
   }
   .tool-chip.calling { color: #fde68a; background: rgba(251,191,36,0.1); border-color: rgba(251,191,36,0.32); }
+  .tool-chip.error { color: #fca5a5; background: rgba(239,68,68,0.12); border-color: rgba(248,113,113,0.4); }
+  .msg-notice {
+    align-self: center; font-size: 11px; color: #9ca3af;
+    padding: 3px 10px; border-radius: 999px;
+    background: rgba(255,255,255,0.04); border: 1px dashed rgba(255,255,255,0.14);
+  }
 
   /* Markdown 排版（表格外包横向滚动防长英文断词折行） */
   .md h1, .md h2, .md h3, .md h4 { margin: 10px 0 6px; color: #fff; font-weight: 600; line-height: 1.35; }
@@ -831,8 +837,31 @@
   function updateCtxMeta() {
     const sidTxt = currentSessionId ? currentSessionId.slice(0, 18) + "…" : "新会话";
     const busyTxt = activeChatJob ? ` · 执行中 (${activeChatJob.elapsed_s || 0}s)` : "";
-    document.getElementById("drawerCtx").textContent = `dsh 服务端托管 · ${sidTxt} · ${chatHistory.length} 条${busyTxt}`;
-    document.getElementById("drawerSendBtn").disabled = Boolean(activeChatJob);
+    document.getElementById("drawerCtx").textContent = `dsh 实时注入托管 · ${sidTxt} · ${chatHistory.length} 条${busyTxt}`;
+    const btn = document.getElementById("drawerSendBtn");
+    if (activeChatJob) {
+      btn.disabled = false;
+      btn.textContent = "停止";
+      btn.className = "btn-outline danger";
+      btn.onclick = cancelCurrentChatJob;
+    } else {
+      btn.disabled = false;
+      btn.textContent = "发送";
+      btn.className = "btn-primary";
+      btn.onclick = sendChatInput;
+    }
+  }
+
+  async function cancelCurrentChatJob() {
+    const resp = await fetch(`/api/portal/chat/cancel/${encodeURIComponent(currentScope)}`, { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.ok) {
+      showToast("已停止本次 AI 生成（历史对话已保留）", "ok");
+    } else {
+      showToast(data.message || "停止失败", "err");
+    }
+    lastRenderedSig = "";
+    await syncScopeChat(currentScope, true);
   }
 
   function buildQuickPromptsHtml() {
@@ -887,8 +916,8 @@
       const liveDiv = document.createElement("div");
       liveDiv.className = "msg assistant md";
       const toolsHtml = (activeChatJob.tools || []).map((t) => {
-        const cls = t.phase === "call" ? "tool-chip calling" : "tool-chip";
-        const suf = t.phase === "call" ? " …" : " ✓";
+        const cls = t.phase === "call" ? "tool-chip calling" : (t.phase === "error" ? "tool-chip error" : "tool-chip");
+        const suf = t.phase === "call" ? " …" : (t.phase === "error" ? " ✗" : " ✓");
         return `<span class="${cls}">${esc(t.name)}${suf}</span>`;
       }).join("");
       liveDiv.innerHTML = `<div class="msg-tools">${toolsHtml}</div><div class="md-body"><p style="color:#cbd5e1">${esc(activeChatJob.status_text || "dsh 后台执行中…")} <span style="color:#9ca3af;font-family:var(--mono);font-size:11px;">(${esc(activeChatJob.elapsed_s || 0)}s)</span></p></div>`;
@@ -954,6 +983,13 @@
 
   function appendChatBubble(role, text, toolsUsed = [], images = []) {
     const box = document.getElementById("drawerMsgs");
+    if (role === "system_notice") {
+      const notice = document.createElement("div");
+      notice.className = "msg-notice";
+      notice.textContent = text;
+      box.appendChild(notice);
+      return notice;
+    }
     const div = document.createElement("div");
     div.className = "msg " + role + (role === "assistant" ? " md" : "");
     if (role === "assistant") {
