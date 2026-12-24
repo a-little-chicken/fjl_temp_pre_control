@@ -25,6 +25,9 @@ service:
   enable_actuator_pending_comp: true
   # 汇鑫双尾煤秤限幅：APC_K61/K62_MVL/MVH 两秤已在拉数与实时层自动求和为总量限幅，故保持 1.0
   mv_limit_scale: 1.0
+  # 汇鑫 1#秤偶发停运（PV=0.0）时 SV 仍残留 2.0 t/h（全年约 10.9%）；开启后仅累加在运秤给定，消除假 2.0 偏置
+  ignore_stopped_scale_sv: true
+  stopped_scale_pv_thresh_tph: 0.1
   trace_log_path: "logs/control_trace.jsonl"
   enable_influx_backfill: true
 

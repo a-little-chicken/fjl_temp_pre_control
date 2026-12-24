@@ -118,6 +118,9 @@ class IIoTDataClient:
         self.tags_cfg: dict[str, dict[str, str]] = cfg.get("tags", {})
         svc_cfg = cfg.get("service", {})
         self.mv_limit_scale = float(svc_cfg.get("mv_limit_scale", 1.0))
+        # 双秤厂停运秤屏蔽开关：当某台秤 feed_actual_i < 阈值时，忽略其残留给定 feed_set_i（防止假稳态偏置）
+        self.ignore_stopped_scale_sv = bool(svc_cfg.get("ignore_stopped_scale_sv", False))
+        self.stopped_scale_pv_thresh_tph = float(svc_cfg.get("stopped_scale_pv_thresh_tph", 0.1))
         self.base_url = str(self.iiot_cfg.get("iot_base_url", "http://192.168.172.222")).rstrip("/")
         self.read_path = str(self.iiot_cfg.get("read_latest_path", "/iot/api/measure-point/read/latest"))
         self.timeout_s = float(self.iiot_cfg.get("http_timeout_s", 3.0))
@@ -136,9 +139,24 @@ class IIoTDataClient:
             self._tag_to_fields[tag].append(field)
 
     def _postprocess_record(self, values: dict[str, float]) -> dict[str, float]:
-        """兼容双尾煤秤 (`feed_set = feed_set_1 + feed_set_2`) 与单秤限幅倍率 (`mv_limit_scale`)。"""
-        if "feed_set" not in values and "feed_set_1" in values and "feed_set_2" in values:
-            values["feed_set"] = float(values["feed_set_1"]) + float(values["feed_set_2"])
+        """兼容双秤/双机求和 (`feed_set`/`feed_actual`/`alt_fuel`/`kiln_current`/`mv_low`/`mv_high`) 与单秤限幅倍率 (`mv_limit_scale`)。"""
+        # 公式: total = part_1 + part_2（与离线 scripts/pull_and_curate_5s.py 保持 100% 同源口径）
+        for base_col in ("feed_set", "feed_actual", "alt_fuel", "kiln_current", "mv_low", "mv_high"):
+            c1, c2 = f"{base_col}_1", f"{base_col}_2"
+            if base_col not in values and c1 in values and c2 in values:
+                if (
+                    base_col == "feed_set"
+                    and self.ignore_stopped_scale_sv
+                    and "feed_actual_1" in values
+                    and "feed_actual_2" in values
+                ):
+                    # 公式: feed_set = sum_i(feed_set_i * I(feed_actual_i >= thresh))，停运秤残留 SV 不计入指令坐标
+                    thresh = self.stopped_scale_pv_thresh_tph
+                    sv1 = float(values[c1]) if float(values["feed_actual_1"]) >= thresh else 0.0
+                    sv2 = float(values[c2]) if float(values["feed_actual_2"]) >= thresh else 0.0
+                    values[base_col] = sv1 + sv2
+                else:
+                    values[base_col] = float(values[c1]) + float(values[c2])
         if self.mv_limit_scale != 1.0:
             if "mv_low" in values:
                 values["mv_low"] = float(values["mv_low"]) * self.mv_limit_scale
@@ -234,7 +252,10 @@ class IIoTDataClient:
                     series_map[field] = s
                     break
 
-        if "decompose_temp" not in series_map or "feed_actual" not in series_map:
+        has_feed_actual = ("feed_actual" in series_map) or (
+            "feed_actual_1" in series_map and "feed_actual_2" in series_map
+        )
+        if "decompose_temp" not in series_map or not has_feed_actual:
             logger.warning("InfluxDB 历史回填缺少核心测点 decompose_temp/feed_actual，跳过回填。")
             return []
 

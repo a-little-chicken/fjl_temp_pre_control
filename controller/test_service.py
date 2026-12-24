@@ -728,20 +728,80 @@ def test_v10_2_asymmetric_bottom_protection_and_service(tmp_path):
     )
     with TestClient(app) as client:
         mw = client.get("/v1/mpc-weights").json()
-        assert mw["context"]["risk_weight_low"] == 0.25
-        assert mw["context"]["risk_weight_high"] == 0.25
+        assert mw["current"]["w_low"] == 14.0
+        assert mw["current"]["w_high"] == 11.0
+        assert mw["context"]["risk_weight_low"] == 0.15
+        assert mw["context"]["risk_weight_high"] == 0.15
         assert mw["context"]["temp_low_margin_c"] == 0.0
 
         h = client.get("/health").json()
         assert h["model_version"] == "V10.2_GlobalPrecursor_M2_Robust_IMC_5s"
         assert h["control_step_s"] == 10.0
-        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 0.2, "mv_high": 9.0, "dmv_max": 0.60}).json()
+        # 验证 dmv_max 以 APC 请求传入参数为准
+        resp = client.post("/v1/control", json={"sp": 900.0, "mv_low": 0.2, "mv_high": 9.0, "dmv_max": 1.20}).json()
         assert resp["ok"] is True and resp["ready"] is True
+        assert resp["applied_config"]["dmv_max"] == 1.20
+        assert resp["applied_config"]["pred_end_s"] == 600.0
+        assert abs(resp["dmv"]) <= 1.2001
         assert resp["diagnostics"]["o2_mode"] == "off"
         fc = resp["forecast"]
         assert len(fc["temp_pred_c"]) == 60 and len(fc["temp_free_mean_c"]) == 60
-        assert fc["u_plan_seconds"][0] == 10.0 and fc["u_plan_seconds"][-1] == 270.0
-        assert len(fc["u_plan_seconds"]) == 27
+        assert fc["u_plan_seconds"][0] == 10.0 and fc["u_plan_seconds"][-1] == 100.0
+        assert len(fc["u_plan_seconds"]) == 10
+
+
+def test_ignore_stopped_scale_sv_dual_scale_postprocess():
+    """双秤厂停运秤残留 SV 屏蔽开关单测：默认关闭保兼容，开启后仅累加在运秤给定且保留正常在途滞后。"""
+    import pytest
+    from controller.iot_buffer import IIoTDataClient
+
+    base_tags = {
+        "feed_set_1": {"node": "DCS", "tag": "S1"},
+        "feed_set_2": {"node": "DCS", "tag": "S2"},
+        "feed_actual_1": {"node": "DCS", "tag": "A1"},
+        "feed_actual_2": {"node": "DCS", "tag": "A2"},
+    }
+    stopped_sample = {
+        "feed_set_1": 2.0,
+        "feed_actual_1": 0.0,
+        "feed_set_2": 9.7,
+        "feed_actual_2": 9.69,
+    }
+
+    # 1. 默认关闭开关：保持既有双秤直接求和行为
+    c_off = IIoTDataClient({"service": {}, "tags": base_tags})
+    res_off = c_off._postprocess_record(dict(stopped_sample))
+    assert res_off["feed_set"] == pytest.approx(11.7)
+    assert res_off["feed_actual"] == pytest.approx(9.69)
+
+    # 2. 开启开关：1#秤停运（PV=0.0 < 0.1）时忽略其残留 SV=2.0，消除假偏置
+    c_on = IIoTDataClient({
+        "service": {"ignore_stopped_scale_sv": True, "stopped_scale_pv_thresh_tph": 0.1},
+        "tags": base_tags,
+    })
+    res_on = c_on._postprocess_record(dict(stopped_sample))
+    assert res_on["feed_set"] == pytest.approx(9.7)
+    assert res_on["feed_actual"] == pytest.approx(9.69)
+
+    # 3. 双秤均在运时：保留真实在途差值 (5.0+6.0) - (4.9+5.8) = 0.3
+    res_both = c_on._postprocess_record({
+        "feed_set_1": 5.0,
+        "feed_actual_1": 4.9,
+        "feed_set_2": 6.0,
+        "feed_actual_2": 5.8,
+    })
+    assert res_both["feed_set"] == pytest.approx(11.0)
+    assert res_both["feed_actual"] == pytest.approx(10.7)
+
+    # 4. 双秤均停运时：总给定与反馈均为 0.0
+    res_zero = c_on._postprocess_record({
+        "feed_set_1": 2.0,
+        "feed_actual_1": 0.0,
+        "feed_set_2": 1.5,
+        "feed_actual_2": 0.05,
+    })
+    assert res_zero["feed_set"] == pytest.approx(0.0)
+    assert res_zero["feed_actual"] == pytest.approx(0.05)
 
 
 
