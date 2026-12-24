@@ -280,11 +280,18 @@
       };
     }
   }
+  let loadSeq = 0;
   function updateModeUi() {
     const isDirect = fetchMode === "direct";
     document.getElementById("modeBadge").innerHTML = `<span class="dot"></span>${isDirect ? "模式：本地直连" : "模式：经 sa-208 代理"}`;
     document.getElementById("toggleModeBtn").textContent = isDirect ? "切换为 sa-208 代理" : "切换为本地直连";
     document.getElementById("sumOnlineSub").textContent = isDirect ? "由你的浏览器本地直连探测" : "由 sa-208 后端代理探测";
+    const fh = document.getElementById("footerHint");
+    if (fh) {
+      fh.innerHTML = isDirect
+        ? '当前为<strong>本地直连模式</strong>，不依赖 <code>sa-208</code> 访问各厂 RTO；点击「进入完整看板」打开全屏直连下钻视图。'
+        : '当前为<strong>经 sa-208 代理模式</strong>，由 <code>sa-208</code> 后端统一抓取各厂实时快照并规避浏览器 CORS 限制；点击「进入完整看板」通过代理打开下钻视图。';
+    }
   }
   function renderOverview(data) {
     document.getElementById("serverTimeBadge").innerHTML = `<span class="dot"></span>刷新于 ${esc(data.server_time || nowTimeStr())}`;
@@ -353,6 +360,8 @@
     }
   }
   async function loadOverview(force = false) {
+    const mySeq = ++loadSeq;
+    const modeSnap = fetchMode;
     try {
       if (!portalConfig) {
         const r = await fetch("/api/portal/config", { cache: "no-store" });
@@ -366,22 +375,32 @@
         const r = await fetch(`/api/portal/overview${force ? "?refresh=1" : ""}`, { cache: "no-store" });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const data = await r.json();
+        if (mySeq !== loadSeq || modeSnap !== fetchMode) return;
         data.sites = (data.sites || []).map((s) => ({ ...s, proxy_drill_url: `/sites/${s.id}/`, drill_url: `/drill/${s.id}/` }));
         renderOverview(data); return;
       }
       const timeoutMs = Math.max(1500, Math.round((portalConfig.upstream_timeout_s || 3.0) * 1000));
       const sites = await Promise.all(portalConfig.sites.map((s) => probeSiteDirect(s, timeoutMs)));
+      if (mySeq !== loadSeq || modeSnap !== fetchMode) return;
       renderOverview({
         title: portalConfig.title, server_time: nowTimeStr(), refresh_seconds: portalConfig.refresh_seconds,
         summary: { total: sites.length, online: sites.filter((s) => s.reachable).length, running: sites.filter((s) => s.reachable && s.kiln_state === "running").length, offline: sites.filter((s) => !s.reachable).length },
         sites,
       });
     } catch (err) {
+      if (mySeq !== loadSeq) return;
       document.getElementById("serverTimeBadge").innerHTML = `<span class="dot"></span>加载失败: ${esc(err.message)}`;
     }
   }
   function schedule() { if (timerId) clearInterval(timerId); timerId = setInterval(() => { if (autoRefresh) loadOverview(false); }, refreshSeconds * 1000); }
-  document.getElementById("toggleModeBtn").addEventListener("click", () => { fetchMode = fetchMode === "direct" ? "proxy" : "direct"; localStorage.setItem("fjl_portal_mode", fetchMode); updateModeUi(); loadOverview(true); });
+  document.getElementById("toggleModeBtn").addEventListener("click", () => {
+    fetchMode = fetchMode === "direct" ? "proxy" : "direct";
+    localStorage.setItem("fjl_portal_mode", fetchMode);
+    updateModeUi();
+    document.getElementById("serverTimeBadge").innerHTML = `<span class="dot"></span>切换中，正在${fetchMode === "proxy" ? "经 sa-208 代理" : "本地直连"}探测…`;
+    document.getElementById("sitesGrid").innerHTML = `<div class="foot-note" style="grid-column:1/-1;text-align:center;padding:28px;">正在切换为${fetchMode === "proxy" ? "经 sa-208 代理" : "本地直连"}模式并刷新各厂状态…</div>`;
+    loadOverview(true);
+  });
   document.getElementById("toggleAutoBtn").addEventListener("click", () => { autoRefresh = !autoRefresh; const b = document.getElementById("toggleAutoBtn"); b.classList.toggle("active", autoRefresh); b.textContent = autoRefresh ? `自动刷新: 开 (${refreshSeconds}s)` : "自动刷新: 关"; });
   document.getElementById("refreshNowBtn").addEventListener("click", () => loadOverview(true));
   window.addEventListener("resize", () => loadOverview(false));

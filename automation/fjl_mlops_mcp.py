@@ -17,187 +17,210 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import retrain_service as svc
+from retrain_store import load_retrain_config
 
-TOOLS_SCHEMA: list[dict[str, Any]] = [
-    {
-        "name": "fjl_list_retrain_status",
-        "description": "查询兴业、永州、宜春三家子公司的周度重训进度、数据新鲜度（末时间戳/落后天数）、物理核信息与待确认数量。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "fjl_get_accuracy_history",
-        "description": "查询重训前后模型精度差异历史台账（Before 现役冠军 vs After 挑战者 vs Delta 变化，负值代表 RMSE 改善）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "description": "可选：xingye | yongzhou | yichun；不传返回全部三家。"},
+
+def _get_enabled_site_ids() -> tuple[list[str], str]:
+    """动态读取 retrain_sites.yaml 中全部已启用子公司 ID 列表及中文展示串，避免新增厂遗漏。"""
+    try:
+        cfg = load_retrain_config()
+        sites = [s for s in (cfg.get("sites") or []) if s.get("enabled", True) and s.get("id")]
+        ids = [str(s["id"]) for s in sites]
+        names = "、".join(str(s.get("name") or s["id"]) for s in sites)
+        if ids:
+            return ids, names
+    except Exception:
+        pass
+    return ["xingye", "yongzhou", "yichun", "huixin"], "兴业、永州、宜春、汇鑫"
+
+
+def _build_tools_schema() -> list[dict[str, Any]]:
+    """按最新配置动态构建 MCP 工具 Schema，确保新接入子公司立即可用。"""
+    site_ids, site_names = _get_enabled_site_ids()
+    ids_hint = " | ".join(site_ids)
+    return [
+        {
+            "name": "fjl_list_retrain_status",
+            "description": f"查询全部已接入子公司（{site_names}）的周度重训进度、数据新鲜度（末时间戳/落后天数）、物理核信息与待确认数量。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": "fjl_get_accuracy_history",
+            "description": "查询重训前后模型精度差异历史台账（Before 现役冠军 vs After 挑战者 vs Delta 变化，负值代表 RMSE 改善）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "description": f"可选：{ids_hint}；不传返回全部子公司。"},
+                },
+                "additionalProperties": False,
             },
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_check_influx_relay",
-        "description": "实测检查 sa-208 本地 rto-influx-relay 转发端口（兴业19172 / 永州19159 / 宜春19099）连通性。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "fjl_pull_incremental",
-        "description": "异步在宿主机后台启动指定子公司的增量拉数与拼接（立即返回 run_id，严禁在 bash 中同步执行 pull_and_curate_5s.py 或 retrain_runner.py 阻塞会话）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]}},
-            "required": ["site_id"],
-            "additionalProperties": False,
+        {
+            "name": "fjl_check_influx_relay",
+            "description": f"实测检查 sa-208 本地 rto-influx-relay 转发端口（覆盖 {site_names}）连通性。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
-    },
-    {
-        "name": "fjl_trigger_retrain",
-        "description": "异步在宿主机后台启动指定子公司的完整重训任务（自动含 T1 增量拉数→T2 物理核→T3 GPU 训练→T4 PK→T5 待确认，立即返回 run_id，严禁在 bash 中同步执行脚本阻塞会话）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]},
-                "mode": {"type": "string", "enum": ["full", "dry_run"], "default": "full"},
-                "allow_stale_data": {"type": "boolean", "default": False, "description": "仅当用户明确同意跳过在线拉数复用旧宽表时置 true"},
+        {
+            "name": "fjl_pull_incremental",
+            "description": "异步在宿主机后台启动指定子公司的增量拉数与拼接（立即返回 run_id，严禁在 bash 中同步执行 pull_and_curate_5s.py 或 retrain_runner.py 阻塞会话）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"site_id": {"type": "string", "enum": site_ids}},
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["site_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_cancel_run",
-        "description": "安全中止指定子公司正在运行的重训任务（向进程组发 SIGTERM 释放 GPU 并更新状态）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]},
-                "reason": {"type": "string", "default": "人工中止"},
+        {
+            "name": "fjl_trigger_retrain",
+            "description": "异步在宿主机后台启动指定子公司的完整重训任务（自动含 T1 增量拉数→T2 物理核→T3 GPU 训练→T4 PK→T5 待确认，立即返回 run_id，严禁在 bash 中同步执行脚本阻塞会话）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                    "mode": {"type": "string", "enum": ["full", "dry_run"], "default": "full"},
+                    "allow_stale_data": {"type": "boolean", "default": False, "description": "仅当用户明确同意跳过在线拉数复用旧宽表时置 true"},
+                },
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["site_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_get_run_log",
-        "description": "读取指定子公司最新一轮重训（或拉数）任务的执行日志末尾，用于跟踪训练进度与排查报错。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]},
-                "tail_lines": {"type": "integer", "default": 60},
+        {
+            "name": "fjl_cancel_run",
+            "description": "安全中止指定子公司正在运行的重训任务（向进程组发 SIGTERM 释放 GPU 并更新状态）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                    "reason": {"type": "string", "default": "人工中止"},
+                },
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["site_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_record_review_decision",
-        "description": "记录人工审批结论（approve 批准晋级 / hold 维持现役 / skip 本周跳过如停窑检修），可选同时触发 T6 全量锁模打包。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]},
-                "action": {"type": "string", "enum": ["approve", "hold", "skip"]},
-                "reason": {"type": "string", "description": "中文备注或归因说明"},
-                "operator": {"type": "string", "description": "可选操作人姓名，默认 ai_assistant"},
-                "auto_build_release": {"type": "boolean", "default": False, "description": "approve 时是否同时启动 T6 --full-train 锁模打包"},
+        {
+            "name": "fjl_get_run_log",
+            "description": "读取指定子公司最新一轮重训（或拉数）任务的执行日志末尾，用于跟踪训练进度与排查报错。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                    "tail_lines": {"type": "integer", "default": 60},
+                },
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["site_id", "action", "reason"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_trigger_release_build",
-        "description": "对已批准晋级的子公司启动 T6 全量锁模（--full-train）并产出带 SHA256 与 10 秒回滚说明的发布包。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]},
+        {
+            "name": "fjl_record_review_decision",
+            "description": "记录人工审批结论（approve 批准晋级 / hold 维持现役 / skip 本周跳过如停窑检修），可选同时触发 T6 全量锁模打包。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                    "action": {"type": "string", "enum": ["approve", "hold", "skip"]},
+                    "reason": {"type": "string", "description": "中文备注或归因说明"},
+                    "operator": {"type": "string", "description": "可选操作人姓名，默认 ai_assistant"},
+                    "auto_build_release": {"type": "boolean", "default": False, "description": "approve 时是否同时启动 T6 --full-train 锁模打包"},
+                },
+                "required": ["site_id", "action", "reason"],
+                "additionalProperties": False,
             },
-            "required": ["site_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_get_stage_checklist",
-        "description": "查看指定子公司从现役权重自动读取的物理核参数与 Stage 6 清单（仅供参考）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"site_id": {"type": "string", "enum": ["xingye", "yongzhou", "yichun"]}},
-            "required": ["site_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "fjl_audit_dataset",
-        "description": "[新厂接入 Stage 1] 对任意子公司 5s 宽表执行标准 6 项入训质检并自动记录到 site_manifest.json。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": {"type": "string", "description": "标准 5s 宽表绝对路径 (.csv 或 .csv.gz)"},
-                "site_dir": {"type": "string", "description": "可选：该厂工作目录，用于更新 site_manifest.json"},
-                "min_windows": {"type": "integer", "default": 10000},
+        {
+            "name": "fjl_trigger_release_build",
+            "description": "对已批准晋级的子公司启动 T6 全量锁模（--full-train）并产出带 SHA256 与 10 秒回滚说明的发布包。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": {"type": "string", "enum": site_ids},
+                },
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["csv_path"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_run_step_id",
-        "description": "[新厂接入 Stage 2] 异步启动双燃料阶跃响应四路辨识脚本并写入 site_manifest.json（立即返回 PID）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_dir": {"type": "string", "description": "该厂工作目录，如 /opt/wwl_temp/hx_fjl"},
-                "csv_path": {"type": "string", "description": "标准 5s 宽表路径"},
+        {
+            "name": "fjl_get_stage_checklist",
+            "description": "查看指定子公司从现役权重自动读取的物理核参数与 Stage 6 清单（仅供参考）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"site_id": {"type": "string", "enum": site_ids}},
+                "required": ["site_id"],
+                "additionalProperties": False,
             },
-            "required": ["site_dir", "csv_path"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_run_train_and_eval",
-        "description": "[新厂接入 Stage 3+4] 异步启动自动选卡 GPU 训练并在训练完成后自动串联单线程五维验收与四联图（严禁再用 bash sleep 轮询）。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "site_dir": {"type": "string"},
-                "csv_path": {"type": "string"},
-                "run_name": {"type": "string", "description": "输出子目录名，如 run_hx_v10_1_eval"},
-                "coal_gain": {"type": "number"},
-                "coal_tau": {"type": "number"},
-                "coal_dead": {"type": "number"},
-                "o2_mode": {"type": "string", "enum": ["auto", "on", "off"], "default": "off"},
-                "af_gain": {"type": "number"},
-                "af_tau": {"type": "number", "default": 260.0},
-                "af_dead": {"type": "number", "default": 180.0},
-                "cl_reg_weight": {"type": "number", "default": 0.0},
-                "epochs": {"type": "integer", "default": 12},
-                "use_global_precursors": {"type": "boolean", "default": False},
-                "disable_kinetics": {"type": "boolean", "default": False},
-                "full_train": {"type": "boolean", "default": False},
-                "run_eval": {"type": "boolean", "default": True},
+        {
+            "name": "fjl_audit_dataset",
+            "description": "[新厂接入 Stage 1] 对任意子公司 5s 宽表执行标准 6 项入训质检并自动记录到 site_manifest.json。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "csv_path": {"type": "string", "description": "标准 5s 宽表绝对路径 (.csv 或 .csv.gz)"},
+                    "site_dir": {"type": "string", "description": "可选：该厂工作目录，用于更新 site_manifest.json"},
+                    "min_windows": {"type": "integer", "default": 10000},
+                },
+                "required": ["csv_path"],
+                "additionalProperties": False,
             },
-            "required": ["site_dir", "csv_path", "run_name", "coal_gain", "coal_tau", "coal_dead"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "fjl_calc_mpc_damping",
-        "description": "[新厂接入 Stage 5] 按短窗优化动态矩阵能量比 ρ 一键计算推荐 MPC 速度/加速度阻尼及红线核验。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "coal_gain": {"type": "number"},
-                "coal_tau": {"type": "number"},
-                "coal_dead": {"type": "number"},
-                "control_dt_s": {"type": "number", "default": 5.0},
+        {
+            "name": "fjl_run_step_id",
+            "description": "[新厂接入 Stage 2] 异步启动双燃料阶跃响应四路辨识脚本并写入 site_manifest.json（立即返回 PID）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_dir": {"type": "string", "description": "该厂工作目录，如 /opt/wwl_temp/hx_fjl"},
+                    "csv_path": {"type": "string", "description": "标准 5s 宽表路径"},
+                },
+                "required": ["site_dir", "csv_path"],
+                "additionalProperties": False,
             },
-            "required": ["coal_gain", "coal_tau", "coal_dead"],
-            "additionalProperties": False,
         },
-    },
-]
+        {
+            "name": "fjl_run_train_and_eval",
+            "description": "[新厂接入 Stage 3+4] 异步启动自动选卡 GPU 训练并在训练完成后自动串联单线程五维验收与四联图（严禁再用 bash sleep 轮询）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_dir": {"type": "string"},
+                    "csv_path": {"type": "string"},
+                    "run_name": {"type": "string", "description": "输出子目录名，如 run_hx_v10_1_eval"},
+                    "coal_gain": {"type": "number"},
+                    "coal_tau": {"type": "number"},
+                    "coal_dead": {"type": "number"},
+                    "o2_mode": {"type": "string", "enum": ["auto", "on", "off"], "default": "off"},
+                    "af_gain": {"type": "number"},
+                    "af_tau": {"type": "number", "default": 260.0},
+                    "af_dead": {"type": "number", "default": 180.0},
+                    "cl_reg_weight": {"type": "number", "default": 0.0},
+                    "epochs": {"type": "integer", "default": 12},
+                    "use_global_precursors": {"type": "boolean", "default": False},
+                    "disable_kinetics": {"type": "boolean", "default": False},
+                    "full_train": {"type": "boolean", "default": False},
+                    "run_eval": {"type": "boolean", "default": True},
+                },
+                "required": ["site_dir", "csv_path", "run_name", "coal_gain", "coal_tau", "coal_dead"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "fjl_calc_mpc_damping",
+            "description": "[新厂接入 Stage 5] 按短窗优化动态矩阵能量比 ρ 一键计算推荐 MPC 速度/加速度阻尼及红线核验。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coal_gain": {"type": "number"},
+                    "coal_tau": {"type": "number"},
+                    "coal_dead": {"type": "number"},
+                    "control_dt_s": {"type": "number", "default": 5.0},
+                },
+                "required": ["coal_gain", "coal_tau", "coal_dead"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+TOOLS_SCHEMA: list[dict[str, Any]] = _build_tools_schema()
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -310,7 +333,7 @@ def main() -> None:
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SCHEMA}})
+            _send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _build_tools_schema()}})
         elif method == "tools/call":
             t_name = str(params.get("name") or "")
             t_args = params.get("arguments") or {}

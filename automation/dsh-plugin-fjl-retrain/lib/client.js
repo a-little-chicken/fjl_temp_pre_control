@@ -32,12 +32,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** 嵌入式 APC 自动化运维工作台（内置页面直接通过 SSE 调用真实 dsh 内核）。 */
+    /** 嵌入式 APC 自动化运维工作台（通过 ?embed=dsh 自动隐藏冗余顶栏并适配容器高度）。 */
     function FjlRetrainPage() {
+      const proto =
+        typeof window !== 'undefined' && window.location && window.location.protocol === 'https:'
+          ? 'https:'
+          : 'http:';
       const targetUrl =
         typeof window !== 'undefined' && window.location && window.location.hostname
-          ? `http://${window.location.hostname}:8091/retrain/`
-          : DEFAULT_URL;
+          ? `${proto}//${window.location.hostname}:8091/retrain/?embed=dsh`
+          : `${DEFAULT_URL}?embed=dsh`;
 
       return h(
         'div',
@@ -45,7 +49,9 @@ window.__ModuleLoader__.load({
           style: {
             width: '100%',
             height: '100%',
-            minHeight: '100dvh',
+            minHeight: 'calc(100dvh - 2px)',
+            display: 'flex',
+            flexDirection: 'column',
             background: '#111214',
             overflow: 'hidden',
           },
@@ -54,9 +60,9 @@ window.__ModuleLoader__.load({
           src: targetUrl,
           title: 'APC 自动化运维',
           style: {
+            flex: '1 1 auto',
             width: '100%',
             height: '100%',
-            minHeight: '100dvh',
             border: 'none',
             display: 'block',
             background: '#111214',

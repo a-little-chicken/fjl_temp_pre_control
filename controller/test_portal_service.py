@@ -36,7 +36,7 @@ def _make_config(allow_tuning: bool = True) -> PortalConfig:
 def test_load_default_portal_config() -> None:
     cfg = load_portal_config(Path("controller/portal_config.yaml"))
     ids = [s.id for s in cfg.sites]
-    assert ids == ["xingye", "yongzhou", "yingpeng", "yichun"]
+    assert ids == ["xingye", "yongzhou", "yingpeng", "yichun", "huixin"]
     assert cfg.port == 8091
 
 
@@ -166,8 +166,8 @@ def test_params_matrix_page_and_api() -> None:
     api = client.get("/api/portal/params")
     assert api.status_code == 200
     data = api.json()
-    assert data["summary"]["site_count"] == 4
-    assert data["summary"]["config_loaded_count"] == 4
+    assert data["summary"]["site_count"] == 5
+    assert data["summary"]["config_loaded_count"] == 5
     assert data["summary"]["total_params"] > 20
     assert data["summary"]["diff_params"] > 0
     assert len(data["groups"]) == 5

@@ -718,6 +718,14 @@ def execute_retrain(
                     _log(log_path, f"T4 解析验收 JSON 异常: {exc}")
             if pk_proc.returncode != 0:
                 _log(log_path, f"T4 验收退出码非零: rc={pk_proc.returncode}")
+                if pk_data is None:
+                    state["stages"]["T4_pk"] = {
+                        "status": "fail",
+                        "summary": f"同卷 PK 验收脚本异常退出 (rc={pk_proc.returncode})，请检查执行日志",
+                    }
+                    state["overall_status"] = "failed"
+                    save_run_state(cfg, state)
+                    return pk_proc.returncode
         else:
             _log(log_path, f"T4 提示: 未找到 {eval_script}")
 
@@ -752,8 +760,10 @@ def execute_retrain(
 
 
 def main() -> None:
+    cfg = load_retrain_config()
+    valid_sites = [str(s["id"]) for s in (cfg.get("sites") or []) if s.get("id")]
     p = argparse.ArgumentParser(description="分解炉尾煤模型周度重训后台执行器")
-    p.add_argument("--site", required=True, choices=["xingye", "yongzhou", "yichun"])
+    p.add_argument("--site", required=True, choices=valid_sites or None)
     p.add_argument("--mode", default="full", choices=["full", "dry_run", "pull_only", "release"])
     p.add_argument("--run-id", default=None)
     p.add_argument("--allow-stale-data", action="store_true")

@@ -369,8 +369,18 @@ class PersistentChatManager:
         except Exception as exc:
             err_msg = f"dsh 执行异常：{exc}"
 
+        is_err = bool(err_msg and not reply_text)
         final_reply = reply_text or (f"dsh 返回错误：{err_msg}" if err_msg else "（dsh 已执行完成）")
-        self._finish_job(scope, new_sid, final_reply, tools_used, state_changed)
+        # 若因旧会话绑定失效模型（如 403 / not allowed）报错，则自动重置 session_id 以便下次无缝新建会话
+        reset_sid = is_err and any(k in err_msg.lower() for k in ("403", "not allowed", "model", "session"))
+        self._finish_job(
+            scope,
+            None if reset_sid else new_sid,
+            final_reply,
+            tools_used,
+            state_changed,
+            clear_session=reset_sid,
+        )
 
     def _finish_job(
         self,
@@ -379,6 +389,7 @@ class PersistentChatManager:
         reply: str,
         tools_used: list[str],
         state_changed: bool,
+        clear_session: bool = False,
     ) -> None:
         saved = self._load_scope(scope)
         msgs = list(saved.get("messages") or [])
@@ -391,7 +402,9 @@ class PersistentChatManager:
             }
         )
         saved["messages"] = msgs[-80:]
-        if session_id:
+        if clear_session:
+            saved["session_id"] = None
+        elif session_id:
             saved["session_id"] = session_id
         if state_changed:
             saved["last_state_changed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -437,13 +450,20 @@ def _build_dsh_headless_cmd(prompt: str, session_id: str | None) -> tuple[list[s
         "--permission-mode", "workspace-write",
         "--approval-policy", "never",
     ]
-    for extra_dir in (
+    extra_dirs: list[str] = [
         "/opt/wwl_temp/fjl_retrain_runs",
         "/opt/wwl_temp/fjl_portal",
-        "/opt/wwl_temp/yz_fjl_2026",
-        "/opt/wwl_temp/yc_fjl_2026",
         "/opt/wwl_temp/fjl_temp_rl",
-    ):
+    ]
+    try:
+        cfg_sites = (load_retrain_config().get("sites") or [])
+        for s in cfg_sites:
+            wd = str(s.get("work_dir") or "").strip()
+            if wd and wd not in extra_dirs:
+                extra_dirs.append(wd)
+    except Exception:
+        pass
+    for extra_dir in extra_dirs:
         if Path(extra_dir).is_dir():
             cmd.extend(["--add-dir", extra_dir])
     if session_id:

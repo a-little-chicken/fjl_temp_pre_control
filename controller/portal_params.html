@@ -24,9 +24,11 @@
   }
   .check-card.warn { border-color: rgba(251, 191, 36, 0.34); }
   .check-card.err { border-color: rgba(248, 113, 113, 0.38); }
-  .check-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .check-name { font-size: 14.5px; font-weight: 700; color: var(--text); }
-  .check-file { font-size: 11px; color: var(--text-3); font-family: var(--mono); margin-top: 2px; }
+  .check-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .check-head > div:first-child { min-width: 0; flex: 1 1 auto; }
+  .check-head > .pill-status { flex-shrink: 0; white-space: nowrap; }
+  .check-name { font-size: 14.5px; font-weight: 700; color: var(--text); word-break: break-word; }
+  .check-file { font-size: 11px; color: var(--text-3); font-family: var(--mono); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .check-list { display: flex; flex-wrap: wrap; gap: 5px; }
   .check-actions { display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px solid var(--line); }
   .mini-link {
@@ -163,7 +165,8 @@
         const refStr = fmtVal(r.ref_value);
         const cells = sites.map((s) => {
           const raw = r.values[s.id], txt = fmtVal(raw);
-          const cls = ["val-cell", raw == null ? "val-miss" : "", (r.has_diff && s.id !== "xingye" && txt !== refStr) ? "val-diff" : ""].filter(Boolean).join(" ");
+          const isDiff = r.has_diff && s.id !== "xingye" && s.config_loaded && txt !== refStr;
+          const cls = ["val-cell", raw == null ? "val-miss" : "", isDiff ? "val-diff" : ""].filter(Boolean).join(" ");
           return `<td class="${cls}">${esc(txt)}</td>`;
         }).join("");
         parts.push(`<tr><td><div class="param-label">${esc(r.label)} ${r.has_diff ? '<span class="pill-status warn" style="padding:0 6px;font-size:10px;">差异</span>' : ""}</div><div class="param-key">${esc(r.key)}</div><div class="param-desc">${esc(r.desc)}</div></td><td style="color:var(--text-3);">${esc(r.unit || "-")}</td>${cells}</tr>`);

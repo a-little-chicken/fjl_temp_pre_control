@@ -225,6 +225,31 @@ def reconcile_stale_run(cfg: dict[str, Any], state: dict[str, Any]) -> dict[str,
     return patched
 
 
+def reconcile_stale_data_status(
+    cfg: dict[str, Any],
+    site_id: str,
+    status: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """自动识别后台意外死亡的独立拉数进程，防止看板永久卡在“增量拉数中…”。"""
+    if not status or status.get("status") != "running":
+        return status
+    pid = status.get("pid")
+    if pid is None or is_pid_alive(int(pid)):
+        return status
+    updated_str = str(status.get("updated_at") or "")
+    try:
+        age_s = (datetime.now() - datetime.strptime(updated_str[:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
+        if age_s < 3.0:
+            return status
+    except Exception:
+        pass
+    patched = dict(status)
+    patched["status"] = "fail"
+    patched["message"] = f"后台拉数进程 (PID={pid}) 意外退出，请查看日志"
+    save_data_status(cfg, site_id, patched)
+    return patched
+
+
 def append_accuracy_history(cfg: dict[str, Any], record: dict[str, Any]) -> Path:
     """向 `retrain_history.jsonl` 追加一条重训前后精度差异记录（用于周度趋势对比）。"""
     runs_root = get_runs_root(cfg)
@@ -256,7 +281,11 @@ def load_latest_runs_and_history(cfg: dict[str, Any]) -> dict[str, Any]:
                 continue
 
     latest_by_site: dict[str, dict[str, Any]] = {}
+    state_by_run_id: dict[str, dict[str, Any]] = {}
     for st in all_states:
+        rid = str(st.get("run_id") or "")
+        if rid:
+            state_by_run_id[rid] = st
         sid = str(st.get("site_id") or "")
         if not sid:
             continue
@@ -272,7 +301,25 @@ def load_latest_runs_and_history(cfg: dict[str, Any]) -> dict[str, Any]:
             if not line:
                 continue
             try:
-                history.append(json.loads(line))
+                row = json.loads(line)
+                rid = str(row.get("run_id") or "")
+                st_match = state_by_run_id.get(rid)
+                if st_match:
+                    row["overall_status"] = st_match.get("overall_status")
+                    row["review_decision"] = st_match.get("decision") if st_match.get("reviewed_at") else None
+                    row["reviewed_by"] = st_match.get("reviewed_by")
+                    row["reviewed_at"] = st_match.get("reviewed_at")
+                    row["review_note"] = st_match.get("review_note")
+                    if st_match.get("report_png"):
+                        row["report_png"] = st_match.get("report_png")
+                # 标记明显量级异常的历史脏记录（如早期多线程延迟或掉零考卷）
+                aft = row.get("accuracy_after") or {}
+                bef = row.get("accuracy_before") or {}
+                free_hi = max(float(aft.get("free_w_rmse_c") or 0), float(bef.get("free_w_rmse_c") or 0))
+                cpu_hi = float(aft.get("cpu_p50_ms") or 0)
+                if free_hi > 120.0 or cpu_hi > 100.0:
+                    row["is_anomalous"] = True
+                history.append(row)
             except Exception:
                 continue
     history.sort(key=lambda r: str(r.get("recorded_at") or ""), reverse=True)
@@ -295,7 +342,7 @@ def load_latest_runs_and_history(cfg: dict[str, Any]) -> dict[str, Any]:
             elif latest.get("decision") == "PROMOTE_CHALLENGER":
                 promoted_cnt += 1
 
-        data_status = load_data_status(cfg, sid)
+        data_status = reconcile_stale_data_status(cfg, sid, load_data_status(cfg, sid))
         if data_status and data_status.get("status") == "running":
             pulling_cnt += 1
         freshness = probe_dataset_freshness(Path(str(s["data_gz"])), cached_status=data_status)

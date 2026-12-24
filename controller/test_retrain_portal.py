@@ -176,7 +176,7 @@ def test_retrain_routes_and_artifact_security(tmp_path: Path, monkeypatch) -> No
     resp = client.get("/api/portal/retrain")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["summary"]["site_count"] == 3
+    assert data["summary"]["site_count"] == 4
     assert data["summary"]["history_count"] == 1
     assert data["history"][0]["accuracy_delta"]["free_w_rmse_c"] == -0.6
 

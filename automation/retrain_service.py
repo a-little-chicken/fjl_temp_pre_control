@@ -436,7 +436,8 @@ def record_review_decision(
 def get_run_log(site_id: str, tail_lines: int = 80) -> dict[str, Any]:
     """读取指定子公司最新一轮重训或独立拉数任务的执行日志末尾（自动择新，支持实时查看拉数日志）。"""
     cfg = load_retrain_config()
-    _get_site_or_raise(cfg, site_id)
+    site_cfg = _get_site_or_raise(cfg, site_id)
+    site_label = str(site_cfg.get("name") or site_id)
     tail_n = max(5, min(300, int(tail_lines or 80)))
     data = load_latest_runs_and_history(cfg)
     site_obj = next((s for s in data["sites"] if s["id"] == site_id), None)
@@ -456,7 +457,7 @@ def get_run_log(site_id: str, tail_lines: int = 80) -> dict[str, Any]:
     if use_pull and pull_st:
         lp = Path(str(pull_st["log_path"]))
         if not lp.is_file():
-            return {"ok": False, "message": f"拉数日志文件不存在: {lp}"}
+            return {"ok": False, "message": f"{site_label} 尚无拉数日志文件（{lp.name}）"}
         lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()[-tail_n:]
         return {
             "ok": True,
@@ -466,10 +467,10 @@ def get_run_log(site_id: str, tail_lines: int = 80) -> dict[str, Any]:
         }
 
     if not latest or not latest.get("log_path"):
-        return {"ok": False, "message": f"{site_id} 尚无执行日志"}
+        return {"ok": False, "message": f"{site_label} 尚无执行日志，可点击「拉数」或「重训」启动首轮任务。"}
     lp = Path(str(latest["log_path"]))
     if not lp.is_file():
-        return {"ok": False, "message": f"日志文件不存在: {lp}"}
+        return {"ok": False, "message": f"{site_label} 日志文件不存在（{lp.name}）"}
     lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()[-tail_n:]
     return {
         "ok": True,

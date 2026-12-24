@@ -236,7 +236,9 @@ def build_params_matrix(config: PortalConfig) -> dict[str, Any]:
                 if val is None and key == "service.mv_limit_scale" and site_configs[site.id]:
                     val = 1.0
                 values[site.id] = val
-                norm_set.add(str(val))
+                # 仅将已成功加载本地 YAML 快照的厂纳入跨厂差异集合，防止缺配置厂导致 100% 误报标黄
+                if site_configs[site.id]:
+                    norm_set.add(str(val))
             has_diff = len(norm_set) > 1
             if has_diff:
                 diff_params += 1
