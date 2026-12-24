@@ -28,6 +28,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from mlflow_bridge import MLflowBridge
 from retrain_service import extract_champion_physics
 from retrain_store import (
     append_accuracy_history,
@@ -497,6 +498,27 @@ def _execute_release_build(cfg: dict[str, Any], site: dict[str, Any], run_id: st
 
         state["release_bundle"] = str(bundle_dir)
         state["release_sha256"] = sha[:16]
+        # 同步注册 T6 全量锁模版本至 MLflow Model Registry (@release)
+        try:
+            mlf_res = MLflowBridge().record_apc_run(
+                site_id=str(site["id"]),
+                run_name=f"{run_id}_release",
+                run_type="full_train_release",
+                physics=physics,
+                metrics={"train_minutes": elapsed_min},
+                extra_params={"epochs": epochs, "cl_reg_weight": cl_w, "full_train": True},
+                extra_tags={"legacy_run_id": run_id, "rto_host": site.get("rto_host")},
+                ckpt_path=target_ckpt,
+                extra_artifacts={"release/manifest.json": bundle_dir / "manifest.json"},
+                register_alias="release",
+                model_description=f"{site['name']} T6 全量锁模发布包 ({run_id})",
+            )
+            state["mlflow_release_run_id"] = mlf_res.get("run_id")
+            state["mlflow_release_version"] = mlf_res.get("model_version")
+            _log(log_path, f"MLflow 已注册 @release 版本: v{mlf_res.get('model_version')} (run={mlf_res.get('run_id')})")
+        except Exception as exc:
+            _log(log_path, f"MLflow T6 双写跳过（不阻塞主流程）: {exc}")
+
         state["stages"]["T6_release"] = {
             "status": "ok",
             "summary": f"全量锁模完成（{elapsed_min} min, SHA256={sha[:10]}），发布包已就绪",
@@ -742,6 +764,59 @@ def execute_retrain(
         state["stages"]["T4_pk"] = {"status": "ok", "summary": f"PK 完成：{decision}"}
         state["stages"]["T5_review"] = {"status": "wait_review", "summary": f"待人工确认（{decision}）：{diagnosis['summary'][:90]}"}
         state["overall_status"] = "wait_review"
+
+        # 同步将 T3+T4 训练、五维指标与产物双写至 MLflow Tracking & Registry (@challenger)
+        try:
+            mlf_metrics: dict[str, Any] = {
+                "free_w_rmse_c": after_m.get("free_w_rmse_c"),
+                "cl_w_rmse_c": after_m.get("cl_w_rmse_c"),
+                "nominal_rmse_c": after_m.get("nominal_rmse_c"),
+                "fastharsh_rmse_c": after_m.get("fastharsh_rmse_c"),
+                "cpu_p50_ms": after_m.get("cpu_p50_ms"),
+                "train_minutes": elapsed_min,
+            }
+            for k in ("free_w_rmse_c", "cl_w_rmse_c", "fastharsh_rmse_c"):
+                vb, va = before_m.get(k), after_m.get(k)
+                if isinstance(vb, (int, float)) and isinstance(va, (int, float)):
+                    mlf_metrics[f"delta_{k}"] = round(float(va) - float(vb), 4)
+            extra_arts: dict[str, Path] = {}
+            if report_png.is_file():
+                extra_arts["eval/v10_acceptance_report.png"] = report_png
+            pk_json_p = out_model_dir / "v10_acceptance_summary.json"
+            if pk_json_p.is_file():
+                extra_arts["eval/v10_acceptance_summary.json"] = pk_json_p
+            proto_p = out_model_dir / "protocol.json"
+            if proto_p.is_file():
+                extra_arts["eval/protocol.json"] = proto_p
+
+            mlf_res = MLflowBridge().record_apc_run(
+                site_id=site_id,
+                run_name=rid,
+                run_type="weekly_retrain",
+                physics=physics,
+                metrics=mlf_metrics,
+                extra_params={
+                    "epochs": epochs,
+                    "cl_reg_weight": cl_w,
+                    "dataset_path": str(data_path),
+                    "dataset_last_ts": new_ts or ds_info.get("last_ts"),
+                },
+                extra_tags={
+                    "legacy_run_id": rid,
+                    "pk_verdict": decision,
+                    "review_decision": "wait_review",
+                },
+                ckpt_path=challenger_ckpt if challenger_ckpt.is_file() else None,
+                extra_artifacts=extra_arts,
+                register_alias="challenger",
+                model_description=f"{site['name']}周度重训挑战者 ({rid}, PK={decision})",
+            )
+            state["mlflow_run_id"] = mlf_res.get("run_id")
+            state["mlflow_model_version"] = mlf_res.get("model_version")
+            _log(log_path, f"MLflow 已记录周训并注册 @challenger: v{mlf_res.get('model_version')} (run={mlf_res.get('run_id')})")
+        except Exception as exc:
+            _log(log_path, f"MLflow T4 双写跳过（不阻塞主流程）: {exc}")
+
         save_run_state(cfg, state)
 
         append_accuracy_history(

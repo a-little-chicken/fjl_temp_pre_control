@@ -21,6 +21,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from mlflow_bridge import MLflowBridge, get_mlflow_public_url
 from retrain_store import (
     STAGE_DEFS,
     get_runs_root,
@@ -132,9 +133,19 @@ def _ping_relay(host_port: str, timeout_s: float = 2.0) -> dict[str, Any]:
 
 
 def get_overview() -> dict[str, Any]:
-    """返回全部子公司当前重训进度、数据新鲜度与精度台账。"""
+    """返回全部子公司当前重训进度、数据新鲜度、精度台账与 MLflow Registry 版本摘要。"""
     cfg = load_retrain_config()
-    return load_latest_runs_and_history(cfg)
+    data = load_latest_runs_and_history(cfg)
+    bridge = MLflowBridge(timeout_s=2.0)
+    mlf_health = bridge.health()
+    data["mlflow"] = {
+        "ok": bool(mlf_health.get("ok")),
+        "public_url": get_mlflow_public_url(),
+    }
+    if mlf_health.get("ok"):
+        for s in data.get("sites") or []:
+            s["mlflow_registry"] = bridge.get_site_registry_summary(str(s["id"]))
+    return data
 
 
 def get_accuracy_history(site_id: str | None = None) -> dict[str, Any]:
@@ -418,6 +429,17 @@ def record_review_decision(
             "stages": stages,
         },
     )
+
+    # 同步审批结论回 MLflow Run Tags（静默容错）
+    mlf_rid = (existing or {}).get("mlflow_run_id")
+    if mlf_rid:
+        try:
+            bridge = MLflowBridge(timeout_s=2.5)
+            bridge.set_tag(str(mlf_rid), "review_decision", decision)
+            bridge.set_tag(str(mlf_rid), "reviewed_by", operator)
+            bridge.set_tag(str(mlf_rid), "review_note", reason_clean)
+        except Exception:
+            pass
 
     release_info = None
     if action == "approve" and auto_build_release:

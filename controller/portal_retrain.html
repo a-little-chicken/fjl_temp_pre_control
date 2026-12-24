@@ -383,6 +383,7 @@
         <span><b class="green" id="sumHist">0</b> 条 PK 台账</span>
       </div>
       <div class="hero-actions">
+        <a class="btn-outline" id="mlflowTopLink" href="#" target="_blank" rel="noopener" style="text-decoration:none;">MLflow 实验库 ↗</a>
         <button class="btn-primary" type="button" onclick="askDsh('brief','','全部子公司')">AI 运维助手</button>
       </div>
     </section>
@@ -467,8 +468,10 @@
   if (IS_EMBED) document.body.classList.add("embed-dsh");
 
   const dshUrl = `${window.location.protocol === "https:" ? "https:" : "http:"}//${window.location.hostname || "192.168.173.208"}:3080/`;
+  const mlflowUrl = `${window.location.protocol === "https:" ? "https:" : "http:"}//${window.location.hostname || "192.168.173.208"}:5000/`;
   document.getElementById("fullDshLink").href = dshUrl;
   document.getElementById("topDshLink").href = dshUrl;
+  document.getElementById("mlflowTopLink").href = mlflowUrl;
   if (IS_EMBED) document.getElementById("topDshLink").style.display = "none";
 
   const SHORT_LABELS = {
@@ -1108,6 +1111,18 @@
       const reviewDisabled = !isWaitReview;
       const reviewTip = isWaitReview ? "对当前待确认挑战者做出审批决策" : "仅在 T4 同卷 PK 完成进入「待人工确认」状态后可审批";
 
+      const reg = site.mlflow_registry;
+      let mlfBadgeHtml = "";
+      if (reg && reg.ok && reg.aliases) {
+        const parts = [];
+        if (reg.aliases.champion) parts.push(`<span class="mini-badge ok">@champion v${esc(reg.aliases.champion)}</span>`);
+        if (reg.aliases.challenger) parts.push(`<span class="mini-badge warn">@challenger v${esc(reg.aliases.challenger)}</span>`);
+        if (reg.aliases.release) parts.push(`<span class="mini-badge">@release v${esc(reg.aliases.release)}</span>`);
+        if (parts.length) {
+          mlfBadgeHtml = `<div class="p-meta" style="margin-top:3px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;"><a href="${esc(mlflowUrl)}#/models/calciner-${esc(site.id)}" target="_blank" rel="noopener" style="color:#9ca3af;text-decoration:none;font-size:11px;">MLflow:</a> ${parts.join("")}</div>`;
+        }
+      }
+
       const cachedLog = cachedLogText[site.id] || "正在加载日志…";
 
       return `
@@ -1121,6 +1136,7 @@
               <div class="p-meta">${esc(site.schedule_label)} · O2 ${esc(site.o2_mode)}</div>
               <div class="p-meta"><span class="mono">${esc(site.champion_version)}</span></div>
               ${freshHtml}
+              ${mlfBadgeHtml}
               ${noteHtml}
             </div>
             <div class="stepper-col">
